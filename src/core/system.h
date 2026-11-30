@@ -68,5 +68,6 @@ private:
 };
 
 System& Sys();
+System* SysIfAny(); // null outside a game session (mua3 --build-shaders, the compile server)
 
 } // namespace core

@@ -33,6 +33,11 @@ struct Config {
     int swap_interval = 0; // 0: the game's own (MUA3 asks for 2 = 30 fps); 1 presents every vblank
     bool show_fps = true;
     bool show_debug_overlay = false;
+    // Shader compiling (applies at the next launch): 0 auto (on demand under Wine or on 8 logical CPUs or fewer, else
+    // background), 1 on demand (only what a draw is waiting for: no launch prewarm, no background workers), 2 background
+    // (every known program compiled ahead, on spare CPUs). One byte in the padding before `audio`: Config (inside
+    // System) keeps its layout, so the prebuilt recomp library's inline System accessors stay valid.
+    u8 shader_compile = 0;
 
     AudioBackend audio = AudioBackend::XAudio2;
     int volume = 100;
@@ -71,5 +76,7 @@ struct Config {
     bool Load(const fs::path& ini);
     bool Save(const fs::path& ini) const;
 };
+// shader_compile sits in padding: the members around it keep their offsets (see above)
+static_assert(offsetof(Config, audio) == offsetof(Config, show_fps) + 4, "Config layout changed (recomp library ABI)");
 
 } // namespace core

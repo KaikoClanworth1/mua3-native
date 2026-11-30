@@ -22,6 +22,7 @@ namespace core {
 
 static System* g_system = nullptr;
 System& Sys() { return *g_system; }
+System* SysIfAny() { return g_system; }
 
 namespace {
 struct Symbol {

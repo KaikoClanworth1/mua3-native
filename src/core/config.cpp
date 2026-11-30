@@ -69,6 +69,9 @@ bool Config::Load(const fs::path& ini) {
     upscale_quality = std::clamp(upscale_quality, 0, 3);
     get_i("sharpness", sharpness);
     sharpness = std::clamp(sharpness, 0, 100);
+    int sc = shader_compile;
+    get_i("shader_compile", sc);
+    shader_compile = u8(std::clamp(sc, 0, 2));
     get_b("show_fps", show_fps);
     get_b("show_debug_overlay", show_debug_overlay);
     int a = int(audio), in = int(input);
@@ -120,7 +123,7 @@ bool Config::Save(const fs::path& ini) const {
       << "width=" << width << "\nheight=" << height << "\nfullscreen=" << fullscreen
       << "\nborderless=" << borderless << "\nvsync=" << vsync << "\nresolution_scale=" << resolution_scale
       << "\nfps_limit=" << fps_limit << "\nfps_target=" << fps_target << "\nswap_interval=" << swap_interval << "\nanti_aliasing=" << anti_aliasing
-      << "\nupscaler=" << upscaler << "\nupscale_quality=" << upscale_quality << "\nsharpness=" << sharpness << "\nshow_fps=" << show_fps << "\nshow_debug_overlay=" << show_debug_overlay
+      << "\nupscaler=" << upscaler << "\nupscale_quality=" << upscale_quality << "\nsharpness=" << sharpness << "\nshader_compile=" << int(shader_compile) << "\nshow_fps=" << show_fps << "\nshow_debug_overlay=" << show_debug_overlay
       << "\n[audio]\naudio_backend=" << int(audio) << "\nvolume=" << volume << "\nmute=" << mute << "\n[input]\ninput_backend="
       << int(input) << "\ncamera_speed=" << camera_speed << "\nbutton_layout=" << button_layout << "\nleft_deadzone=" << left_deadzone << "\nright_deadzone=" << right_deadzone << "\nmouse_camera=" << mouse_camera << "\nmouse_sensitivity=" << mouse_sensitivity << "\n[system]\ndocked=" << docked << "\nlanguage=" << language << "\nlog_level=" << log_level
       << "\n[mods]\nenabled=" << mods_enabled << "\n";
