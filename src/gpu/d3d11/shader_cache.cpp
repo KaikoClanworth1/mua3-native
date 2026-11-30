@@ -31,6 +31,10 @@
 // else the system's. Under Proton / Wine the system's is vkd3d-shader's HLSL compiler, which lacks parts of the
 // language our shaders use; Microsoft's runs there as it does on Windows. Logged once: which file, which version.
 namespace {
+// The compile server child (and the one-shot compile child): its stdout / stderr are the reply pipe, so the loader
+// must not log there (a log line in the pipe read as a reply header made every loop shader "no reply" since 543b19d,
+// on Windows too, and they all fell back to the direct backend).
+bool g_quiet_loader = false;
 std::string FileVersion(const wchar_t* path) {
     DWORD h = 0;
     const DWORD n = GetFileVersionInfoSizeW(path, &h);
@@ -53,13 +57,15 @@ HMODULE LoadShaderCompiler() {
         std::error_code ec;
         if (fs::exists(local, ec))
             m = LoadLibraryExW(local.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-        if (!m && fs::exists(local, ec))
+        if (!m && fs::exists(local, ec) && !g_quiet_loader)
             LOG_WARN("Shader", "{} is there but did not load (error {}): using the system's", local.string(), GetLastError());
     }
     if (!m)
         m = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!m)
         m = LoadLibraryW(L"d3dcompiler_47.dll");
+    if (g_quiet_loader)
+        return m;
     if (m) {
         wchar_t path[MAX_PATH] = {};
         GetModuleFileNameW(m, path, MAX_PATH);
@@ -255,6 +261,7 @@ int FxcServerCompile(const std::string& source, const char* target, std::vector<
 } // namespace
 
 int CompileServer() {
+    g_quiet_loader = true; // (stdout is the reply pipe)
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE), out = GetStdHandle(STD_OUTPUT_HANDLE);
     auto read = [&](void* p, size_t n) {
         u8* b = static_cast<u8*>(p);
@@ -1997,6 +2004,7 @@ void ShaderCache::AppendLine(const fs::path& file, std::string line) {
 }
 
 bool CompileShaderFile(const char* in_path, const char* out_path, const char* target) {
+    g_quiet_loader = true;
     const auto src = common::ReadFile(fs::u8path(in_path));
     ComPtr<ID3DBlob> code, errors;
     const HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, "main", target,
