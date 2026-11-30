@@ -102,7 +102,7 @@ constexpr u32 kMaxRows = 8; // tab 2's row-type table has room for 8 (the next t
 enum GraphicsRows {
     kRowMode, kRowResolution, kRowScale, kRowUpscaler, kRowSharpness, kRowAa, kRowRate, kRowVsync, kGraphicsRows
 };
-enum PcRows { kRowLimit, kRowShowFps, kRowVolume, kRowMute, kRowAudio, kRowControls, kRowMods, kPcRows };
+enum PcRows { kRowLimit, kRowShowFps, kRowVolume, kRowMute, kRowAudio, kRowShaders, kRowControls, kRowMods, kPcRows };
 // CONTROLS (opened from PC SETTINGS' CONTROLS row); room for more rows (stick deadzones, #17)
 enum ControlsRows {
     kRowController, kRowButtons, kRowCamera, kRowLeftDead, kRowRightDead, kRowKeys, kRowMouseCam, kRowMouseSens,
@@ -125,6 +125,7 @@ constexpr int kCameraSpeeds[] = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 1
 const char16_t* const kControllerNames[] = {u"XBOX (XINPUT)", u"ANY CONTROLLER (SDL)"};
 const char16_t* const kButtonLayoutNames[] = {u"XBOX LETTERS", u"SWITCH POSITIONS"}; // button_layout 0 / 1
 const char16_t* const kAudioNames[] = {u"XAUDIO2", u"SDL", u"OFF"};
+const char16_t* const kShaderNames[] = {u"AUTO", u"ON DEMAND", u"BACKGROUND"}; // [video] shader_compile 0 / 1 / 2
 
 core::Memory* g_mem = nullptr;
 u64 g_main = 0;
@@ -207,11 +208,12 @@ u32 g_custom_mouse_sens = 0; // MOUSE SENSITIVITY off the steps
 u32 g_custom_res = 0, g_custom_limit = 0, g_custom_volume = 0, g_custom_camera = 0,
     g_custom_sharpness = 0, g_sharpness_off = 0; // rewritable value texts; the greyed FSR SHARPNESS text
 // the restart rows' info lines (they name the value running now)
-u32 g_scale_info = 0, g_rate_info = 0, g_controller_info = 0, g_audio_info = 0;
+u32 g_scale_info = 0, g_rate_info = 0, g_controller_info = 0, g_audio_info = 0, g_shader_info = 0;
 const std::u16string kScaleInfo = u"The resolution the game renders at. AUTO matches your display.";
 const std::u16string kRateInfo = u"The game's frame rate. 30 is the original, 60 is fully supported.";
 const std::u16string kControllerInfo = u"XINPUT: Xbox controllers. SDL: PlayStation, Switch Pro and other controllers.";
 const std::u16string kAudioInfo = u"How the game's sound is played. XAUDIO2 suits most PCs; OFF plays no sound.";
+const std::u16string kShaderInfo = u"ON DEMAND: for Steam Deck and slow PCs (new effects may appear late).";
 const std::u16string kScaleNames[] = {u"AUTO", u"1X (1080P)", u"2X (1440P / 4K)", u"3X", u"4X"};
 constexpr size_t kInfoRoom = 200;
 std::atomic<u32> g_scale3{0}; // the running render scale in thirds (0 = not told)
@@ -357,6 +359,11 @@ void BuildPages() {
     g_audio_info = Text(kAudioInfo, kInfoRoom);
     add(Text(u"AUDIO OUTPUT"), g_audio_info, kArrows,
         {Text(kAudioNames[0]), Text(kAudioNames[1]), Text(kAudioNames[2])});
+    // SHADER COMPILING (hle shader cache, [video] shader_compile): AUTO is ON DEMAND under Wine / Proton or on 8 logical
+    // CPUs or fewer, else BACKGROUND (prewarm at launch and compile threads); read at launch
+    g_shader_info = Text(kShaderInfo, kInfoRoom);
+    add(Text(u"SHADER COMPILING"), g_shader_info, kArrows,
+        {Text(kShaderNames[0]), Text(kShaderNames[1]), Text(kShaderNames[2])});
     const u32 open = Text(u"OPEN");
     add(Text(u"CONTROLS"), Text(u"Controller, buttons, camera speed, deadzones, key bindings and the mouse camera."),
         kButton, {open});
@@ -483,6 +490,7 @@ void ToPc(const core::Config& c, u8* v) {
     v[kRowVolume] = u8(c.volume % 10 == 0 ? std::clamp(c.volume, 0, 100) / 10 : 11);
     v[kRowMute] = c.mute ? 0 : 1;
     v[kRowAudio] = u8(std::clamp(int(c.audio), 0, 2));
+    v[kRowShaders] = u8(std::clamp(int(c.shader_compile), 0, 2));
 }
 void ToControls(const core::Config& c, u8* v) {
     v[kRowMouseCam] = u8(c.mouse_camera == 0 ? 2 : c.mouse_camera == 2 ? 1 : 0);
@@ -531,6 +539,7 @@ void FromPc(core::Config& c, bool running, const u8* v) {
     if (running)
         return;
     c.audio = core::AudioBackend(std::min<int>(v[kRowAudio], 2));
+    c.shader_compile = u8(std::min<int>(v[kRowShaders], 2)); // (read at launch)
 }
 void FromControls(core::Config& c, bool running, const u8* v) {
     c.button_layout = std::min<int>(v[kRowButtons], 1); // live
@@ -701,6 +710,7 @@ core::Config PageConfig() {
         c.fps_target = disk.fps_target;
         c.input = disk.input;
         c.audio = disk.audio;
+        c.shader_compile = disk.shader_compile;
     }
     return c;
 }
@@ -733,6 +743,7 @@ void WriteRestartInfo() {
     put(g_rate_info, kRateInfo, U16(std::to_string(c.fps_target)) + u" FPS");
     put(g_controller_info, kControllerInfo, kControllerNames[std::clamp(int(c.input), 0, 1)]);
     put(g_audio_info, kAudioInfo, kAudioNames[std::clamp(int(c.audio), 0, 2)]);
+    put(g_shader_info, kShaderInfo, kShaderNames[std::clamp(int(c.shader_compile), 0, 2)]);
 }
 
 // A changed page applies at once.
