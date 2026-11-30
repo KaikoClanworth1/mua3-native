@@ -65,6 +65,10 @@ public:
         u64 count = 0, bytes = 0, idle_count = 0, idle_bytes = 0, staging_bytes = 0, updatable_bytes = 0;
     };
     VramStats Vram(u64 idle) const;
+    // Drops every texture last used before frame `before` (this cache's frame count, Frame()): the idle eviction.
+    // Returns the bytes freed; `count` gets how many.
+    u64 EvictBefore(u64 before, u64& count);
+    u64 Frame() const { return frame_; }
     void Invalidate(u64 gpu_va, u64 size);
     void NextFrame();
     u64 reuploads = 0, uploads = 0, unchanged_rewrites = 0, tracked_bytes = 0;

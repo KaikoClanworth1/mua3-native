@@ -1,4 +1,5 @@
 #include "gpu/d3d11/renderer_d3d11.h"
+#include "gpu/shader/anticipate.h"
 #include "core/hle/nvn/nvn_hle.h"
 #include "gpu/shader/maxwell_isa.h"
 
@@ -617,7 +618,8 @@ private:
     u32 ring_off_ = 0;
     u64 ring_gen_ = 0;
     bool ring_discard_ = true; // the next map starts a new copy of the ring
-    static constexpr u32 kGeomBytes = 32u << 20;
+    // (MUA3_RING_HALF=1: 16 MB, the VRAM A/B)
+    static inline const u32 kGeomBytes = std::getenv("MUA3_RING_HALF") ? 16u << 20 : 32u << 20;
     ComPtr<ID3D11Buffer> geom_;
     u32 geom_off_ = 0;
     bool geom_discard_ = true;
@@ -842,7 +844,7 @@ void D3D11Renderer::UploadToBuffer(ID3D11Buffer* dst, const D3D11_BOX& box, cons
         const char* e = std::getenv("MUA3_UPLOAD_RING");
         return e && e[0] == '0';
     }();
-    constexpr u32 kRing = 32u << 20;
+    static const u32 kRing = std::getenv("MUA3_RING_HALF") ? 16u << 20 : 32u << 20; // (MUA3_RING_HALF=1: the VRAM A/B)
     if (!off && !up_ring_) {
         D3D11_BUFFER_DESC d{kRing, D3D11_USAGE_DYNAMIC, D3D11_BIND_VERTEX_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
         if (FAILED(dev_->CreateBuffer(&d, nullptr, &up_ring_)))
@@ -901,6 +903,78 @@ static void LogUploads() {
 // private allocations outside the guest's reservation, and our own big holders (Steam Deck: ~8 GB at the title).
 // MUA3_VRAM_BREAKDOWN=1: video memory by kind, every 10 s, from the descriptions of what we hold; the rest of DXGI's
 // figure is the driver's and the upscalers' own (DLSS / FSR 3 internals, the swap chain, shader objects' code).
+u64 D3D11Renderer::EvictSurfacesBefore(u64 before, u64& count) {
+    u64 bytes = 0;
+    count = 0;
+    for (auto it = surfaces_.begin(); it != surfaces_.end();) {
+        Surface* s = it->second.get();
+        const bool kept = present_vas_.count(s->gpu_va) || hud_depth_vas_.count(s->gpu_va) || s->gpu_va == comp_src_va_;
+        if (!kept && std::max(s->last_use, s->last_seen) < before) {
+            bytes += ResourceBytes(s->tex.Get()) + ResourceBytes(s->sub_tex.Get()) + ResourceBytes(s->copy_tex.Get());
+            count++;
+            it = surfaces_.erase(it);
+        } else
+            ++it;
+    }
+    if (count) { // (binding caches compare raw pointers: forget them)
+        for (auto& b : bound_)
+            b = nullptr;
+        for (auto& r : last_rtvs_)
+            r = nullptr;
+        last_dsv_ = nullptr;
+        InvalidateBinds();
+    }
+    return bytes;
+}
+
+void D3D11Renderer::EvictIdle() {
+    static const double idle_s = [] {
+        const char* e = std::getenv("MUA3_EVICT_IDLE_S");
+        return e ? std::atof(e) : 10.0;
+    }();
+    if (idle_s <= 0 || capture_)
+        return;
+    const auto now = std::chrono::steady_clock::now();
+    if (const u32 seq = shader::StageSeq(); seq != evict_stage_seq_) {
+        evict_stage_seq_ = seq;
+        stage_mark_ = {now, frame_counter_, textures_->Frame()};
+        stage_pending_ = seq != 0 && stage_mark_.frame > 0;
+    }
+    if (frame_marks_.empty() || now - frame_marks_.back().t >= std::chrono::seconds(1))
+        frame_marks_.push_back({now, frame_counter_, textures_->Frame()});
+    else
+        return; // (once a second)
+    if (stage_pending_ && now - stage_mark_.t >= std::chrono::seconds(5)) {
+        // the previous stage's set: not used since the new stage's first area file was read
+        stage_pending_ = false;
+        u64 tn = 0, rn = 0, rb = 0;
+        const u64 tb = textures_->EvictBefore(stage_mark_.tex_frame, tn);
+        rb = EvictSurfacesBefore(stage_mark_.frame, rn);
+        LOG_INFO("Renderer", "new stage {}: released the previous one's {} textures ({:.1f} MB), {} render targets ({:.1f} MB)",
+                 shader::CurrentStage().second, tn, tb / 1048576.0, rn, rb / 1048576.0);
+    }
+    // the newest mark at least idle_s old: anything not used since its frame has been idle that long
+    const auto limit = now - std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(idle_s));
+    const FrameMark* mark = nullptr;
+    while (frame_marks_.size() >= 2 && frame_marks_[1].t <= limit)
+        frame_marks_.pop_front();
+    if (frame_marks_.front().t <= limit)
+        mark = &frame_marks_.front();
+    if (!mark)
+        return;
+    constexpr u64 kMinFrames = 600;
+    const u64 rt_before = std::min(mark->frame, frame_counter_ > kMinFrames ? frame_counter_ - kMinFrames : 0);
+    const u64 tex_now = textures_->Frame();
+    const u64 tex_before = std::min(mark->tex_frame, tex_now > kMinFrames ? tex_now - kMinFrames : 0);
+    u64 tex_n = 0;
+    const u64 tex_bytes = tex_before ? textures_->EvictBefore(tex_before, tex_n) : 0;
+    u64 rt_n = 0;
+    const u64 rt_bytes = rt_before ? EvictSurfacesBefore(rt_before, rt_n) : 0;
+    if (tex_n || rt_n)
+        LOG_INFO("Renderer", "released after {:.0f} s unused: {} textures ({:.1f} MB), {} render targets ({:.1f} MB)", idle_s,
+                 tex_n, tex_bytes / 1048576.0, rt_n, rt_bytes / 1048576.0);
+}
+
 void D3D11Renderer::LogVramBreakdown() {
     static const bool on = std::getenv("MUA3_VRAM_BREAKDOWN") != nullptr;
     if (!on)
@@ -1087,7 +1161,10 @@ void D3D11Renderer::LogMemoryBreakdown() {
 
 Surface* D3D11Renderer::FindSurfaceByGpu(u64 gpu_va) {
     auto it = surfaces_.find(gpu_va);
-    return it == surfaces_.end() ? nullptr : it->second.get();
+    if (it == surfaces_.end())
+        return nullptr;
+    it->second->last_seen = frame_counter_; // (sampled: not idle)
+    return it->second.get();
 }
 
 Surface* D3D11Renderer::FindSurfaceByCpu(u64 cpu_va) {
@@ -1295,7 +1372,7 @@ Surface* D3D11Renderer::GetSurface(u64 gpu_va, u32 width, u32 height, u32 format
     if (it != surfaces_.end()) {
         Surface* s = it->second.get();
         if (s->width == width && s->height == height && s->format == format && s->depth == depth) {
-            s->last_use = frame_counter_;
+            s->last_use = s->last_seen = frame_counter_;
             return s;
         }
         LOG_DEBUG("Renderer", "Surface {:#x} redefined: {}x{} fmt {:#x} -> {}x{} fmt {:#x} (contents dropped)", gpu_va,
@@ -4343,6 +4420,26 @@ void D3D11Renderer::Present(const PresentInfo& p) {
     LogUploads();
     LogMemoryBreakdown();
     LogVramBreakdown();
+    EvictIdle();
+    // MUA3_FRAME_PCT=1 (debug): presents' interval percentiles every 5 s (the eviction / ring A/B: p99, not just the worst)
+    {
+        static const bool on = std::getenv("MUA3_FRAME_PCT") != nullptr;
+        if (on) {
+            static std::vector<float> ms;
+            static auto last = std::chrono::steady_clock::now(), t0 = last;
+            const auto now = std::chrono::steady_clock::now();
+            ms.push_back(std::chrono::duration<float, std::milli>(now - last).count());
+            last = now;
+            if (now - t0 >= std::chrono::seconds(5) && ms.size() >= 20) {
+                std::sort(ms.begin(), ms.end());
+                auto at = [&](double q) { return ms[std::min(ms.size() - 1, size_t(q * ms.size()))]; };
+                LOG_INFO("FramePct", "presents {}: p50 {:.2f} ms, p99 {:.2f} ms, p99.9 {:.2f} ms, max {:.1f} ms", ms.size(), at(0.5),
+                         at(0.99), at(0.999), ms.back());
+                ms.clear();
+                t0 = now;
+            }
+        }
+    }
     presented_cpu_.insert(p.cpu_addr);
     {
         std::vector<PixelReq> reqs;
