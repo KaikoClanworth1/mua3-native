@@ -127,6 +127,22 @@ void TextureCache::Invalidate(u64 gpu_va, u64 size) {
     }
 }
 
+TextureCache::VramStats TextureCache::Vram(u64 idle) const {
+    VramStats v;
+    for (auto& [k, t] : textures_) {
+        const u64 b = ResourceBytes(t->res.Get());
+        v.count++, v.bytes += b;
+        if (t->updatable)
+            v.updatable_bytes += b;
+        if (frame_ - t->last_use >= idle)
+            v.idle_count++, v.idle_bytes += b;
+    }
+    for (auto& [k, ring] : staging_)
+        for (auto& t : ring.tex)
+            v.staging_bytes += ResourceBytes(t.Get());
+    return v;
+}
+
 static u64 NowNs() { return u64(std::chrono::steady_clock::now().time_since_epoch().count()); }
 
 void TextureCache::NextFrame() {
