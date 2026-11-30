@@ -143,6 +143,21 @@ TextureCache::VramStats TextureCache::Vram(u64 idle) const {
     return v;
 }
 
+u64 TextureCache::EvictBefore(u64 before, u64& count) {
+    u64 bytes = 0;
+    count = 0;
+    for (auto it = textures_.begin(); it != textures_.end();) {
+        CachedTexture& t = *it->second;
+        if (t.last_use < before && !pending_.count(t.key)) {
+            bytes += ResourceBytes(t.res.Get());
+            count++;
+            Erase(it);
+        } else
+            ++it;
+    }
+    return bytes;
+}
+
 static u64 NowNs() { return u64(std::chrono::steady_clock::now().time_since_epoch().count()); }
 
 void TextureCache::NextFrame() {

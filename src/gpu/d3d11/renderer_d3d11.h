@@ -66,6 +66,7 @@ struct Surface {
     u64 copy_serial = 0;  // write_serial the copy was taken at
     u64 write_serial = 1; // bumped by every draw or clear that may write the surface
     u64 last_use = 0;
+    u64 last_seen = 0; // last frame it was bound or looked up (sampled): the idle eviction's clock
 };
 
 class D3D11Renderer final : public Renderer {
@@ -205,6 +206,19 @@ public:
     void LogMemoryBreakdown();
     // MUA3_VRAM_BREAKDOWN=1 (debug): video memory by kind (textures, render targets, buffers, shaders) every 10 s
     void LogVramBreakdown();
+    // Textures and render targets unused for MUA3_EVICT_IDLE_S seconds (default 10, 0 = never) and as many as
+    // 600 frames are released, so a stage left behind (or the title after QUIT GAME) gives its video memory back.
+    void EvictIdle();
+    u64 EvictSurfacesBefore(u64 before, u64& count); // render targets unused since frame `before`: bytes freed
+    struct FrameMark {
+        std::chrono::steady_clock::time_point t;
+        u64 frame, tex_frame;
+    };
+    std::deque<FrameMark> frame_marks_; // one a second (EvictIdle)
+    // A new stage (shader::StageSeq): 5 s into its loading screen, whatever was not used since it began goes
+    u32 evict_stage_seq_ = 0;
+    FrameMark stage_mark_{};
+    bool stage_pending_ = false;
 
 private:
     void EmulateCullingGs();
