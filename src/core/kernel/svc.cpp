@@ -25,6 +25,18 @@ bool AtomicCas(Memory& m, u64 a, u32& expected, u32 v) {
     return std::atomic_ref<u32>(*m.Ptr<u32>(a)).compare_exchange_strong(expected, v);
 }
 
+// #26: memory mapped in the alias region (0x10_0000_0000-0x20_0000_0000) and unmapped again. A movie's Opus encoder
+// read guest 0x198f3bf7f8 there after 92 minutes of play. Logged with the thread and caller, at most 3000 lines.
+void LogAliasMapping(const char* op, Thread* t, u64 addr, u64 size, u64 src = 0) {
+    if (addr + size <= layout::kAliasBase || addr >= layout::kAliasBase + layout::kAliasSize)
+        return;
+    static std::atomic<int> lines{0};
+    if (lines++ >= 3000)
+        return;
+    LOG_INFO("Alias", "{} {:#x}+{:#x}{} by thread {} ({}), lr {}", op, addr, size, src ? fmt::format(" from {:#x}", src) : "",
+             t->id, t->name, core::Sys().Symbolize(t->cpu->Reg(30)));
+}
+
 template <typename V>
 void Erase(V& v, Thread* t) {
     v.erase(std::remove(v.begin(), v.end(), t), v.end());
@@ -158,11 +170,13 @@ void Kernel::SvcDispatch(Thread* t, u32 id) {
         m.SetPerm(src, size, MP_None);
         m.SetAttr(src, size, 1, 1); // locked
         LOG_DEBUG("SVC", "MapMemory({:#x} <- {:#x}, {:#x})", dst, src, size);
+        LogAliasMapping("MapMemory", t, dst, size, src);
         Ret(0);
         break;
     }
     case 0x05: { // UnmapMemory(dst, src, size)
         const u64 dst = R(0), src = R(1), size = R(2);
+        LogAliasMapping("UnmapMemory", t, dst, size, src);
         std::memcpy(m.Ptr(src), m.Ptr(dst), size);
         m.Unmap(dst, size);
         m.SetPerm(src, size, MP_RW);
@@ -660,10 +674,12 @@ void Kernel::SvcDispatch(Thread* t, u32 id) {
             Ret(rc::InvalidMemoryRange);
             break;
         }
+        LogAliasMapping("MapPhysicalMemory", t, R(0), R(1));
         Ret(0);
         break;
     }
     case 0x2D: // UnmapPhysicalMemory
+        LogAliasMapping("UnmapPhysicalMemory", t, R(0), R(1));
         m.Unmap(R(0), R(1));
         Ret(0);
         break;

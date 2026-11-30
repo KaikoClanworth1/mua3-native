@@ -1,10 +1,13 @@
 #include "core/memory.h"
 
+#include <chrono>
+#include <string>
 #include <windows.h>
 
 namespace core {
 
 static Memory* g_tracking_memory = nullptr;
+static const auto g_start = std::chrono::steady_clock::now(); // unmap times in DescribeHost
 
 // First write to a write-tracked page: mark it dirty, make it writable again and retry the instruction.
 // Works for JIT code and host code alike (vectored handlers run before dynarmic's own fault handling).
@@ -114,6 +117,37 @@ void Memory::MarkPages(u64 addr, u64 size, bool committed) {
     }
 }
 
+std::string Memory::DescribeHost(uintptr_t host) const {
+    const uintptr_t b = reinterpret_cast<uintptr_t>(base_);
+    if (host < b || host >= b + layout::kSpaceEnd)
+        return {};
+    const u64 g = host - b;
+    const char* region = g >= layout::kKernelMapBase                                      ? "kernel map"
+                         : g >= layout::kStackBase                                        ? "stack"
+                         : g >= layout::kHeapBase                                         ? "heap"
+                         : g >= layout::kAliasBase                                        ? "alias"
+                         : g >= layout::kCodeBase                                         ? "code"
+                                                                                          : "below code";
+    std::string s = fmt::format("guest address {:#x} ({} region), page {}", g, region,
+                                IsValid(g) ? "committed" : "not committed");
+    // The VMA covering it (read without the lock: the process is going down).
+    auto it = vmas_.upper_bound(g);
+    if (it != vmas_.begin()) {
+        --it;
+        if (it->first + it->second.size > g)
+            s += fmt::format("; in region {:#x}+{:#x} state {:#x}", it->first, it->second.size, it->second.state);
+        else
+            s += fmt::format("; free, after region {:#x}+{:#x}", it->first, it->second.size);
+    }
+    const u32 n = std::min<u32>(unmap_next_.load(), kUnmapRing);
+    for (u32 k = 0; k < n; k++) {
+        const UnmapRecord& u = unmaps_[(unmap_next_.load() - 1 - k) % kUnmapRing];
+        if (g + 0x100000 >= u.addr && g < u.addr + u.size + 0x100000)
+            s += fmt::format("; unmapped {:#x}+{:#x} at {:.3f} s", u.addr, u.size, double(u.ms) / 1000.0);
+    }
+    return s;
+}
+
 Memory::~Memory() {
     if (base_)
         VirtualFree(base_, 0, MEM_RELEASE);
@@ -184,6 +218,10 @@ bool Memory::Unmap(u64 addr, u64 size) {
     if (!size)
         return true;
     MarkPages(addr, size, false);
+    {
+        const u64 ms = u64(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g_start).count());
+        unmaps_[unmap_next_++ % kUnmapRing] = {addr, size, ms};
+    }
     for (u64 p = addr >> 12, e = (addr + size + 0xFFF) >> 12; p < e; p++) {
         const u64 bit = 1ull << (p & 63);
         tracked_bits_[size_t(p >> 6)].fetch_and(~bit);

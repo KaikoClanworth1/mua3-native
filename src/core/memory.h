@@ -110,6 +110,9 @@ public:
     // True if any page in the range was written since it was last tracked on this channel.
     bool ConsumeDirty(u64 addr, u64 size, u32 channel = 0);
     bool HandleWriteFault(uintptr_t host_addr);
+    // For a crash at host address `host`: the guest address, its region and the recent unmaps near it (empty when
+    // `host` is outside the guest space). Takes no locks: it runs in the crash handler.
+    std::string DescribeHost(uintptr_t host) const;
 
 private:
     struct Vma {
@@ -132,6 +135,13 @@ private:
     u64 used_ = 0;
     std::recursive_mutex vma_mutex_;
     std::mutex mutex_;
+    // The last unmaps (address, size, milliseconds since start), for DescribeHost.
+    struct UnmapRecord {
+        u64 addr, size, ms;
+    };
+    static constexpr u32 kUnmapRing = 256;
+    UnmapRecord unmaps_[kUnmapRing]{};
+    std::atomic<u32> unmap_next_{0};
 };
 
 } // namespace core

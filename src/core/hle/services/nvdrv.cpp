@@ -1,7 +1,9 @@
 // nvdrv: /dev/nvmap, nvhost-as-gpu, nvhost-gpu, nvhost-ctrl, nvhost-ctrl-gpu.
 #include <atomic>
+#include <cstdlib>
 #include <map>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 
 #include "core/hle/nvmap.h"
@@ -60,6 +62,7 @@ struct Device {
     virtual u32 Ioctl(u32 cmd, std::vector<u8>& in, std::vector<u8>& out) = 0;
     virtual std::shared_ptr<kernel::Event> QueryEvent(u32) { return nullptr; }
     std::string name;
+    u32 owned_syncpt = 0; // given back to the pool when the fd is closed
 };
 
 template <typename T>
@@ -616,7 +619,24 @@ struct State {
     std::mutex mutex;
     std::unordered_map<u32, std::shared_ptr<Device>> fds;
     u32 next_fd = 1;
-    u32 next_syncpt = 18;
+    // Syncpoint ids for GPU channels and the video decoder / scaler. Every movie opens new nvdec and vic channels, and
+    // the SDK keeps tables indexed by syncpoint id. With ids that only grew, the 29th movie of a session (GitHub #26)
+    // got an id past those tables and the scaler's submit read a wild guest address. Closed channels give their id
+    // back, as the system's allocator does, and the lowest free id is reused.
+    // Test aid: MUA3_SYNCPT_START=<n> starts the ids at n (the crash came at once with 130, on the old allocator).
+    u32 next_syncpt = [] {
+        const char* e = std::getenv("MUA3_SYNCPT_START");
+        return e ? u32(std::strtoul(e, nullptr, 0)) : 18u;
+    }();
+    std::set<u32> free_syncpts;
+    u32 AllocSyncpt() {
+        if (!free_syncpts.empty()) {
+            const u32 id = *free_syncpts.begin();
+            free_syncpts.erase(free_syncpts.begin());
+            return id;
+        }
+        return next_syncpt++;
+    }
 };
 State& St() {
     static State s;
@@ -636,19 +656,26 @@ public:
             else if (path == "/dev/nvhost-as-gpu")
                 dev = std::make_shared<AsGpuDev>();
             else if (path == "/dev/nvhost-gpu")
-                dev = std::make_shared<GpuChannelDev>(s.next_syncpt++);
+                dev = std::make_shared<GpuChannelDev>(s.AllocSyncpt());
             else if (path == "/dev/nvhost-ctrl")
                 dev = std::make_shared<CtrlDev>();
             else if (path == "/dev/nvhost-ctrl-gpu")
                 dev = std::make_shared<CtrlGpuDev>();
             else if (path == "/dev/nvhost-nvdec" || path == "/dev/nvhost-vic" || path == "/dev/nvhost-nvjpg")
-                dev = std::make_shared<Host1xDev>(s.next_syncpt++);
+                dev = std::make_shared<Host1xDev>(s.AllocSyncpt());
             else
                 dev = std::make_shared<NullDev>();
             dev->name = path;
+            if (auto* g = dynamic_cast<GpuChannelDev*>(dev.get()))
+                dev->owned_syncpt = g->syncpt;
+            else if (auto* h = dynamic_cast<Host1xDev*>(dev.get()))
+                dev->owned_syncpt = h->syncpt;
             const u32 fd = s.next_fd++;
             s.fds[fd] = dev;
-            LOG_INFO("nvdrv", "Open {} -> fd {}", path, fd);
+            if (dev->owned_syncpt)
+                LOG_INFO("nvdrv", "Open {} -> fd {}, syncpoint {}", path, fd, dev->owned_syncpt);
+            else
+                LOG_INFO("nvdrv", "Open {} -> fd {}", path, fd);
             r.Push<u32>(fd);
             r.Push<u32>(kSuccess);
         });
@@ -681,8 +708,15 @@ public:
         Reg(11, "Ioctl2", ioctl);
         Reg(12, "Ioctl3", ioctl);
         Reg(2, "Close", [](Request& r) {
-            std::lock_guard lk(St().mutex);
-            St().fds.erase(r.ArgAt<u32>(0));
+            auto& s = St();
+            std::lock_guard lk(s.mutex);
+            if (auto it = s.fds.find(r.ArgAt<u32>(0)); it != s.fds.end()) {
+                if (it->second->owned_syncpt) {
+                    s.free_syncpts.insert(it->second->owned_syncpt);
+                    LOG_INFO("nvdrv", "Close {} fd {}: syncpoint {} free again", it->second->name, it->first, it->second->owned_syncpt);
+                }
+                s.fds.erase(it);
+            }
             r.Push<u32>(kSuccess);
         });
         Reg(3, "Initialize", [](Request& r) { r.Push<u32>(kSuccess); });

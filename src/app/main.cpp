@@ -610,6 +610,37 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
     const auto* er = ep->ExceptionRecord;
     LOG_ERROR("Crash", "unhandled exception {:#x} at {:p} (info {:#x} {:#x})", u32(er->ExceptionCode), er->ExceptionAddress,
               er->NumberParameters > 0 ? er->ExceptionInformation[0] : 0, er->NumberParameters > 1 ? er->ExceptionInformation[1] : 0);
+    // #26: what a player's crash log needs when the game code is built on their PC (its layout can differ from ours):
+    // the guest address and its region, the registers, the code bytes at the crash, and the guest thread's PC and stack.
+    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters > 1) {
+        if (const std::string d = core::Sys().Mem().DescribeHost(uintptr_t(er->ExceptionInformation[1])); !d.empty())
+            LOG_ERROR("Crash", "  {}", d);
+        const CONTEXT& c = *ep->ContextRecord;
+        LOG_ERROR("Crash", "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rbp {:#x} rsp {:#x}", c.Rax, c.Rbx, c.Rcx,
+                  c.Rdx, c.Rsi, c.Rdi, c.Rbp, c.Rsp);
+        LOG_ERROR("Crash", "  r8 {:#x} r9 {:#x} r10 {:#x} r11 {:#x} r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}", c.R8, c.R9, c.R10,
+                  c.R11, c.R12, c.R13, c.R14, c.R15);
+        std::string code;
+        const u8* pc = static_cast<const u8*>(er->ExceptionAddress);
+        for (int k = -32; k < 16; k++) {
+            if (k == 0)
+                code += " [";
+            else if (k == 1)
+                code += "]";
+            code += fmt::format("{}{:02x}", k == 0 ? "" : " ", pc[k]);
+        }
+        LOG_ERROR("Crash", "  code:{}", code);
+        if (kernel::Thread* t = kernel::CurrentThread(); t && t->cpu) {
+            std::string stack;
+            auto& mem = core::Sys().Mem();
+            u64 fp = t->cpu->Reg(29);
+            for (int k = 0; k < 12 && fp && mem.IsValid(fp, 16); k++) {
+                stack += " <- " + core::Sys().Symbolize(mem.Read<u64>(fp + 8));
+                fp = mem.Read<u64>(fp);
+            }
+            LOG_ERROR("Crash", "  guest thread {} ({}), lr {}{}", t->id, t->name, core::Sys().Symbolize(t->cpu->Reg(30)), stack);
+        }
+    }
     HANDLE proc = GetCurrentProcess();
     SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
     SymInitialize(proc, nullptr, TRUE);
