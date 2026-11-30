@@ -32,6 +32,26 @@ bool GameLoading() {
     return g_loading;
 }
 
+namespace {
+std::mutex g_stage_mutex;
+std::string g_stage;
+std::atomic<u32> g_stage_seq{0};
+} // namespace
+void NoteStage(const std::string& stage) {
+    std::lock_guard lk(g_stage_mutex);
+    if (stage != g_stage) {
+        g_stage = stage;
+        g_stage_seq.fetch_add(1, std::memory_order_release);
+    }
+}
+std::pair<u32, std::string> CurrentStage() {
+    std::lock_guard lk(g_stage_mutex);
+    return {g_stage_seq.load(std::memory_order_relaxed), g_stage};
+}
+u32 StageSeq() {
+    return g_stage_seq.load(std::memory_order_acquire);
+}
+
 std::vector<u64> TakeAnticipated() {
     std::lock_guard lk(g_mutex);
     g_seen.clear();
