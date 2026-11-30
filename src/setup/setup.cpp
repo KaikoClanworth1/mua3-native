@@ -1123,15 +1123,40 @@ void BuildThread(Wizard& w, std::vector<fs::path> files, fs::path keys) {
         core::Config c;
         const bool fresh = !fs::exists(ini);
         c.Load(ini);
+        // the primary display in physical pixels (also under --prepare, where the setup is not DPI-aware), and
+        // whether this is Wine / Proton: a 1280x800 one there is a Steam Deck (handheld: docked=0)
+        int dw = 0, dh = 0;
+        {
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480)
+                dw = int(dm.dmPelsWidth), dh = int(dm.dmPelsHeight);
+            else if (w.desktop_w > 0)
+                dw = w.desktop_w, dh = w.desktop_h;
+        }
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        bool wine = ntdll && GetProcAddress(ntdll, "wine_get_version");
+        if (const char* t = std::getenv("MUA3_SETUP_TEST_DISPLAY")) { // developer test: "WxH" or "WxH,wine"
+            int x = 0, y = 0;
+            if (std::sscanf(t, "%dx%d", &x, &y) == 2)
+                dw = x, dh = y;
+            if (std::strstr(t, "wine"))
+                wine = true;
+        }
+        const bool deck = wine && dw == 1280 && dh == 800;
         if (fresh) {
-            if (w.desktop_w > 0)
-                c.width = w.desktop_w, c.height = w.desktop_h;
+            if (dw > 0)
+                c.width = dw, c.height = dh; // (else the game's own default)
             c.fullscreen = true; // a PC game starts fullscreen; F11 / the GRAPHICS page change it
             c.save_dir = "save";
             c.game_dir = "game";
+            c.docked = !deck;
+            Log(w, fmt::format("Settings: {}x{} fullscreen{}", c.width, c.height,
+                               deck ? " (Steam Deck: handheld)" : dw > 0 ? " (the main display)" : " (display not found)"));
+        } else if (!wine) {
+            c.docked = true; // (as every build did before; under Wine the player's handheld / docked choice stays)
         }
         c.language = w.language;
-        c.docked = true;
         c.Save(ini);
     }
     // the icon (the executable gets it, and the shortcuts / Apps entry use mua3.ico)
