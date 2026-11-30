@@ -90,8 +90,10 @@ constexpr u32 kOurs = 0xFE000000; // our strings: kOurs + index (the game's hash
 
 enum RowType : u32 { kButton = 0, kTwoChoices = 1, kArrows = 2 };
 
-constexpr std::pair<int, int> kResolutions[] = {{1280, 720},  {1600, 900},  {1920, 1080}, {2560, 1440}, {3200, 1800},
-                                                {3840, 2160}, {2560, 1080}, {3440, 1440}, {5120, 2880}};
+// (16:10 next to their 16:9 neighbours; the setting is stored as width and height, so the order is free)
+constexpr std::pair<int, int> kResolutions[] = {{1280, 720},  {1280, 800},  {1600, 900},  {1920, 1080}, {1920, 1200},
+                                                {2560, 1440}, {2560, 1600}, {3200, 1800}, {3840, 2160}, {2560, 1080},
+                                                {3440, 1440}, {5120, 2880}};
 constexpr int kRates[] = {30, 60, 72, 90, 120, 144, 165, 240}; // as the launcher offers them
 constexpr int kLimits[] = {0, 30, 60, 72, 90, 120, 144, 165, 240};
 
@@ -293,7 +295,7 @@ void BuildPages() {
         {Text(u"WINDOWED"), Text(u"FULLSCREEN")});
     std::vector<u32> res;
     for (auto [w, h] : kResolutions)
-        res.push_back(Text(U16(fmt::format("{} x {}", w, h))));
+        res.push_back(Text(U16(fmt::format("{} x {}{}", w, h, w == 1280 && h == 800 ? " (STEAM DECK)" : ""))));
     g_custom_res = Text(u"", 24);
     res.push_back(g_custom_res);
     add(Text(u"RESOLUTION"), Text(u"The window's size in windowed mode.\r\nFullscreen uses the monitor's resolution."),
