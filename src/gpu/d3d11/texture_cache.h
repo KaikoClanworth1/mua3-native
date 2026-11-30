@@ -60,6 +60,11 @@ public:
     ID3D11ShaderResourceView* Get(const TicEntry& tic, const shader::TextureUse& use, u32& swizzle_out);
     ID3D11SamplerState* GetSampler(const u32* tsc, bool compare);
     size_t SamplerCount() const { return samplers_.size(); }
+    // MUA3_VRAM_BREAKDOWN: textures held (count, bytes), of those unused for `idle` frames or more, and staging
+    struct VramStats {
+        u64 count = 0, bytes = 0, idle_count = 0, idle_bytes = 0, staging_bytes = 0, updatable_bytes = 0;
+    };
+    VramStats Vram(u64 idle) const;
     void Invalidate(u64 gpu_va, u64 size);
     void NextFrame();
     u64 reuploads = 0, uploads = 0, unchanged_rewrites = 0, tracked_bytes = 0;

@@ -12,6 +12,8 @@
 
 #include <algorithm>
 
+#include <windows.h>
+#include <psapi.h>
 #include <d3d11_1.h>
 #include <d3d11sdklayers.h>
 #include <dxgi1_4.h>
@@ -307,6 +309,55 @@ static SeenState g_seen;
 } // namespace
 
 // Per-renderer pooled GPU buffers and state objects.
+u32 FormatBytes(DXGI_FORMAT f, bool& bc); // (frame_capture.cpp)
+
+u64 ResourceBytes(ID3D11Resource* r) {
+    if (!r)
+        return 0;
+    D3D11_RESOURCE_DIMENSION dim;
+    r->GetType(&dim);
+    auto texels = [](DXGI_FORMAT f, u64 w, u64 h, u64 d) -> u64 {
+        bool bc = false;
+        u64 bpe = FormatBytes(f, bc);
+        if (!bpe)
+            bpe = (f >= DXGI_FORMAT_R32G32B32_TYPELESS && f <= DXGI_FORMAT_R32G32B32_SINT) ? 12 : 4;
+        return bc ? ((w + 3) / 4) * ((h + 3) / 4) * d * bpe : w * h * d * bpe;
+    };
+    switch (dim) {
+    case D3D11_RESOURCE_DIMENSION_BUFFER: {
+        D3D11_BUFFER_DESC d;
+        static_cast<ID3D11Buffer*>(r)->GetDesc(&d);
+        return d.ByteWidth;
+    }
+    case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
+        D3D11_TEXTURE1D_DESC d;
+        static_cast<ID3D11Texture1D*>(r)->GetDesc(&d);
+        u64 n = 0;
+        for (u32 m = 0; m < std::max(d.MipLevels, 1u); m++)
+            n += texels(d.Format, std::max(d.Width >> m, 1u), 1, 1);
+        return n * d.ArraySize;
+    }
+    case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
+        D3D11_TEXTURE2D_DESC d;
+        static_cast<ID3D11Texture2D*>(r)->GetDesc(&d);
+        u64 n = 0;
+        for (u32 m = 0; m < std::max(d.MipLevels, 1u); m++)
+            n += texels(d.Format, std::max(d.Width >> m, 1u), std::max(d.Height >> m, 1u), 1);
+        return n * d.ArraySize * std::max(d.SampleDesc.Count, 1u);
+    }
+    case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
+        D3D11_TEXTURE3D_DESC d;
+        static_cast<ID3D11Texture3D*>(r)->GetDesc(&d);
+        u64 n = 0;
+        for (u32 m = 0; m < std::max(d.MipLevels, 1u); m++)
+            n += texels(d.Format, std::max(d.Width >> m, 1u), std::max(d.Height >> m, 1u), std::max(d.Depth >> m, 1u));
+        return n;
+    }
+    default:
+        return 0;
+    }
+}
+
 class DrawContext {
 public:
     explicit DrawContext(ID3D11Device* dev) : dev_(dev) {}
@@ -537,6 +588,22 @@ private:
             ctx_->Unmap(b, 0);
         }
     }
+public:
+    // MUA3_VRAM_BREAKDOWN: constant buffers (per-slot and the ring), vertex/index streaming buffers, raw (SRV) buffers
+    void VramBytes(u64& constant, u64& geometry, u64& raw) const {
+        for (auto& [k, b] : cbufs_)
+            constant += ResourceBytes(b.buf.Get());
+        constant += ResourceBytes(ring_.Get());
+        geometry += ResourceBytes(geom_.Get()) + ResourceBytes(index_.Get()) + ResourceBytes(default_attrib.Get());
+        for (auto& [k, b] : vbufs_)
+            geometry += ResourceBytes(b.buf.Get());
+        for (auto& [k, b] : raw_)
+            raw += ResourceBytes(b.buf.Get());
+        for (auto& [k, b] : raw_by_addr_)
+            raw += ResourceBytes(b.raw.buf.Get());
+    }
+
+private:
     struct Cb {
         ComPtr<ID3D11Buffer> buf;
         u32 size = 0;
@@ -828,6 +895,194 @@ static void LogUploads() {
              std::getenv("MUA3_UPLOAD_RING") && std::getenv("MUA3_UPLOAD_RING")[0] == '0' ? "UpdateSubresource" : "the upload ring",
              secs, mb(total) / secs, mb(b[kUpComputeSync]), mb(b[kUpComputeMerge]), mb(b[kUpGeometry]), mb(b[kUpBufferWhole]),
              mb(b[kUpTexturePartial]), mb(b[kUpTextureWhole]), mb(b[kUpTextureReuse]));
+}
+
+// MUA3_MEM_BREAKDOWN=1: the process's committed memory by kind (VirtualQuery over the whole address space), the largest
+// private allocations outside the guest's reservation, and our own big holders (Steam Deck: ~8 GB at the title).
+// MUA3_VRAM_BREAKDOWN=1: video memory by kind, every 10 s, from the descriptions of what we hold; the rest of DXGI's
+// figure is the driver's and the upscalers' own (DLSS / FSR 3 internals, the swap chain, shader objects' code).
+void D3D11Renderer::LogVramBreakdown() {
+    static const bool on = std::getenv("MUA3_VRAM_BREAKDOWN") != nullptr;
+    if (!on)
+        return;
+    static auto last = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (last != std::chrono::steady_clock::time_point{} && now - last < std::chrono::seconds(10))
+        return;
+    last = now;
+    auto mb = [](u64 v) { return double(v) / 1048576.0; };
+    constexpr u64 kIdle = 600; // frames (10 s at 60 fps): what a "not used for a while" eviction could free
+    // textures
+    const TextureCache::VramStats tv = textures_->Vram(kIdle);
+    // render targets: the guest's surfaces (with their sub-region and hazard copies), and our own full-screen targets
+    u64 rt = 0, rt_idle = 0, rt_extra = 0, rt_n = 0, rt_idle_n = 0, rt_depth = 0;
+    for (auto& [k, s] : surfaces_) {
+        const u64 b = ResourceBytes(s->tex.Get()) + ResourceBytes(s->sub_tex.Get()) + ResourceBytes(s->copy_tex.Get());
+        rt += b, rt_n++;
+        if (s->depth)
+            rt_depth += b;
+        if (frame_counter_ - s->last_use >= kIdle)
+            rt_idle += b, rt_idle_n++;
+    }
+    for (auto& t : comp_tex_)
+        rt_extra += ResourceBytes(t.Get());
+    for (auto& t : fsr_tex_)
+        rt_extra += ResourceBytes(t.Get());
+    rt_extra += ResourceBytes(vel_tex_.Get()) + ResourceBytes(frame_tex_.Get());
+    // buffers
+    u64 compute = 0, compute_prev = 0, geom_cache = 0, cb = 0, geom_stream = 0, raw = 0, staging = 0, misc = 0;
+    for (auto& b : gbufs_)
+        compute += ResourceBytes(b->buf.Get()), compute_prev += ResourceBytes(b->prev.Get());
+    for (auto* cache : {&index_cache_, &vertex_cache_})
+        for (auto& [k, g] : *cache)
+            geom_cache += ResourceBytes(g.buf.Get());
+    if (g_dc)
+        g_dc->VramBytes(cb, geom_stream, raw);
+    for (auto& b : staging_pool_)
+        staging += ResourceBytes(b.Get());
+    for (auto& b : mask_pool_)
+        staging += ResourceBytes(b.Get());
+    for (auto& r : readbacks_)
+        staging += ResourceBytes(r.staging.Get()) + ResourceBytes(r.mask.Get());
+    misc += ResourceBytes(up_ring_.Get()) + ResourceBytes(quad_args_buf_.Get()) + ResourceBytes(quad_index_buf_.Get()) +
+            ResourceBytes(diff_mask_.Get()) + ResourceBytes(diff_cb_.Get());
+    // DXGI's figure
+    u64 cur = 0, budget = 0, sys = 0;
+    {
+        Microsoft::WRL::ComPtr<IDXGIDevice> dd;
+        Microsoft::WRL::ComPtr<IDXGIAdapter> ad;
+        Microsoft::WRL::ComPtr<IDXGIAdapter3> ad3;
+        DXGI_QUERY_VIDEO_MEMORY_INFO vm{}, sm{};
+        if (SUCCEEDED(dev_->QueryInterface(IID_PPV_ARGS(&dd))) && SUCCEEDED(dd->GetAdapter(&ad)) && SUCCEEDED(ad.As(&ad3)) &&
+            SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vm))) {
+            ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &sm);
+            cur = vm.CurrentUsage, budget = vm.Budget, sys = sm.CurrentUsage;
+        }
+    }
+    const u64 bufs = compute + compute_prev + geom_cache + cb + geom_stream + raw + staging + misc;
+    const u64 ours = tv.bytes + tv.staging_bytes + rt + rt_extra + bufs;
+    LOG_INFO("VRAM", "frame {}: DXGI in use {:.0f} MB (budget {:.0f} MB, system-memory segment {:.0f} MB); ours {:.0f} MB, "
+                     "the rest (driver, DLSS/FSR 3 internals, swap chain, shader code) {:.0f} MB",
+             frame_counter_, mb(cur), mb(budget), mb(sys), mb(ours), cur > ours ? mb(cur - ours) : 0.0);
+    LOG_INFO("VRAM", "  textures {:.0f} MB in {} (idle 10 s+: {:.0f} MB in {}; updatable {:.0f} MB), staging {:.0f} MB",
+             mb(tv.bytes), tv.count, mb(tv.idle_bytes), tv.idle_count, mb(tv.updatable_bytes), mb(tv.staging_bytes));
+    LOG_INFO("VRAM", "  render targets {:.0f} MB in {} surfaces (depth {:.0f} MB; idle 10 s+: {:.0f} MB in {}), "
+                     "upscale/AA/velocity/frame {:.0f} MB",
+             mb(rt), rt_n, mb(rt_depth), mb(rt_idle), rt_idle_n, mb(rt_extra));
+    LOG_INFO("VRAM", "  buffers {:.0f} MB: compute {:.0f} (+{:.0f} diff copies) in {}, cached index/vertex {:.0f} in {}, "
+                     "constant {:.0f}, streamed vertex/index {:.0f}, raw {:.0f}, readback staging {:.0f}, upload ring etc {:.0f}",
+             mb(bufs), mb(compute), mb(compute_prev), gbufs_.size(), mb(geom_cache), index_cache_.size() + vertex_cache_.size(),
+             mb(cb), mb(geom_stream), mb(raw), mb(staging), mb(misc));
+    LOG_INFO("VRAM", "  shaders: {} programs, {} driver objects live", shaders_->Count(), shaders_->live_objects.load());
+}
+
+void D3D11Renderer::LogMemoryBreakdown() {
+    static const bool on = std::getenv("MUA3_MEM_BREAKDOWN") != nullptr;
+    if (!on)
+        return;
+    static auto last = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (last != std::chrono::steady_clock::time_point{} && now - last < std::chrono::seconds(30))
+        return;
+    last = now;
+    const u8* gbase = G().Mem().Base();
+    const u8* gend = gbase + core::layout::kSpaceEnd;
+    u64 guest = 0, image_exe = 0, image_other = 0, mapped = 0, priv = 0, priv_small = 0, regions = 0;
+    u64 res_guest = 0, res_image = 0, res_mapped = 0, res_priv = 0; // resident (in the working set)
+    std::map<const void*, u64> alloc; // private allocations outside the guest space: allocation base -> committed
+    std::map<const void*, std::pair<u64, u64>> maps; // mapped views: allocation base -> (committed, resident)
+    // Pages in the working set, region by region (QueryWorkingSetEx, at most 64K pages a call)
+    static std::vector<PSAPI_WORKING_SET_EX_INFORMATION> ws;
+    auto resident = [&](const u8* b, u64 n) {
+        u64 r = 0;
+        for (u64 off = 0; off < n;) {
+            const u64 pages = std::min<u64>((n - off) >> 12, 65536);
+            if (!pages)
+                break;
+            ws.resize(pages);
+            for (u64 i = 0; i < pages; i++)
+                ws[i].VirtualAddress = const_cast<u8*>(b + off + (i << 12));
+            if (QueryWorkingSetEx(GetCurrentProcess(), ws.data(), DWORD(pages * sizeof(ws[0]))))
+                for (u64 i = 0; i < pages; i++)
+                    r += ws[i].VirtualAttributes.Valid ? 4096 : 0;
+            off += pages << 12;
+        }
+        return r;
+    };
+    HMODULE exe = GetModuleHandleW(nullptr);
+    MEMORY_BASIC_INFORMATION mbi;
+    for (const u8* p = nullptr; VirtualQuery(p, &mbi, sizeof(mbi)) == sizeof(mbi);) {
+        regions++;
+        const u8* next = static_cast<const u8*>(mbi.BaseAddress) + mbi.RegionSize;
+        if (mbi.State == MEM_COMMIT) {
+            const u64 n = mbi.RegionSize;
+            const u8* b = static_cast<const u8*>(mbi.BaseAddress);
+            const u64 r = resident(b, n);
+            if (b >= gbase && b < gend)
+                guest += n, res_guest += r;
+            else if (mbi.Type == MEM_IMAGE)
+                (mbi.AllocationBase == exe ? image_exe : image_other) += n, res_image += r;
+            else if (mbi.Type == MEM_MAPPED) {
+                mapped += n, res_mapped += r;
+                maps[mbi.AllocationBase].first += n;
+                maps[mbi.AllocationBase].second += r;
+            } else {
+                priv += n, res_priv += r;
+                alloc[mbi.AllocationBase] += n;
+            }
+        }
+        if (next <= p)
+            break;
+        p = next;
+    }
+    std::vector<std::pair<u64, const void*>> big;
+    for (auto& [b, n] : alloc) {
+        if (n >= (16u << 20))
+            big.push_back({n, b});
+        else
+            priv_small += n;
+    }
+    std::sort(big.rbegin(), big.rend());
+    std::string top;
+    for (size_t i = 0; i < big.size() && i < 12; i++)
+        top += fmt::format(" {:p}:{}MB", big[i].second, big[i].first >> 20);
+    // our own holders
+    u64 snap = 0, snap_prev = 0;
+    for (auto& b : gbufs_)
+        snap += b->snapshot.capacity(), snap_prev += b->prev_capacity;
+    u64 geom_ranges = 0;
+    for (auto& [k, g] : index_cache_)
+        geom_ranges += g.cpu_ranges.capacity() * sizeof(GpuBuf::CpuRange);
+    for (auto& [k, g] : vertex_cache_)
+        geom_ranges += g.cpu_ranges.capacity() * sizeof(GpuBuf::CpuRange);
+    auto mb = [](u64 v) { return v >> 20; };
+    LOG_INFO("Memory", "committed by kind: guest {} MB, mua3.exe image {} MB, other images {} MB, mapped {} MB, other private "
+                       "{} MB ({} MB in allocations under 16 MB; {} regions)", mb(guest), mb(image_exe), mb(image_other),
+             mb(mapped), mb(priv), mb(priv_small), regions);
+    LOG_INFO("Memory", "  largest private allocations outside the guest:{}", top.empty() ? " none" : top);
+    LOG_INFO("Memory", "  resident (in RAM): guest {} MB, images {} MB, mapped {} MB, other private {} MB", res_guest >> 20,
+             res_image >> 20, res_mapped >> 20, res_priv >> 20);
+    {
+        std::vector<std::pair<u64, const void*>> mv;
+        for (auto& [base, cr] : maps)
+            mv.push_back({cr.first, base});
+        std::sort(mv.rbegin(), mv.rend());
+        std::string names;
+        for (size_t i = 0; i < mv.size() && i < 8; i++) {
+            wchar_t path[MAX_PATH]{};
+            GetMappedFileNameW(GetCurrentProcess(), const_cast<void*>(mv[i].second), path, MAX_PATH);
+            std::wstring w(path);
+            const size_t slash = w.find_last_of(L"\\/");
+            const std::wstring tail = slash == std::wstring::npos ? w : w.substr(slash + 1);
+            names += fmt::format(" {}:{}MB({}MB resident)", std::string(tail.begin(), tail.end()).empty() ? "(anonymous)"
+                                                                                                          : std::string(tail.begin(), tail.end()),
+                                 mv[i].first >> 20, maps[mv[i].second].second >> 20);
+        }
+        LOG_INFO("Memory", "  largest mapped views:{}", names.empty() ? " none" : names);
+    }
+    LOG_INFO("Memory", "  ours: compute buffers {} ({} MB CPU snapshots, {} MB GPU diff copies), index/vertex caches {}/{}, "
+                       "surfaces {}, shaders {}", gbufs_.size(), mb(snap), mb(snap_prev), index_cache_.size(),
+             vertex_cache_.size(), surfaces_.size(), shaders_ ? shaders_->Count() : 0);
 }
 
 Surface* D3D11Renderer::FindSurfaceByGpu(u64 gpu_va) {
@@ -4086,6 +4341,8 @@ void D3D11Renderer::Present(const PresentInfo& p) {
         capture_ = nullptr; // written: the bug capture thread frees it
     }
     LogUploads();
+    LogMemoryBreakdown();
+    LogVramBreakdown();
     presented_cpu_.insert(p.cpu_addr);
     {
         std::vector<PixelReq> reqs;

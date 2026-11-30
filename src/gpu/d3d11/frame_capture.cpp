@@ -20,6 +20,9 @@ u64 Fnv(const void* p, size_t n) {
 }
 
 // Bytes per texel, or per 4x4 block for block-compressed formats (bc = true); 0: not written.
+} // namespace
+
+// (also the renderer's ResourceBytes)
 u32 FormatBytes(DXGI_FORMAT f, bool& bc) {
     bc = false;
     switch (f) {
@@ -55,6 +58,8 @@ u32 FormatBytes(DXGI_FORMAT f, bool& bc) {
         return f <= DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ? 4 : 0; // the remaining common formats are 32-bit
     }
 }
+
+namespace {
 
 // A 2D (array, cube) or 3D staging texture as a DDS file with a DX10 header.
 void WriteDds(const fs::path& path, const TexDesc& td, ID3D11DeviceContext* ctx, ID3D11Resource* st) {

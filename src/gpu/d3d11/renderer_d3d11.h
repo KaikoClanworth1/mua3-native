@@ -38,6 +38,9 @@ enum UploadSite { kUpComputeSync, kUpComputeMerge, kUpGeometry, kUpBufferWhole, 
 void CountUpload(UploadSite site, u64 bytes);
 struct HostShader;
 
+// Bytes a buffer or texture takes (all mips, array slices and samples; block-compressed formats by block)
+u64 ResourceBytes(ID3D11Resource* r);
+
 struct Surface {
     u64 gpu_va = 0, cpu_va = 0;
     u32 width = 0, height = 0, format = 0; // as the guest sees it
@@ -198,6 +201,10 @@ private:
 
 public:
     u64 CodeGeneration() const override { return code_generation_; }
+    // MUA3_MEM_BREAKDOWN=1 (debug): where the process's committed memory is, every 30 s (Steam Deck footprint)
+    void LogMemoryBreakdown();
+    // MUA3_VRAM_BREAKDOWN=1 (debug): video memory by kind (textures, render targets, buffers, shaders) every 10 s
+    void LogVramBreakdown();
 
 private:
     void EmulateCullingGs();
