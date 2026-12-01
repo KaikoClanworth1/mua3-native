@@ -2006,6 +2006,21 @@ u32 ShaderCache::WarmDriverCache(u32* already_warm) {
     }
     u32 kernels = 0;
     double total_ms = 0, slowest_ms = 0;
+    // Progress on stdout (the setup's window): a big kernel can take a Steam Deck's driver over a minute, ~10 min for
+    // all of them, so the player sees which one of how many, and that it is still working
+    u32 to_do = 0;
+    for (auto& [hash, sp] : shaders_)
+        if (sp->stage == shader::Stage::Compute && sp->state == HostShader::Ready && sp->ok && !sp->dxbc.empty() &&
+            !(!version.empty() && warmed.count(Hash64(sp->dxbc.data(), sp->dxbc.size()))))
+            to_do++;
+    const auto c0 = std::chrono::steady_clock::now();
+    auto last_say = c0 - std::chrono::minutes(1);
+    auto say = [&](const std::string& line) {
+        std::fputs(line.c_str(), stdout);
+        std::fputc(10, stdout); // newline
+        std::fflush(stdout);
+        last_say = std::chrono::steady_clock::now();
+    };
     for (auto& [hash, sp] : shaders_) {
         HostShader& s = *sp;
         if (!ctx || !zero_args || s.stage != shader::Stage::Compute || s.state != HostShader::Ready || !s.ok ||
@@ -2017,6 +2032,9 @@ u32 ShaderCache::WarmDriverCache(u32* already_warm) {
             continue;
         }
         const auto k0 = std::chrono::steady_clock::now();
+        if (k0 - last_say >= std::chrono::seconds(10))
+            say(fmt::format("Preparing compute programs in the graphics driver: {} of {} ({:.0f} s so far)...",
+                            kernels + 1, to_do, std::chrono::duration<double>(k0 - c0).count()));
         ComPtr<ID3D11ComputeShader> cs = s.cs;
         if (!cs && FAILED(dev_->CreateComputeShader(s.dxbc.data(), s.dxbc.size(), nullptr, &cs)))
             continue;
@@ -2030,8 +2048,13 @@ u32 ShaderCache::WarmDriverCache(u32* already_warm) {
             ctx->Flush();
             BOOL fin = FALSE;
             const auto cap = k0 + std::chrono::minutes(5);
-            while (ctx->GetData(done.Get(), &fin, sizeof(fin), 0) != S_OK && std::chrono::steady_clock::now() < cap)
+            while (ctx->GetData(done.Get(), &fin, sizeof(fin), 0) != S_OK && std::chrono::steady_clock::now() < cap) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                if (std::chrono::steady_clock::now() - last_say >= std::chrono::seconds(15))
+                    say(fmt::format("Still preparing compute program {} of {} (a large one: {:.0f} s; this can take "
+                                    "over a minute)...", kernels + 1, to_do,
+                                    std::chrono::duration<double>(std::chrono::steady_clock::now() - k0).count()));
+            }
         } else {
             ctx->Flush();
         }

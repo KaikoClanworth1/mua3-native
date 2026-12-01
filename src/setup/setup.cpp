@@ -328,6 +328,7 @@ struct Wizard {
     bool confirm_cancel = false;
     double built_minutes = 0;
     std::atomic<int> shader_total{0}, shader_left{-1}; // from the shader step's "X of N left" lines in build.log
+    std::atomic<bool> shader_driver{false}; // the step's graphics-driver part (its own counts: compute programs)
 
     // done
     bool want_desktop = true, want_start_menu = true;
@@ -1242,6 +1243,7 @@ void BuildThread(Wizard& w, std::vector<fs::path> files, fs::path keys) {
                 std::string tail(size_t(size - from), '\0');
                 log.read(tail.data(), tail.size());
                 int left = -1, total = 0;
+                bool driver = false; // the graphics driver's part (after the shaders; ~16 min on a Steam Deck)
                 for (size_t at = 0; at < tail.size();) {
                     size_t end = tail.find('\n', at);
                     if (end == std::string::npos)
@@ -1249,13 +1251,20 @@ void BuildThread(Wizard& w, std::vector<fs::path> files, fs::path keys) {
                     const std::string line = tail.substr(at, end - at);
                     int a = 0, b = 0;
                     if (std::sscanf(line.c_str(), " %d of %d left", &a, &b) == 2)
-                        left = a, total = b;
+                        left = a, total = b, driver = false;
                     else if (std::sscanf(line.c_str(), "Compiling %d shaders", &b) == 1)
-                        left = b, total = b;
+                        left = b, total = b, driver = false;
+                    else if (std::sscanf(line.c_str(), "Preparing compute programs in the graphics driver: %d of %d",
+                                         &a, &b) == 2 ||
+                             std::sscanf(line.c_str(), "Still preparing compute program %d of %d", &a, &b) == 2)
+                        left = b - a + 1, total = b, driver = true;
+                    else if (line.find("graphics driver") != std::string::npos)
+                        left = 0, driver = true;
                     at = end + 1;
                 }
                 if (total > 0)
                     w.shader_total = total, w.shader_left = left;
+                w.shader_driver = driver;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
@@ -1351,9 +1360,11 @@ float Overall(Wizard& w, int step, float* step_frac) {
     case Step::Translate: f = float(std::min(0.95, el / (8 * 60.0))); break;
     case Step::Compile: f = w.build.total ? float(w.build.done) / float(w.build.total) : 0.0f; break;
     case Step::Link: f = float(std::min(0.95, el / 90.0)); break;
-    case Step::Shaders: // the real count once the game reports it, a slow estimate before that
+    case Step::Shaders: // the real count once the game reports it, a slow estimate before that; the shaders are the
+                        // first 70%, the graphics driver's part (~16 of ~50 min on a Steam Deck) the rest
         f = w.shader_total > 0 && w.shader_left >= 0 ? float(w.shader_total - w.shader_left) / float(w.shader_total)
                                                      : float(std::min(0.10, el / (10 * 60.0)));
+        f = w.shader_driver ? 0.7f + 0.28f * (w.shader_left > 0 ? f : 1.0f) : 0.7f * f;
         break;
     default: f = 1; break;
     }
@@ -1469,7 +1480,11 @@ void BuildPage(Wizard& w) {
                 std::string name = kStepNames[k];
                 if (cur && Step(k) == Step::Compile && w.build.total > 0)
                     name += fmt::format("  ({} / {})", int(w.build.done), int(w.build.total));
-                if (cur && Step(k) == Step::Shaders && w.shader_total > 0 && w.shader_left >= 0)
+                if (cur && Step(k) == Step::Shaders && w.shader_driver)
+                    name += w.shader_left > 0 ? fmt::format("  (graphics driver: {} / {})",
+                                                            w.shader_total - w.shader_left + 1, int(w.shader_total))
+                                              : std::string("  (graphics driver: still working)");
+                else if (cur && Step(k) == Step::Shaders && w.shader_total > 0 && w.shader_left >= 0)
                     name += fmt::format("  ({} / {})", w.shader_total - w.shader_left, int(w.shader_total));
                 if (cur && Step(k) == Step::Read && w.install.bytes_total > 0)
                     name += fmt::format("  ({:.1f} / {:.1f} GB)", w.install.bytes_done / 1073741824.0, w.install.bytes_total / 1073741824.0);
