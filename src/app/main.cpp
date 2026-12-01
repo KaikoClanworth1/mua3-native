@@ -904,6 +904,9 @@ int main(int argc, char** argv) {
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         SetEnvironmentVariableW(L"_NT_SYMBOL_PATH", fs::path(exe).parent_path().c_str());
     }
+    // Proton / Wine: an install copied from a PC gets the graphics driver's shader step once, before the game boots
+    if (!headless)
+        gpu::PrepareDriverOnFirstStart(cfg.game_dir);
 
     core::System sys(cfg);
     std::string error;

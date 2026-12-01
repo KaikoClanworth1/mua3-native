@@ -317,6 +317,10 @@ int CompileServer();
 // from the game's romfs/SHADER files, compute programs from the locations in known_programs (main module and
 // romfs), plus the integer variants known to be drawn. Returns 0 when everything that could be built is built.
 int BuildShadersAhead(const fs::path& game_dir);
+// Under Wine, before the game boots: when shader_cache/driver_warmed.bin is not this graphics driver's (an install
+// built on a PC and copied to a Steam Deck), the setup's shader step runs first in a hidden child, behind a progress
+// window. Returns at once otherwise (and on Windows).
+void PrepareDriverOnFirstStart(const fs::path& game_dir);
 // `mua3 --bench-shaders [workers]` (developer check): the launch prewarm of ./shader_dump into ./shader_cache, timed
 // (run it in a folder whose shader_cache is empty for a cold cache). workers 0 = the in-game worker counts.
 int BenchShaders(unsigned build_workers);

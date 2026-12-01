@@ -1902,14 +1902,16 @@ static constexpr const char* kCacheTag = "|mesa_cache=";
 // then Hash64 of each vertex / pixel bytecode blob. Another driver (an update, another GPU) or a cleared driver cache
 // starts empty, so everything is handed over again; bytecode new to the pack (an update, a translator version) is the
 // only thing handed over otherwise.
-std::unordered_set<u64> ShaderCache::LoadWarmed(const std::string& version, u64* saved_cache_bytes) const {
-    std::unordered_set<u64> set;
+// Returns whether the record is this driver's (and, under Wine, its Mesa cache was not cleared since); `set` gets the
+// hashes when it is.
+static bool ReadWarmed(const fs::path& file, const std::string& version, std::unordered_set<u64>* set,
+                       u64* saved_cache_bytes) {
     if (saved_cache_bytes)
         *saved_cache_bytes = ~0ull;
-    const auto d = common::ReadFile(cache_dir_ / "driver_warmed.bin");
+    const auto d = common::ReadFile(file);
     u32 len = 0;
     if (d.size() < 4 || (std::memcpy(&len, d.data(), 4), d.size() < 4 + size_t(len)))
-        return set;
+        return false;
     std::string key(d.begin() + 4, d.begin() + 4 + len);
     u64 cache_bytes = ~0ull;
     if (const size_t t = key.find(kCacheTag); t != std::string::npos) {
@@ -1917,22 +1919,27 @@ std::unordered_set<u64> ShaderCache::LoadWarmed(const std::string& version, u64*
         key.resize(t);
     }
     if (key != version)
-        return set;
+        return false;
     if (UnderWine() && cache_bytes != ~0ull && cache_bytes >= (8ull << 20)) {
         const u64 now = MesaCacheBytes();
         if (now != ~0ull && now < cache_bytes / 4) {
             LOG_INFO("Shader", "graphics driver's shader cache was cleared ({} MB, {} MB when last prepared): every "
                      "shader handed over again", now >> 20, cache_bytes >> 20);
-            return set;
+            return false;
         }
     }
     if (saved_cache_bytes)
         *saved_cache_bytes = cache_bytes;
-    for (size_t p = 4 + len; p + 8 <= d.size(); p += 8) {
+    for (size_t p = 4 + len; set && p + 8 <= d.size(); p += 8) {
         u64 h;
         std::memcpy(&h, d.data() + p, 8);
-        set.insert(h);
+        set->insert(h);
     }
+    return true;
+}
+std::unordered_set<u64> ShaderCache::LoadWarmed(const std::string& version, u64* saved_cache_bytes) const {
+    std::unordered_set<u64> set;
+    ReadWarmed(cache_dir_ / "driver_warmed.bin", version, &set, saved_cache_bytes);
     return set;
 }
 
@@ -2167,13 +2174,11 @@ double WaitForDriverCompiles(std::chrono::seconds cap) {
 }
 
 // "<vendor id> <driver version>" of the device's adapter ("" when unknown): a new driver starts with an empty cache.
-std::string DriverVersion(ID3D11Device* dev) {
-    ComPtr<IDXGIDevice> dxgi;
-    ComPtr<IDXGIAdapter> adapter;
+static std::string AdapterDriverVersion(IDXGIAdapter* adapter) {
     DXGI_ADAPTER_DESC desc{};
     LARGE_INTEGER umd{};
-    if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&dxgi))) || FAILED(dxgi->GetAdapter(&adapter)) ||
-        FAILED(adapter->GetDesc(&desc)) || FAILED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd)))
+    if (!adapter || FAILED(adapter->GetDesc(&desc)) ||
+        FAILED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd)))
         return {};
     const u64 v = u64(umd.QuadPart);
     std::string s =
@@ -2183,6 +2188,277 @@ std::string DriverVersion(ID3D11Device* dev) {
         if (const std::string lib = WineVulkanDriver(desc.VendorId); !lib.empty())
             s += " " + lib;
     return s;
+}
+std::string DriverVersion(ID3D11Device* dev) {
+    ComPtr<IDXGIDevice> dxgi;
+    ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&dxgi))) || FAILED(dxgi->GetAdapter(&adapter)))
+        return {};
+    return AdapterDriverVersion(adapter.Get());
+}
+
+// ---------------------------------------------------------------- first start under Wine
+// A Steam Deck install is built on a Windows PC and copied over (the setup cannot build under Proton): its shader pack
+// is complete, but the Deck's driver step (DXVK / RADV building the compute pipelines and the shaders into Mesa's
+// cache, ~15 min) never ran, and a level's first dispatches of the big kernels froze it for 60-70 s each. On a start
+// under Wine whose driver_warmed.bin is not this driver's (a copied PC install: "10de ..."; a Mesa update; a cleared
+// cache), the setup's shader step runs first as a hidden child (`--build-shaders`: pack hits, then the driver step),
+// behind a small window with its progress; then the game boots. Closing the window, a failure or 40 minutes: the
+// game boots anyway (the old behaviour). MUA3_NO_FIRST_START_PREP=1 skips it (tests).
+namespace {
+struct PrepState {
+    std::mutex m;
+    std::string line = "Starting...";
+    float frac = 0;
+    std::chrono::steady_clock::time_point wait_start{};
+};
+PrepState* g_prep = nullptr;
+HWND g_prep_wnd = nullptr;
+bool g_prep_closed = false;
+
+LRESULT CALLBACK PrepWndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CLOSE:
+        g_prep_closed = true;
+        return 0;
+    case WM_TIMER:
+        InvalidateRect(w, nullptr, TRUE);
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(w, &ps);
+        RECT rc;
+        GetClientRect(w, &rc);
+        FillRect(dc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(235, 235, 235));
+        std::string line;
+        float frac = 0;
+        if (g_prep) {
+            std::lock_guard lock(g_prep->m);
+            line = g_prep->line;
+            frac = g_prep->frac;
+        }
+        const int W = rc.right, pad = 24;
+        HFONT big = CreateFontA(30, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                                "Segoe UI");
+        HFONT small_font = CreateFontA(19, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                                  "Segoe UI");
+        HGDIOBJ old = SelectObject(dc, big);
+        RECT t{pad, 20, W - pad, 60};
+        DrawTextA(dc, "Preparing shaders for your graphics driver", -1, &t, DT_LEFT | DT_SINGLELINE);
+        SelectObject(dc, small_font);
+        RECT t2{pad, 64, W - pad, 112};
+        DrawTextA(dc,
+                  "First start on this device: about 15 minutes, once. The game starts by itself when it is done.",
+                  -1, &t2, DT_LEFT | DT_WORDBREAK);
+        RECT bar{pad, 124, W - pad, 150};
+        HBRUSH back = CreateSolidBrush(RGB(60, 60, 60)), fill = CreateSolidBrush(RGB(70, 140, 230));
+        FillRect(dc, &bar, back);
+        RECT f = bar;
+        f.right = bar.left + LONG(float(bar.right - bar.left) * std::clamp(frac, 0.0f, 1.0f));
+        FillRect(dc, &f, fill);
+        DeleteObject(back);
+        DeleteObject(fill);
+        SetTextColor(dc, RGB(190, 190, 190));
+        RECT t3{pad, 160, W - pad, 205};
+        DrawTextA(dc, line.c_str(), -1, &t3, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        SetTextColor(dc, RGB(140, 140, 140));
+        RECT t4{pad, 212, W - pad, 252};
+        DrawTextA(dc, "Closing this window skips it: some levels may then pause for up to a minute the first time.",
+                  -1, &t4, DT_LEFT | DT_WORDBREAK);
+        SelectObject(dc, old);
+        DeleteObject(big);
+        DeleteObject(small_font);
+        EndPaint(w, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcA(w, msg, wp, lp);
+}
+
+// The child's stdout line -> the window's text and bar (the setup's stages: shaders 0-10%, compute 10-75%, the
+// driver's cache settling 75-98%)
+void PrepLine(PrepState& st, const std::string& line) {
+    int a = 0, b = 0;
+    double secs = 0;
+    std::lock_guard lock(st.m);
+    if (std::sscanf(line.c_str(), " %d of %d left", &a, &b) == 2 && b > 0) {
+        st.frac = 0.10f * float(b - a) / float(b);
+        st.line = fmt::format("Shaders: {} / {}", b - a, b);
+    } else if ((std::sscanf(line.c_str(), "Preparing compute programs in the graphics driver: %d of %d", &a, &b) == 2 ||
+                std::sscanf(line.c_str(), "Still preparing compute program %d of %d", &a, &b) == 2) &&
+               b > 0) {
+        st.frac = 0.10f + 0.65f * float(a - 1) / float(b);
+        st.line = line.rfind("Still", 0) == 0 ? fmt::format("Graphics driver: {} / {} (a large one, this can take "
+                                                            "over a minute)", a, b)
+                                              : fmt::format("Graphics driver: {} / {}", a, b);
+    } else if (line.rfind("Preparing ", 0) == 0 && line.find("shaders in the graphics driver") != std::string::npos) {
+        st.frac = std::max(st.frac, 0.75f);
+        st.wait_start = std::chrono::steady_clock::now();
+        st.line = "Graphics driver: still working";
+    } else if (std::sscanf(line.c_str(), "The graphics driver is still compiling (%lf s", &secs) == 1) {
+        st.frac = std::max(st.frac, 0.75f + 0.23f * float(std::min(1.0, secs / 420.0)));
+        st.line = "Graphics driver: still working";
+    } else if (line.rfind("Compiling ", 0) == 0) {
+        st.line = "Shaders: checking the shader pack";
+    }
+}
+} // namespace
+
+static void PrepareDriver(const fs::path& game_dir, int test) {
+    if ((!UnderWine() && !test) || std::getenv("MUA3_NO_FIRST_START_PREP") || std::getenv("MUA3_NO_DRIVER_WARM"))
+        return;
+    std::error_code ec;
+    const fs::path cache = "shader_cache";
+    if (!fs::exists(cache / fmt::format("pack_v{}.bin", kTranslatorVersion), ec)) {
+        LOG_INFO("Shader", "first start: no shader pack, no driver step (the game compiles shaders as it goes)");
+        return;
+    }
+    // this driver's key, from the first adapter (DXVK: the GPU), without a device
+    std::string version;
+    {
+        ComPtr<IDXGIFactory1> factory;
+        ComPtr<IDXGIAdapter1> adapter;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumAdapters1(0, &adapter)))
+            version = AdapterDriverVersion(adapter.Get());
+    }
+    if (version.empty()) {
+        LOG_WARN("Shader", "first start: graphics driver not identified, no driver step");
+        return;
+    }
+    if (ReadWarmed(cache / "driver_warmed.bin", version, nullptr, nullptr)) {
+        LOG_INFO("Shader", "first start: graphics driver {} already prepared", version);
+        return;
+    }
+    LOG_INFO("Shader", "first start under Wine: the graphics driver ({}) has not had this install's shaders; running "
+             "the setup's shader step first", version);
+    // the child: hidden, its stdout through a pipe
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) {
+        LOG_WARN("Shader", "first start: no pipe ({}), no driver step", GetLastError());
+        return;
+    }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    wchar_t self[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(self) + L"\" --build-shaders \"" + game_dir.wstring() + L"\"";
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    // (stderr: the child's log lines, which its build_shaders.log has; stdout has its progress lines)
+    const HANDLE nul = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0,
+                                   nullptr);
+    si.hStdOutput = wr;
+    si.hStdError = nul != INVALID_HANDLE_VALUE ? nul : wr;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi{};
+    const BOOL started = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr,
+                                        &si, &pi);
+    CloseHandle(wr);
+    if (nul != INVALID_HANDLE_VALUE)
+        CloseHandle(nul);
+    if (!started) {
+        LOG_WARN("Shader", "first start: the shader step did not start ({}); booting", GetLastError());
+        CloseHandle(rd);
+        return;
+    }
+    PrepState st;
+    g_prep = &st;
+    std::atomic<bool> reader_done{false};
+    std::thread reader([&] {
+        std::string buf;
+        char chunk[4096];
+        DWORD got = 0;
+        while (ReadFile(rd, chunk, sizeof(chunk), &got, nullptr) && got) {
+            buf.append(chunk, got);
+            for (size_t nl; (nl = buf.find('\n')) != std::string::npos;) {
+                std::string line = buf.substr(0, nl);
+                buf.erase(0, nl + 1);
+                if (!line.empty() && line.back() == '\r')
+                    line.pop_back();
+                if (line.empty())
+                    continue;
+                LOG_INFO("Shader", "first start: {}", line);
+                PrepLine(st, line);
+            }
+        }
+        reader_done = true;
+    });
+    // the window
+    WNDCLASSA wc{};
+    wc.lpfnWndProc = PrepWndProc;
+    wc.hInstance = GetModuleHandleA(nullptr);
+    wc.lpszClassName = "MUA3DriverPrep";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassA(&wc);
+    const int ww = 760, wh = 300;
+    g_prep_wnd = CreateWindowExA(0, wc.lpszClassName, "Marvel Ultimate Alliance 3: preparing shaders",
+                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | (test ? 0 : WS_VISIBLE),
+                                 (GetSystemMetrics(SM_CXSCREEN) - ww) / 2, (GetSystemMetrics(SM_CYSCREEN) - wh) / 2, ww,
+                                 wh, nullptr, nullptr, wc.hInstance, nullptr);
+    if (g_prep_wnd) {
+        SetTimer(g_prep_wnd, 1, 250, nullptr);
+        if (test)
+            ShowWindow(g_prep_wnd, SW_SHOWNOACTIVATE);
+        else
+            SetForegroundWindow(g_prep_wnd);
+    } else {
+        LOG_WARN("Shader", "first start: no progress window ({}); preparing anyway", GetLastError());
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const char* outcome = "done";
+    for (;;) {
+        const DWORD r = MsgWaitForMultipleObjects(1, &pi.hProcess, FALSE, 250, QS_ALLINPUT);
+        if (r == WAIT_OBJECT_0)
+            break;
+        for (MSG msg; PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE);) {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        if (g_prep_closed) {
+            outcome = "skipped (window closed)";
+            TerminateProcess(pi.hProcess, 1);
+            break;
+        }
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::minutes(40)) {
+            outcome = "stopped after 40 minutes";
+            TerminateProcess(pi.hProcess, 1);
+            break;
+        }
+    }
+    WaitForSingleObject(pi.hProcess, 10000);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    // (a compile server the child left running could hold the pipe open: the read is cancelled after 5 s)
+    for (int i = 0; i < 50 && !reader_done; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (!reader_done)
+        CancelSynchronousIo(reader.native_handle());
+    reader.join();
+    CloseHandle(rd);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (g_prep_wnd)
+        DestroyWindow(g_prep_wnd), g_prep_wnd = nullptr;
+    UnregisterClassA(wc.lpszClassName, wc.hInstance);
+    g_prep = nullptr;
+    LOG_INFO("Shader", "first start: shader step {} in {:.0f} s (exit code {}){}", outcome,
+             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), code,
+             std::strcmp(outcome, "done") == 0 && code != 0 ? "; booting anyway" : "");
+}
+void PrepareDriverOnFirstStart(const fs::path& game_dir) {
+    // (MUA3_TEST_FIRST_START_PREP=1: the same on Windows, to test the window and the child, its window shown without
+    // taking the focus; =2 also ends the process afterwards, whatever it did, instead of booting)
+    const int test = [] {
+        const char* e = std::getenv("MUA3_TEST_FIRST_START_PREP");
+        return e && (*e == '1' || *e == '2') ? *e - '0' : 0;
+    }();
+    PrepareDriver(game_dir, test);
+    if (test == 2) {
+        LOG_INFO("Shader", "first start: test run (MUA3_TEST_FIRST_START_PREP=2), not booting");
+        std::exit(0); // (flushes the log)
+    }
 }
 
 // Wine: driver_warmed.bin's Mesa cache size kept current (the cache grows as the game plays and the driver finishes
