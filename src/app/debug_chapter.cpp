@@ -27,6 +27,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <vector>
 #include <windows.h>
 
 namespace app::debug_chapter {
@@ -97,51 +98,81 @@ bool SetFields(const fs::path& acct, int chapter, int section, int point, std::s
 }
 
 // The running game keeps its save data in guest memory and autosaves it back over save00, so a jump written only to
-// the file never reaches the next CONTINUE (the stage sweep's parked -Chain). The file is a plain dump of that data:
-// find each in-memory copy by the 16 bytes before the first chapter field (as the file has them), check that the two
-// chapter fields and the checkpoint there hold what the file holds, and set the same fields in memory. Committed
-// guest memory only (VirtualQuery); nothing is written to disk here. Returns how many copies were set.
+// the file never reaches the next CONTINUE (the stage sweep's parked -Chain). The file is a plain dump of that data,
+// so the in-memory copies hold the same chapter / checkpoint fields. Finding them:
+// - The first jump scans committed guest memory (VirtualQuery) for the 16 bytes before the first chapter field (as the
+//   file has them) followed by the file's values in both chapter fields and the checkpoint. Those bytes are mostly
+//   zeros and the values small (chapter 1 at 0:0 matched hundreds of unrelated places and crashed the game when they
+//   were written): more than kMaxCopies matches are refused, nothing written.
+// - The copies a successful scan found are remembered; later jumps only set those (each checked to still hold the
+//   file's values), never scan again. (ST081 and ST110: 5 copies, at the same addresses across chapter loads.)
+// Nothing is written to disk here. Returns how many copies were set (-1: refused).
+constexpr size_t kMaxCopies = 8;
+std::vector<u64> g_copies; // guest addresses of the first chapter field of each copy found
+
+bool Holds(const u8* f, u16 ch, u8 s, u8 p) {
+    const size_t d2 = kFields[1] - kFields[0], ds = kSection - kFields[0], dp = kPoint - kFields[0];
+    return u16(f[0] | f[1] << 8) == ch && u16(f[d2] | f[d2 + 1] << 8) == ch && f[ds] == s && f[dp] == p;
+}
+
 int PatchGuestCopies(const std::vector<u8>& file, int chapter, int section, int point) {
-    constexpr size_t kKeyLen = 16;
-    const size_t key_at = kFields[0] - kKeyLen;
-    const u8* key = file.data() + key_at;
+    constexpr size_t kKeyLen = 16, kSpan = kKeyLen + (kPoint - kFields[0]) + 1;
+    const u8* key = file.data() + (kFields[0] - kKeyLen);
     const u16 old_ch = Get16(file, kFields[0]);
     const u8 old_s = file[kSection], old_p = file[kPoint];
     core::Memory& mem = core::Sys().Mem();
     u8* const base = mem.Base();
-    u8* const end = base + core::layout::kSpaceEnd;
-    int patched = 0;
-    MEMORY_BASIC_INFORMATION mbi;
-    for (u8* p = base; p < end && VirtualQuery(p, &mbi, sizeof(mbi)) == sizeof(mbi);) {
-        u8* const rb = static_cast<u8*>(mbi.BaseAddress);
-        u8* const re = rb + mbi.RegionSize;
-        const bool rw = mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) &&
-                        !(mbi.Protect & PAGE_GUARD);
-        if (rw && re - rb > ptrdiff_t(kKeyLen + 0x40)) {
-            for (u8* q = rb; q + (kKeyLen + 0x40) <= re;) {
-                q = static_cast<u8*>(std::memchr(q, key[0], size_t(re - q - (kKeyLen + 0x40))));
-                if (!q)
-                    break;
-                if (std::memcmp(q, key, kKeyLen) == 0) {
-                    u8* const f = q + kKeyLen; // the first chapter field
-                    const size_t d2 = kFields[1] - kFields[0], ds = kSection - kFields[0], dp = kPoint - kFields[0];
-                    if (u16(f[0] | f[1] << 8) == old_ch && u16(f[d2] | f[d2 + 1] << 8) == old_ch && f[ds] == old_s &&
-                        f[dp] == old_p) {
-                        f[0] = u8(chapter), f[1] = u8(chapter >> 8);
-                        f[d2] = u8(chapter), f[d2 + 1] = u8(chapter >> 8);
-                        f[ds] = u8(section), f[dp] = u8(point);
-                        LOG_INFO("Debug", "debug jump: in-memory save copy at guest {:#x} set", u64(f - base));
-                        patched++;
-                    }
+    std::vector<u64> found;
+    if (!g_copies.empty()) {
+        for (u64 a : g_copies)
+            if (mem.IsValid(a, kSpan) && Holds(base + a, old_ch, old_s, old_p))
+                found.push_back(a);
+        if (found.size() != g_copies.size())
+            LOG_WARN("Debug", "debug jump: {} of the {} remembered in-memory copies no longer hold chapter {} at {}:{}",
+                     g_copies.size() - found.size(), g_copies.size(), old_ch, old_s, old_p);
+    } else {
+        u8* const end = base + core::layout::kSpaceEnd;
+        MEMORY_BASIC_INFORMATION mbi;
+        for (u8* p = base; p < end && found.size() <= kMaxCopies && VirtualQuery(p, &mbi, sizeof(mbi)) == sizeof(mbi);) {
+            u8* const rb = static_cast<u8*>(mbi.BaseAddress);
+            u8* const re = rb + mbi.RegionSize;
+            const bool rw = mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) &&
+                            !(mbi.Protect & PAGE_GUARD);
+            if (rw && re - rb > ptrdiff_t(kSpan))
+                for (u8* q = rb; q + kSpan <= re && found.size() <= kMaxCopies; q++) {
+                    q = static_cast<u8*>(std::memchr(q, key[0], size_t(re - kSpan - q) + 1));
+                    if (!q)
+                        break;
+                    if (std::memcmp(q, key, kKeyLen) == 0 && Holds(q + kKeyLen, old_ch, old_s, old_p))
+                        found.push_back(u64(q + kKeyLen - base));
                 }
-                q++;
-            }
+            if (re <= p)
+                break;
+            p = re;
         }
-        if (re <= p)
-            break;
-        p = re;
+        if (found.size() > kMaxCopies) {
+            LOG_WARN("Debug", "debug jump: more than {} places in memory look like the save's chapter {} at {}:{}: not "
+                              "safe to tell them apart, nothing set (jump from a chapter whose fields are rarer, e.g. "
+                              "start the run with --chapter 11)",
+                     kMaxCopies, old_ch, old_s, old_p);
+            return -1;
+        }
+        g_copies = found;
     }
-    return patched;
+    const size_t d2 = kFields[1] - kFields[0], ds = kSection - kFields[0], dp = kPoint - kFields[0];
+    for (u64 a : found) {
+        u8* const f = base + a;
+        f[0] = u8(chapter), f[1] = u8(chapter >> 8);
+        f[d2] = u8(chapter), f[d2 + 1] = u8(chapter >> 8);
+        f[ds] = u8(section), f[dp] = u8(point);
+    }
+    if (!found.empty()) {
+        std::string list;
+        for (u64 a : found)
+            list += fmt::format(" {:#x}", a);
+        LOG_INFO("Debug", "debug jump: in-memory save copies set at guest{}", list);
+    }
+    return int(found.size());
 }
 
 } // namespace
@@ -234,9 +265,11 @@ void Command(const std::string& line) {
         return;
     }
     const int copies = before.size() == kSaveSize ? PatchGuestCopies(before, chapter, section, point) : 0;
+    if (copies < 0)
+        LOG_WARN("Debug", "debug jump: the next CONTINUE will not see the jump (only the file was set)");
     LOG_INFO("Debug", "debug jump: debug save set to chapter {} checkpoint {}:{} {} (was {}), {} in-memory cop{} set; QUIT "
                       "GAME and CONTINUE",
-             chapter, section, point, DescribeCheckpoint(cfg, chapter, section, point), was, copies, copies == 1 ? "y" : "ies");
+             chapter, section, point, DescribeCheckpoint(cfg, chapter, section, point), was, std::max(copies, 0), copies == 1 ? "y" : "ies");
 }
 
 } // namespace app::debug_chapter
