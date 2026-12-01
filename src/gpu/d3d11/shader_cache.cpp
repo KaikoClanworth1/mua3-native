@@ -42,16 +42,31 @@ thread_local const char* t_path = "";
 // the CPU when the in-process work ran out: a 7 s loop shader took ~100 s)
 bool g_setup_children = false;
 DWORD ServerPriority() { return g_setup_children ? NORMAL_PRIORITY_CLASS : BELOW_NORMAL_PRIORITY_CLASS; }
-// FXC flags for loop shaders. MUA3_FXC_SKIPOPT_LOOPS=1 (test, with a cache of its own: the bytecode keys do not record
-// it): D3DCOMPILE_SKIP_OPTIMIZATION, ~1.5x less FXC time on the slowest loop shaders; its GPU cost is what the A/B
-// measures. (The compile server and one-shot children inherit the variable.)
-UINT LoopFxcFlags() {
+// FXC flags for loop shaders. D3DCOMPILE_SKIP_OPTIMIZATION on small machines (Wine, or 8 logical CPUs or fewer: the
+// test that picks On demand, by the machine's CPU count rather than this process's affinity, so a compile server or a
+// test run on part of the CPUs builds the same bytecode): FXC's optimiser spends ~75% of a cold compile on the ~1,200
+// loop shaders (11 s each under load, 1.5 s without it), a cold setup build 102 -> 35 min on a Steam Deck (300 s of
+// combat with 0 hitches, the same memory) and 1,978 -> 815 s on a PC. Windows desktops keep OPTIMIZATION_LEVEL1:
+// NVIDIA ch8 A/B pairs had skipped bytecode slightly worse on first-use frames and memory growth (2 pairs, noisy).
+// MUA3_FXC_SKIPOPT_LOOPS=1 / 0 forces either (the bytecode keys do not record it: a pack keeps whichever it has; both
+// are valid). The compile server and one-shot children decide the same way (or inherit the variable).
+bool SkipLoopOptimisation() {
     static const bool skip = [] {
-        const char* e = std::getenv("MUA3_FXC_SKIPOPT_LOOPS");
-        return e && *e == '1';
+        if (const char* e = std::getenv("MUA3_FXC_SKIPOPT_LOOPS"); e && (*e == '0' || *e == '1'))
+            return *e == '1';
+        DWORD_PTR mask = 0, sys = 0;
+        const unsigned cpus = GetProcessAffinityMask(GetCurrentProcess(), &mask, &sys)
+                                  ? unsigned(std::popcount(u64(sys)))
+                                  : std::thread::hardware_concurrency();
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        const bool wine = ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+        return wine || (cpus && cpus <= 8);
     }();
-    return skip ? UINT(D3DCOMPILE_SKIP_OPTIMIZATION | D3DCOMPILE_IEEE_STRICTNESS)
-                : UINT(D3DCOMPILE_OPTIMIZATION_LEVEL1 | D3DCOMPILE_IEEE_STRICTNESS);
+    return skip;
+}
+UINT LoopFxcFlags() {
+    return SkipLoopOptimisation() ? UINT(D3DCOMPILE_SKIP_OPTIMIZATION | D3DCOMPILE_IEEE_STRICTNESS)
+                                  : UINT(D3DCOMPILE_OPTIMIZATION_LEVEL1 | D3DCOMPILE_IEEE_STRICTNESS);
 }
 std::mutex g_times_mutex;
 FILE* TimesFile() {
@@ -617,9 +632,9 @@ ShaderCache::ShaderCache(ID3D11Device* dev, unsigned build_workers) : dev_(dev),
         game_workers = unsigned(std::clamp(std::atoi(e), 0, 14));
     const unsigned n = build_workers ? build_workers : game_workers;
     if (!build_workers)
-        LOG_INFO("Shader", "shader compiling: {} ({}{} CPUs{}), {} background workers",
+        LOG_INFO("Shader", "shader compiling: {} ({}{} CPUs{}), {} background workers, loop shaders {}",
                  on_demand_ ? "on demand" : "background", mode == 0 ? "auto, " : "set, ", cpus,
-                 UnderWine() ? ", Wine" : "", n);
+                 UnderWine() ? ", Wine" : "", n, SkipLoopOptimisation() ? "unoptimised" : "optimised");
     for (unsigned i = 0; i < n; i++)
         workers_.emplace_back([this] { Worker(false); });
     workers_.emplace_back([this] { Worker(false, true); });
@@ -3175,8 +3190,9 @@ int BuildShadersAhead(const fs::path& game_dir) {
         ShaderCache& cache = *new ShaderCache(dev.Get(), workers);
         cache.Prewarm();
         total = cache.prewarm_total;
-        say(fmt::format("Compiling {} shaders with {} workers ({} CPUs, {:.1f} GB available{})...", total, workers, cpus,
-                        double(ms.ullAvailPhys) / (1ull << 30), UnderWine() ? ", Wine" : ""));
+        say(fmt::format("Compiling {} shaders with {} workers ({} CPUs, {:.1f} GB available{}; loop shaders {})...",
+                        total, workers, cpus, double(ms.ullAvailPhys) / (1ull << 30), UnderWine() ? ", Wine" : "",
+                        SkipLoopOptimisation() ? "unoptimised" : "optimised"));
         auto last = std::chrono::steady_clock::now();
         while (!cache.PrewarmDone()) {
             cache.Tick();
