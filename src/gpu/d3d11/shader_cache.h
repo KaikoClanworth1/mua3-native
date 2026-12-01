@@ -120,7 +120,7 @@ public:
     bool prewarm_velocity = false; // set before Prewarm while DLSS is on: also replays shader_dump/variants_vel.txt
     // Setup step: every vertex / pixel shader's driver object created once, so the driver compiles it into its disk
     // cache (see BuildShadersAhead). Returns how many.
-    u32 WarmDriverCache();
+    u32 WarmDriverCache(u32* already_warm = nullptr); // (only bytecode this driver has not had: driver_warmed.bin)
     void Tick();
     bool PrewarmDone() const { return prewarm_reported_; } // Tick() reported the prewarm complete (any thread)
     void RequestRescan() { rescan_ = true; } // any thread: Tick() re-reads the manifest
@@ -281,7 +281,14 @@ private:
     // an empty shader cache: from boot until the first level load, a low-priority thread hands the pack's vertex /
     // pixel bytecode to the driver again, a few per second; progress carries over to the next launch.
     void StartDriverRewarm();
-    void DriverRewarm(std::vector<std::pair<size_t, u32>> blobs, size_t from, std::string version);
+    struct WarmBlob {
+        size_t offset;
+        u32 size;
+        u64 hash;
+    };
+    void DriverRewarm(std::vector<WarmBlob> blobs, std::string version, std::unordered_set<u64> warmed);
+    std::unordered_set<u64> LoadWarmed(const std::string& version) const;
+    void SaveWarmed(const std::string& version, const std::unordered_set<u64>& set) const;
     std::thread rewarm_;
     std::atomic<bool> rewarm_stop_{false};
     // After the prewarm: the driver objects of every shader drawn in an earlier session (order.txt, variants.txt),

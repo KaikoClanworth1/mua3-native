@@ -1699,14 +1699,53 @@ void ShaderCache::ResetDevice(ID3D11Device* dev) {
              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
-// Every vertex / pixel shader's driver object created once and released: the driver compiles each in the background
-// and keeps the GPU code in its disk cache (setup step; GPU thread idle). Returns how many were handed over.
-u32 ShaderCache::WarmDriverCache() {
-    u32 n = 0;
+std::string DriverVersion(ID3D11Device* dev);
+// The bytecode the graphics driver has been handed (its disk cache has the GPU code): shader_cache/driver_warmed.bin
+// = u32 length + the driver's "<vendor> <version>", then Hash64 of each vertex / pixel bytecode blob. Another driver
+// (an update, another GPU) starts empty, so everything is handed over again; bytecode new to the pack (an update, a
+// translator version) is the only thing handed over otherwise.
+std::unordered_set<u64> ShaderCache::LoadWarmed(const std::string& version) const {
+    std::unordered_set<u64> set;
+    const auto d = common::ReadFile(cache_dir_ / "driver_warmed.bin");
+    u32 len = 0;
+    if (d.size() < 4 || (std::memcpy(&len, d.data(), 4), d.size() < 4 + size_t(len)) ||
+        std::string(d.begin() + 4, d.begin() + 4 + len) != version)
+        return set;
+    for (size_t p = 4 + len; p + 8 <= d.size(); p += 8) {
+        u64 h;
+        std::memcpy(&h, d.data() + p, 8);
+        set.insert(h);
+    }
+    return set;
+}
+
+void ShaderCache::SaveWarmed(const std::string& version, const std::unordered_set<u64>& set) const {
+    std::vector<u8> d(4 + version.size() + set.size() * 8);
+    const u32 len = u32(version.size());
+    std::memcpy(d.data(), &len, 4);
+    std::memcpy(d.data() + 4, version.data(), version.size());
+    size_t p = 4 + version.size();
+    for (const u64 h : set)
+        std::memcpy(d.data() + p, &h, 8), p += 8;
+    common::WriteFile(cache_dir_ / "driver_warmed.bin", d);
+}
+
+// Every vertex / pixel shader's driver object the driver has not had yet created once and released: the driver
+// compiles each in the background and keeps the GPU code in its disk cache (setup step; GPU thread idle). Returns how
+// many were handed over (already_warm: how many it had).
+u32 ShaderCache::WarmDriverCache(u32* already_warm) {
+    const std::string version = DriverVersion(dev_);
+    auto warmed = LoadWarmed(version);
+    u32 n = 0, had = 0;
     for (auto& [hash, sp] : shaders_) {
         HostShader& s = *sp;
         if (s.state != HostShader::Ready || !s.ok || s.dxbc.empty() || s.stage == shader::Stage::Compute)
             continue;
+        const u64 h = Hash64(s.dxbc.data(), s.dxbc.size());
+        if (!version.empty() && warmed.count(h)) {
+            had++;
+            continue;
+        }
         if (s.stage == shader::Stage::Vertex) {
             ComPtr<ID3D11VertexShader> o;
             dev_->CreateVertexShader(s.dxbc.data(), s.dxbc.size(), nullptr, &o);
@@ -1714,8 +1753,54 @@ u32 ShaderCache::WarmDriverCache() {
             ComPtr<ID3D11PixelShader> o;
             dev_->CreatePixelShader(s.dxbc.data(), s.dxbc.size(), nullptr, &o);
         }
+        warmed.insert(h);
         n++;
     }
+    // Compute kernels (and their variants): a driver compiles one at its first dispatch, not at its creation (DXVK:
+    // the compute pipeline; a Steam Deck spent 27 and 67 s in a level's first dispatches of ~100 KB kernels). Each is
+    // dispatched once, indirectly with zero thread groups: the pipeline is built, the GPU runs nothing.
+    ComPtr<ID3D11DeviceContext> ctx;
+    dev_->GetImmediateContext(&ctx);
+    ComPtr<ID3D11Buffer> zero_args;
+    {
+        const u32 zeros[3] = {0, 0, 0};
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = sizeof(zeros);
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+        D3D11_SUBRESOURCE_DATA init{zeros, 0, 0};
+        dev_->CreateBuffer(&bd, &init, &zero_args);
+    }
+    u32 kernels = 0;
+    for (auto& [hash, sp] : shaders_) {
+        HostShader& s = *sp;
+        if (!ctx || !zero_args || s.stage != shader::Stage::Compute || s.state != HostShader::Ready || !s.ok ||
+            s.dxbc.empty())
+            continue;
+        const u64 h = Hash64(s.dxbc.data(), s.dxbc.size());
+        if (!version.empty() && warmed.count(h)) {
+            had++;
+            continue;
+        }
+        ComPtr<ID3D11ComputeShader> cs = s.cs;
+        if (!cs && FAILED(dev_->CreateComputeShader(s.dxbc.data(), s.dxbc.size(), nullptr, &cs)))
+            continue;
+        ctx->CSSetShader(cs.Get(), nullptr, 0);
+        ctx->DispatchIndirect(zero_args.Get(), 0);
+        ctx->Flush();
+        warmed.insert(h);
+        n++, kernels++;
+    }
+    if (ctx) {
+        ctx->CSSetShader(nullptr, nullptr, 0);
+        ctx->Flush();
+    }
+    if (kernels)
+        LOG_INFO("Shader", "driver warm-up: {} compute kernels dispatched empty (their pipelines built)", kernels);
+    if (!version.empty())
+        SaveWarmed(version, warmed);
+    if (already_warm)
+        *already_warm = had;
     return n;
 }
 
@@ -1785,48 +1870,67 @@ void ShaderCache::StartDriverRewarm() {
     const std::string version = DriverVersion(dev_);
     if (version.empty())
         return;
-    const auto saved = common::ReadFile(cache_dir_ / "driver.txt");
-    if (std::string(saved.begin(), saved.end()) == version)
-        return;
-    // The pack's vertex / pixel bytecode, in pack order (append-only: the same order every launch).
-    std::vector<std::pair<size_t, u32>> blobs;
+    // The pack's vertex / pixel bytecode the driver has not been handed yet (driver_warmed.bin: all of it after a
+    // driver change; after an update or a translator version, only the new bytecode), in pack order (append-only: the
+    // same order every launch). Each blob once (programs with the same bytecode share it).
+    auto warmed = LoadWarmed(version);
+    std::vector<WarmBlob> blobs;
+    std::unordered_set<size_t> seen;
     for (const auto& [hash, e] : pack_dxbc_) {
+        if (!seen.insert(e.offset).second)
+            continue;
         const u32 type = DxbcProgramType(pack_ + e.offset, e.size);
-        if (type == 0 || type == 1)
-            blobs.push_back({e.offset, e.size});
+        if (type != 0 && type != 1)
+            continue;
+        const u64 h = Hash64(pack_ + e.offset, e.size);
+        if (!warmed.count(h))
+            blobs.push_back({e.offset, e.size, h});
     }
-    std::sort(blobs.begin(), blobs.end());
-    // Progress of an earlier launch with this driver ("<version>\n<index>"), a little before it to cover compiles
-    // the driver had not finished when that launch stopped.
-    size_t from = 0;
-    const auto prog = common::ReadFile(cache_dir_ / "driver_warm.txt");
-    const std::string p(prog.begin(), prog.end());
-    if (const size_t nl = p.find('\n'); nl != std::string::npos && p.substr(0, nl) == version)
-        from = size_t(std::max<long long>(0, std::atoll(p.c_str() + nl + 1) - 50));
-    LOG_INFO("Shader", "graphics driver {} (prepared for: {}): handing {} shaders to it again from {}, until the first "
-             "level loads", version, saved.empty() ? "none" : std::string(saved.begin(), saved.end()), blobs.size(), from);
-    rewarm_ = std::thread([this, blobs = std::move(blobs), from, version] { DriverRewarm(blobs, from, version); });
+    if (blobs.empty())
+        return;
+    // An install from before driver_warmed.bin whose driver.txt names this driver: what its pack holds was handed over
+    // then (the setup step, or a finished re-warm): recorded as such, not handed over again.
+    std::error_code ec;
+    const auto saved = common::ReadFile(cache_dir_ / "driver.txt");
+    if (warmed.empty() && !fs::exists(cache_dir_ / "driver_warmed.bin", ec) &&
+        std::string(saved.begin(), saved.end()) == version) {
+        for (const WarmBlob& b : blobs)
+            warmed.insert(b.hash);
+        SaveWarmed(version, warmed);
+        LOG_INFO("Shader", "graphics driver {}: {} shaders recorded as prepared (driver.txt)", version, blobs.size());
+        return;
+    }
+    std::sort(blobs.begin(), blobs.end(), [](const WarmBlob& a, const WarmBlob& b) { return a.offset < b.offset; });
+    LOG_INFO("Shader", "graphics driver {}: handing it {} shaders it has not had ({} it has), until the first level "
+             "loads", version, blobs.size(), warmed.size());
+    rewarm_ = std::thread([this, blobs = std::move(blobs), version, warmed = std::move(warmed)]() mutable {
+        DriverRewarm(std::move(blobs), version, std::move(warmed));
+    });
 }
 
-void ShaderCache::DriverRewarm(std::vector<std::pair<size_t, u32>> blobs, size_t from, std::string version) {
+void ShaderCache::DriverRewarm(std::vector<WarmBlob> blobs, std::string version, std::unordered_set<u64> warmed) {
     SetThreadDescription(GetCurrentThread(), L"ShaderDriverRewarm");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     // A level loading: its first frames create a hundred or more driver objects (the title about 40).
     constexpr u32 kLevelLoad = 100;
-    auto save = [&](size_t i) {
-        const std::string t = fmt::format("{}\n{}", version, i);
-        common::WriteFile(cache_dir_ / "driver_warm.txt", std::span((const u8*)t.data(), t.size()));
+    // Recorded as handed over only some 50 shaders behind: the driver compiles on its own threads, and a launch that
+    // stops meanwhile would otherwise mark compiles it never finished.
+    size_t recorded = 0;
+    auto record = [&](size_t upto) {
+        for (; recorded < upto; recorded++)
+            warmed.insert(blobs[recorded].hash);
+        SaveWarmed(version, warmed);
     };
-    size_t i = from;
+    size_t i = 0;
     for (; i < blobs.size(); i++) {
         if (rewarm_stop_ || realized >= kLevelLoad || shader::GameLoading()) {
-            save(i);
+            record(i > 50 ? i - 50 : 0);
             LOG_INFO("Shader", "driver shader re-warm paused at {} of {} (a movie or level is loading); next launch "
                      "goes on", i, blobs.size());
             return;
         }
-        const u8* b = pack_ + blobs[i].first;
-        const u32 n = blobs[i].second;
+        const u8* b = pack_ + blobs[i].offset;
+        const u32 n = blobs[i].size;
         std::shared_lock dl(device_mutex_);
         if (DxbcProgramType(b, n) == 1) {
             ComPtr<ID3D11VertexShader> o;
@@ -1836,21 +1940,20 @@ void ShaderCache::DriverRewarm(std::vector<std::pair<size_t, u32>> blobs, size_t
             dev_->CreatePixelShader(b, n, nullptr, &o);
         }
         dl.unlock();
-        if (i % 50 == 49)
-            save(i + 1);
+        if (i % 50 == 49 && i >= 99)
+            record(i - 49);
         // ~10 a second: the driver compiles each on its own threads (~0.1 s of CPU cold), about one CPU's worth
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    // all handed over: give the driver's threads time to finish before recording this driver as prepared
+    // all handed over: give the driver's threads time to finish before recording the rest
     for (int s = 0; s < 60 && !rewarm_stop_ && !shader::GameLoading(); s++)
         std::this_thread::sleep_for(std::chrono::seconds(1));
     if (rewarm_stop_ || shader::GameLoading()) {
-        save(blobs.size() > 50 ? blobs.size() - 50 : 0);
+        record(blobs.size() > 50 ? blobs.size() - 50 : 0);
         return;
     }
+    record(blobs.size());
     common::WriteFile(cache_dir_ / "driver.txt", std::span((const u8*)version.data(), version.size()));
-    std::error_code ec;
-    fs::remove(cache_dir_ / "driver_warm.txt", ec);
     LOG_INFO("Shader", "driver shader re-warm done: {} shaders", blobs.size());
 }
 
@@ -2269,8 +2372,10 @@ void ShaderCache::BuildVariantSource(HostShader& s) {
     LOG_INFO("Shader", "variant {:016x} of {:016x} (tex uint {:#x} sint {:#x}{}{})", s.hash, base->hash, v.tex_uint, v.tex_sint,
              v.velocity ? ", motion vectors" : "", v.gmem_windows ? fmt::format(", {} gmem windows", v.gmem_windows) : "");
     if (s.record)
-        AppendLine(dump_dir_ / (v.velocity ? "variants_vel.txt" : "variants.txt"), fmt::format("{:016x} {:x} {:x} {:x} {:x} {:x} {:x}\n", base->hash, v.attr_uint,
-                                                           v.attr_sint, v.attr_scaled, v.attr_snorm10, v.tex_uint, v.tex_sint));
+        AppendLine(dump_dir_ / (v.velocity ? "variants_vel.txt" : "variants.txt"),
+                   fmt::format("{:016x} {:x} {:x} {:x} {:x} {:x} {:x}{}\n", base->hash, v.attr_uint, v.attr_sint, v.attr_scaled,
+                               v.attr_snorm10, v.tex_uint, v.tex_sint,
+                               v.gmem_windows ? fmt::format(" {:x}", v.gmem_windows) : std::string()));
     // Debug overrides of the base shader apply to its variants too.
     const fs::path override_path = fs::path("shader_override") /
         fmt::format("{:016x}.{}.hlsl", base->hash, base->stage == shader::Stage::Vertex ? "vs" : "ps");
@@ -2645,10 +2750,14 @@ void ShaderCache::Prewarm() {
             VariantKey v;
             v.velocity = vel;
             unsigned long long base = 0;
+            // (an 8th field: a compute variant's narrowed global memory windows, used where the renderer narrows)
             if (seen.insert(line).second &&
-                std::sscanf(line.c_str(), "%llx %x %x %x %x %x %x", &base, &v.attr_uint, &v.attr_sint, &v.attr_scaled,
-                            &v.attr_snorm10, &v.tex_uint, &v.tex_sint) == 7)
+                std::sscanf(line.c_str(), "%llx %x %x %x %x %x %x %x", &base, &v.attr_uint, &v.attr_sint, &v.attr_scaled,
+                            &v.attr_snorm10, &v.tex_uint, &v.tex_sint, &v.gmem_windows) >= 7) {
+                if (!NarrowsGmem())
+                    v.gmem_windows = 0;
                 prewarm_variants_.emplace_back(base, v);
+            }
         }
     }
     if (staged_) // (a variant waits for its base's stage)
@@ -3086,8 +3195,9 @@ int BuildShadersAhead(const fs::path& game_dir) {
         // every object once here, and waiting for its compiler threads, makes the first launch use warm entries.
         if (hardware && !std::getenv("MUA3_NO_DRIVER_WARM")) {
             const auto w0 = std::chrono::steady_clock::now();
-            const u32 n = cache.WarmDriverCache();
-            say(fmt::format("Preparing {} shaders in the graphics driver...", n));
+            u32 had = 0;
+            const u32 n = cache.WarmDriverCache(&had);
+            say(fmt::format("Preparing {} shaders in the graphics driver ({} it has already)...", n, had));
             const double secs = WaitForDriverCompiles(std::chrono::minutes(20));
             say(fmt::format("Graphics driver shaders prepared in {:.0f} s ({:.0f} s after the last one was handed over)",
                             std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count(), secs));
