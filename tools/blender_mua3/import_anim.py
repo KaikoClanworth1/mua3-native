@@ -9,8 +9,6 @@ from .import_character import F, K, SCALE
 # Slots whose use is known (the same slot holds the same move for every character).
 SLOT_NAMES = {
     0: 'Idle',
-    1: 'Idle (short)',
-    10: 'Run',
     500: 'Attack 1',
     501: 'Attack 2',
     502: 'Attack 3',

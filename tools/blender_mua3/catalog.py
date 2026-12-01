@@ -77,6 +77,37 @@ def character_names(romfs, lang='eng'):
         return []
 
 
+def costume_names(romfs, lang='eng'):
+    """{(character index, costume slot): name} from DATA\\DataCostumeName.bin (u16 character, u16 slot, u32 name
+    hash, u32 alt colour flag, u32 hash) and UI\\string\\hash_table\\hash_table_Character.bin (u32 group, u32 count,
+    then (u32 1-based string index, u32 hash, u32 short hash))."""
+    import struct
+    try:
+        with open(os.path.join(romfs, 'DATA', 'DataCostumeName.bin'), 'rb') as f:
+            d = f.read()
+        with open(os.path.join(romfs, 'UI', 'string', 'hash_table', 'hash_table_Character.bin'), 'rb') as f:
+            h = f.read()
+    except OSError:
+        return {}
+    names = character_names(romfs, lang)
+    grp, cnt = struct.unpack_from('<II', h, 0)
+    hm = {}
+    for i in range(cnt):
+        idx, hh, sh = struct.unpack_from('<3I', h, 8 + 12 * i)
+        hm.setdefault(hh, idx)
+    out = {}
+    for i in range(len(d) // 16):
+        c, slot, h1, alt, h2 = struct.unpack_from('<HHIII', d, 16 * i)
+        idx = hm.get(h1)
+        if idx is None or not (1 <= idx <= len(names)):
+            continue
+        nm = _title(names[idx - 1])
+        if alt and 'alt' not in nm.lower():
+            nm += ' (alt. colour)'
+        out[(c, slot)] = nm
+    return out
+
+
 def scan_characters(romfs, lang='eng'):
     mdir = os.path.join(romfs, 'ACTION', 'MODEL')
     tdir = os.path.join(romfs, 'ACTION', 'TEXTURE')
@@ -94,9 +125,13 @@ def scan_characters(romfs, lang='eng'):
             name_of[f[:4] + '_' + _MODEL_RE.match(f).group(2)] = _title(names[i])
     # the name of a character token (for costumes)
     token_name = {}
+    token_index = {}
     for key, nm in name_of.items():
         tok = re.sub(r'_\d\d$', '', key[5:])
         token_name.setdefault(tok, nm)
+    for i, f in enumerate(base):
+        token_index.setdefault(_MODEL_RE.match(f).group(2), i)
+    costumes = costume_names(romfs, lang)
     out = []
     for f in files:
         m = _MODEL_RE.match(f)
@@ -108,7 +143,8 @@ def scan_characters(romfs, lang='eng'):
         if cm:
             group = 'COSTUME'
             base_name = token_name.get(cm.group(1), _title(cm.group(1).replace('_', ' ')))
-            name = '%s (costume %d)' % (base_name, int(cm.group(2)))
+            cos = costumes.get((token_index.get(cm.group(1), -1), int(cm.group(2)) - 1))
+            name = '%s - %s' % (base_name, cos) if cos else '%s (costume %d)' % (base_name, int(cm.group(2)))
             variant = 'COS' + cm.group(2)
         elif key in name_of:
             name = name_of[key]
