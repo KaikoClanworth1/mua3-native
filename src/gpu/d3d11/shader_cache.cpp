@@ -3011,11 +3011,29 @@ void ShaderCache::BuildVariantSource(HostShader& s) {
     v.tex_uint = s.key[4], v.tex_sint = s.key[5], v.velocity = s.key[6], v.gmem_windows = s.key[7];
     LOG_INFO("Shader", "variant {:016x} of {:016x} (tex uint {:#x} sint {:#x}{}{})", s.hash, base->hash, v.tex_uint, v.tex_sint,
              v.velocity ? ", motion vectors" : "", v.gmem_windows ? fmt::format(", {} gmem windows", v.gmem_windows) : "");
-    if (s.record)
-        AppendLine(dump_dir_ / (v.velocity ? "variants_vel.txt" : "variants.txt"),
-                   fmt::format("{:016x} {:x} {:x} {:x} {:x} {:x} {:x}{}\n", base->hash, v.attr_uint, v.attr_sint, v.attr_scaled,
-                               v.attr_snorm10, v.tex_uint, v.tex_sint,
-                               v.gmem_windows ? fmt::format(" {:x}", v.gmem_windows) : std::string()));
+    if (s.record) {
+        // Only lines the file does not have: On demand (Wine, small PCs) replays no variants, so every session saw them
+        // as new and appended them again (a Steam Deck's 40 narrowed lines twice after one more session).
+        static std::mutex m;
+        static std::unordered_map<std::string, std::unordered_set<std::string>> have; // file -> its lines
+        const fs::path file = dump_dir_ / (v.velocity ? "variants_vel.txt" : "variants.txt");
+        const std::string line = fmt::format("{:016x} {:x} {:x} {:x} {:x} {:x} {:x}{}", base->hash, v.attr_uint,
+                                             v.attr_sint, v.attr_scaled, v.attr_snorm10, v.tex_uint, v.tex_sint,
+                                             v.gmem_windows ? fmt::format(" {:x}", v.gmem_windows) : std::string());
+        bool add;
+        {
+            std::lock_guard lock(m);
+            auto [it, fresh] = have.try_emplace(file.string());
+            if (fresh) {
+                std::ifstream in(file);
+                for (std::string l; std::getline(in, l);)
+                    it->second.insert(l);
+            }
+            add = it->second.insert(line).second;
+        }
+        if (add)
+            AppendLine(file, line + "\n");
+    }
     // Debug overrides of the base shader apply to its variants too.
     const fs::path override_path = fs::path("shader_override") /
         fmt::format("{:016x}.{}.hlsl", base->hash, base->stage == shader::Stage::Vertex ? "vs" : "ps");
