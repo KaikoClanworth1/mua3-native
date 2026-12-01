@@ -121,6 +121,7 @@ public:
     // Setup step: every vertex / pixel shader's driver object created once, so the driver compiles it into its disk
     // cache (see BuildShadersAhead). Returns how many.
     u32 WarmDriverCache(u32* already_warm = nullptr); // (only bytecode this driver has not had: driver_warmed.bin)
+    void RefreshDriverWarmed(); // (Wine: keeps driver_warmed.bin's Mesa cache size current)
     void Tick();
     bool PrewarmDone() const { return prewarm_reported_; } // Tick() reported the prewarm complete (any thread)
     void RequestRescan() { rescan_ = true; } // any thread: Tick() re-reads the manifest
@@ -287,7 +288,7 @@ private:
         u64 hash;
     };
     void DriverRewarm(std::vector<WarmBlob> blobs, std::string version, std::unordered_set<u64> warmed);
-    std::unordered_set<u64> LoadWarmed(const std::string& version) const;
+    std::unordered_set<u64> LoadWarmed(const std::string& version, u64* saved_cache_bytes = nullptr) const;
     void SaveWarmed(const std::string& version, const std::unordered_set<u64>& set) const;
     std::thread rewarm_;
     std::atomic<bool> rewarm_stop_{false};

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <unordered_set>
 #include <fstream>
+#include <sstream>
 #include <shared_mutex>
 #include "gpu/d3d11/shader_cache.h"
 #include "core/system.h"
@@ -1715,17 +1716,218 @@ void ShaderCache::ResetDevice(ID3D11Device* dev) {
 }
 
 std::string DriverVersion(ID3D11Device* dev);
+
+// Wine / Proton: the Linux side, read through the Z: drive.
+static std::string WinePath(std::string unix_path) {
+    std::replace(unix_path.begin(), unix_path.end(), '/', '\\');
+    return "Z:" + unix_path;
+}
+// (Read until ReadFile returns 0 bytes: procfs files report size 0 and read a page at a time; a stream read of a Steam
+// Deck's /proc/self/maps stopped after its first 4 KB.)
+static std::string ReadUnixFile(const char* unix_path) {
+    std::string out;
+    const HANDLE h = CreateFileA(WinePath(unix_path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                 OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return out;
+    char buf[16384];
+    DWORD got = 0;
+    while (out.size() < (64u << 20) && ReadFile(h, buf, sizeof(buf), &got, nullptr) && got)
+        out.append(buf, got);
+    CloseHandle(h);
+    return out;
+}
+// The process's Linux environment (Wine's own may lack or rewrite some variables).
+static std::string UnixEnv(const char* name) {
+    static const std::string env = ReadUnixFile("/proc/self/environ");
+    const std::string key = std::string(name) + "=";
+    for (size_t at = 0; at < env.size();) {
+        size_t e = env.find('\0', at);
+        if (e == std::string::npos)
+            e = env.size();
+        if (env.compare(at, key.size(), key) == 0)
+            return env.substr(at + key.size(), e - at - key.size());
+        at = e + 1;
+    }
+    return {};
+}
+// A Linux file's "<name> <size> <modification time>" ("" when it cannot be read).
+static std::string UnixFileId(const std::string& unix_path) {
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (!GetFileAttributesExA(WinePath(unix_path).c_str(), GetFileExInfoStandard, &a))
+        return {};
+    return fmt::format("{} {} {:x}", unix_path.substr(unix_path.rfind('/') + 1),
+                       (u64(a.nFileSizeHigh) << 32) | a.nFileSizeLow,
+                       (u64(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime);
+}
+// Under Wine the adapter's driver version is DXVK's fixed one (AMD: "32.0.65535.65535"), the same across Mesa updates.
+// The Vulkan driver library tells them apart (its name, size and time): the one this process has loaded
+// (/proc/self/maps), else the one the Vulkan loader's ICD file names (VK_DRIVER_FILES / VK_ICD_FILENAMES, else the
+// usual icd.d folders; the ICD file itself when its library cannot be found).
+static std::string WineVulkanDriver(u32 vendor) {
+    static const std::string id = [vendor] {
+        const std::string maps = ReadUnixFile("/proc/self/maps");
+        u32 vulkan_lines = 0;
+        for (size_t at = 0; at < maps.size();) {
+            size_t e = maps.find('\n', at);
+            if (e == std::string::npos)
+                e = maps.size();
+            std::string line = maps.substr(at, e - at);
+            at = e + 1;
+            const size_t slash = line.find('/');
+            if (slash == std::string::npos)
+                continue;
+            std::string path = line.substr(slash);
+            if (const size_t d = path.find(" (deleted)"); d != std::string::npos)
+                path.resize(d);
+            vulkan_lines += path.find("vulkan") != std::string::npos;
+            const std::string name = path.substr(path.rfind('/') + 1);
+            if (name.rfind("libvulkan_", 0) != 0 && name.find("nvidia-glcore") == std::string::npos)
+                continue;
+            const std::string f = UnixFileId(path);
+            LOG_INFO("Shader", "Vulkan driver (loaded): {} [{}]", path, f);
+            return f.empty() ? name : f;
+        }
+        LOG_INFO("Shader", "Vulkan driver: not in /proc/self/maps ({} bytes, {} lines naming vulkan); trying ICD files",
+                 maps.size(), vulkan_lines);
+        // ICD files: JSON with "library_path": "<path or file name>"
+        std::vector<std::string> icds;
+        auto split = [&](const std::string& v) {
+            for (size_t at = 0; at <= v.size();) {
+                size_t e = v.find(':', at);
+                if (e == std::string::npos)
+                    e = v.size();
+                if (e > at)
+                    icds.push_back(v.substr(at, e - at));
+                at = e + 1;
+            }
+        };
+        split(UnixEnv("VK_DRIVER_FILES"));
+        split(UnixEnv("VK_ICD_FILENAMES"));
+        const char* want = vendor == 0x1002 ? "radeon" : vendor == 0x8086 ? "intel" : vendor == 0x10de ? "nvidia" : "";
+        if (icds.empty())
+            for (const char* dir : {"/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d", "/run/host/usr/share/vulkan/icd.d"}) {
+                std::error_code ec;
+                for (fs::directory_iterator it(WinePath(dir), ec), end; !ec && it != end; it.increment(ec)) {
+                    const std::string n = it->path().filename().string();
+                    if (*want && n.find(want) != std::string::npos && n.find("x86_64") != std::string::npos)
+                        icds.push_back(std::string(dir) + "/" + n);
+                }
+            }
+        for (const std::string& icd : icds) {
+            if (*want && icd.find(want) == std::string::npos && icds.size() > 1)
+                continue;
+            const std::string json = ReadUnixFile(icd.c_str());
+            std::string lib;
+            if (const size_t k = json.find("\"library_path\""); k != std::string::npos) {
+                const size_t q1 = json.find('"', json.find(':', k) + 1);
+                const size_t q2 = q1 == std::string::npos ? q1 : json.find('"', q1 + 1);
+                if (q2 != std::string::npos)
+                    lib = json.substr(q1 + 1, q2 - q1 - 1);
+            }
+            std::vector<std::string> tries;
+            if (!lib.empty() && lib[0] == '/')
+                tries.push_back(lib);
+            else if (!lib.empty()) {
+                if (lib.find('/') != std::string::npos)
+                    tries.push_back(icd.substr(0, icd.rfind('/') + 1) + lib);
+                for (const char* d : {"/usr/lib/x86_64-linux-gnu/", "/usr/lib64/", "/usr/lib/",
+                                      "/run/host/usr/lib/x86_64-linux-gnu/", "/run/host/usr/lib64/", "/run/host/usr/lib/"})
+                    tries.push_back(d + lib);
+            }
+            for (const std::string& t : tries)
+                if (std::string f = UnixFileId(t); !f.empty()) {
+                    LOG_INFO("Shader", "Vulkan driver (ICD {}): {} [{}]", icd, t, f);
+                    return f;
+                }
+            if (std::string f = UnixFileId(icd); !f.empty()) {
+                LOG_INFO("Shader", "Vulkan driver: ICD file {} (library {} not found) [{}]", icd, lib, f);
+                return f;
+            }
+        }
+        LOG_INFO("Shader", "Vulkan driver: not identified ({} ICD files); driver key is the adapter's version only",
+                 icds.size());
+        return std::string();
+    }();
+    return id;
+}
+// Bytes in Mesa's shader disk cache (~0: not found). A cleared cache (Steam's "clear shader cache", a deleted
+// ~/.cache) keeps the driver library, so driver_warmed.bin also keeps the cache size it saw: far smaller now means the
+// driver has lost what it was handed. Measured at most every 30 s.
+static u64 MesaCacheBytes(bool fresh = false) {
+    static std::mutex m;
+    static u64 bytes = ~0ull;
+    static std::chrono::steady_clock::time_point at{};
+    std::lock_guard lock(m);
+    const auto now = std::chrono::steady_clock::now();
+    if (!fresh && at != std::chrono::steady_clock::time_point{} && now - at < std::chrono::seconds(30))
+        return bytes;
+    at = now;
+    // Mesa uses MESA_SHADER_CACHE_DIR alone when it is set (its mesa_shader_cache* folders inside), else
+    // $XDG_CACHE_HOME, else ~/.cache
+    std::vector<std::string> dirs;
+    std::string base = UnixEnv("MESA_SHADER_CACHE_DIR");
+    if (base.empty())
+        base = UnixEnv("XDG_CACHE_HOME");
+    if (base.empty() && !UnixEnv("HOME").empty())
+        base = UnixEnv("HOME") + "/.cache";
+    if (!base.empty())
+        for (const char* sub : {"/mesa_shader_cache", "/mesa_shader_cache_db", "/mesa_shader_cache_sf"})
+            dirs.push_back(base + sub);
+    u64 total = 0;
+    bool found = false;
+    for (const std::string& d : dirs) {
+        std::error_code ec;
+        const fs::path p = WinePath(d);
+        if (!fs::is_directory(p, ec))
+            continue;
+        found = true;
+        for (fs::recursive_directory_iterator it(p, ec), end; !ec && it != end; it.increment(ec))
+            if (it->is_regular_file(ec))
+                total += it->file_size(ec);
+    }
+    bytes = found ? total : ~0ull;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LOG_INFO("Shader", "Mesa shader cache: {} ({})", base.empty() ? "?" : base,
+                 found ? fmt::format("{} MB", total >> 20) : std::string("not found"));
+    }
+    return bytes;
+}
+static constexpr const char* kCacheTag = "|mesa_cache=";
+
 // The bytecode the graphics driver has been handed (its disk cache has the GPU code): shader_cache/driver_warmed.bin
-// = u32 length + the driver's "<vendor> <version>", then Hash64 of each vertex / pixel bytecode blob. Another driver
-// (an update, another GPU) starts empty, so everything is handed over again; bytecode new to the pack (an update, a
-// translator version) is the only thing handed over otherwise.
-std::unordered_set<u64> ShaderCache::LoadWarmed(const std::string& version) const {
+// = u32 length + the driver's "<vendor> <version>" (under Wine also its Vulkan library and "|mesa_cache=<bytes>"),
+// then Hash64 of each vertex / pixel bytecode blob. Another driver (an update, another GPU) or a cleared driver cache
+// starts empty, so everything is handed over again; bytecode new to the pack (an update, a translator version) is the
+// only thing handed over otherwise.
+std::unordered_set<u64> ShaderCache::LoadWarmed(const std::string& version, u64* saved_cache_bytes) const {
     std::unordered_set<u64> set;
+    if (saved_cache_bytes)
+        *saved_cache_bytes = ~0ull;
     const auto d = common::ReadFile(cache_dir_ / "driver_warmed.bin");
     u32 len = 0;
-    if (d.size() < 4 || (std::memcpy(&len, d.data(), 4), d.size() < 4 + size_t(len)) ||
-        std::string(d.begin() + 4, d.begin() + 4 + len) != version)
+    if (d.size() < 4 || (std::memcpy(&len, d.data(), 4), d.size() < 4 + size_t(len)))
         return set;
+    std::string key(d.begin() + 4, d.begin() + 4 + len);
+    u64 cache_bytes = ~0ull;
+    if (const size_t t = key.find(kCacheTag); t != std::string::npos) {
+        cache_bytes = std::strtoull(key.c_str() + t + std::strlen(kCacheTag), nullptr, 10);
+        key.resize(t);
+    }
+    if (key != version)
+        return set;
+    if (UnderWine() && cache_bytes != ~0ull && cache_bytes >= (8ull << 20)) {
+        const u64 now = MesaCacheBytes();
+        if (now != ~0ull && now < cache_bytes / 4) {
+            LOG_INFO("Shader", "graphics driver's shader cache was cleared ({} MB, {} MB when last prepared): every "
+                     "shader handed over again", now >> 20, cache_bytes >> 20);
+            return set;
+        }
+    }
+    if (saved_cache_bytes)
+        *saved_cache_bytes = cache_bytes;
     for (size_t p = 4 + len; p + 8 <= d.size(); p += 8) {
         u64 h;
         std::memcpy(&h, d.data() + p, 8);
@@ -1734,7 +1936,11 @@ std::unordered_set<u64> ShaderCache::LoadWarmed(const std::string& version) cons
     return set;
 }
 
-void ShaderCache::SaveWarmed(const std::string& version, const std::unordered_set<u64>& set) const {
+void ShaderCache::SaveWarmed(const std::string& driver, const std::unordered_set<u64>& set) const {
+    std::string version = driver;
+    if (UnderWine())
+        if (const u64 b = MesaCacheBytes(); b != ~0ull)
+            version += fmt::format("{}{}", kCacheTag, b);
     std::vector<u8> d(4 + version.size() + set.size() * 8);
     const u32 len = u32(version.size());
     std::memcpy(d.data(), &len, 4);
@@ -1786,7 +1992,20 @@ u32 ShaderCache::WarmDriverCache(u32* already_warm) {
         D3D11_SUBRESOURCE_DATA init{zeros, 0, 0};
         dev_->CreateBuffer(&bd, &init, &zero_args);
     }
+    // Each dispatch is waited for (an event query): the time is the driver's pipeline compile, logged per kernel, and
+    // the setup does not move on while compiles are still queued. MUA3_WARM_DISPATCH=1: a real Dispatch(1, 1, 1) with
+    // nothing bound instead of the empty indirect one (test: whether a driver skips empty dispatches).
+    const bool real_dispatch = [] {
+        const char* e = std::getenv("MUA3_WARM_DISPATCH");
+        return e && *e == '1';
+    }();
+    ComPtr<ID3D11Query> done;
+    {
+        D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+        dev_->CreateQuery(&qd, &done);
+    }
     u32 kernels = 0;
+    double total_ms = 0, slowest_ms = 0;
     for (auto& [hash, sp] : shaders_) {
         HostShader& s = *sp;
         if (!ctx || !zero_args || s.stage != shader::Stage::Compute || s.state != HostShader::Ready || !s.ok ||
@@ -1797,15 +2016,36 @@ u32 ShaderCache::WarmDriverCache(u32* already_warm) {
             had++;
             continue;
         }
+        const auto k0 = std::chrono::steady_clock::now();
         ComPtr<ID3D11ComputeShader> cs = s.cs;
         if (!cs && FAILED(dev_->CreateComputeShader(s.dxbc.data(), s.dxbc.size(), nullptr, &cs)))
             continue;
         ctx->CSSetShader(cs.Get(), nullptr, 0);
-        ctx->DispatchIndirect(zero_args.Get(), 0);
-        ctx->Flush();
+        if (real_dispatch)
+            ctx->Dispatch(1, 1, 1);
+        else
+            ctx->DispatchIndirect(zero_args.Get(), 0);
+        if (done) {
+            ctx->End(done.Get());
+            ctx->Flush();
+            BOOL fin = FALSE;
+            const auto cap = k0 + std::chrono::minutes(5);
+            while (ctx->GetData(done.Get(), &fin, sizeof(fin), 0) != S_OK && std::chrono::steady_clock::now() < cap)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        } else {
+            ctx->Flush();
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - k0).count();
+        total_ms += ms;
+        slowest_ms = std::max(slowest_ms, ms);
+        LOG_INFO("Shader", "driver warm-up: cs {:016x}{} ({} bytes) {:.0f} ms", s.hash,
+                 s.base ? fmt::format(" (variant of {:016x})", s.base->hash) : std::string(), s.dxbc.size(), ms);
         warmed.insert(h);
         n++, kernels++;
     }
+    if (kernels)
+        LOG_INFO("Shader", "driver warm-up: {} compute kernels in {:.1f} s (slowest {:.1f} s){}", kernels,
+                 total_ms / 1000, slowest_ms / 1000, real_dispatch ? ", real 1x1x1 dispatches" : "");
     if (ctx) {
         ctx->CSSetShader(nullptr, nullptr, 0);
         ctx->Flush();
@@ -1821,22 +2061,79 @@ u32 ShaderCache::WarmDriverCache(u32* already_warm) {
 
 // The driver's compiler threads run in this process: done when its CPU time has stopped growing (under 3% of one
 // CPU over 3 s). Returns the seconds waited.
+// Under Wine GetProcessTimes misses the driver's own (Linux) threads, and Wine's own threads use ~0.1 CPU all along:
+// /proc/self/stat's utime + stime (clock ticks, 100 a second) is read, and the Mesa disk cache's growth decides
+// (below). Progress is printed every 30 s.
 double WaitForDriverCompiles(std::chrono::seconds cap) {
     auto cpu_s = [] {
+        if (UnderWine()) {
+            const std::string st = ReadUnixFile("/proc/self/stat");
+            const size_t paren = st.rfind(')');
+            if (paren != std::string::npos) {
+                // fields after "(comm)": state is field 3, utime 14, stime 15
+                std::istringstream in(st.substr(paren + 1));
+                std::string f;
+                u64 utime = 0, stime = 0;
+                for (int i = 3; i <= 15 && (in >> f); i++)
+                    if (i == 14)
+                        utime = std::strtoull(f.c_str(), nullptr, 10);
+                    else if (i == 15)
+                        stime = std::strtoull(f.c_str(), nullptr, 10);
+                if (utime + stime)
+                    return double(utime + stime) / 100.0;
+            }
+        }
         FILETIME c, e, k, u;
         GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
         auto v = [](const FILETIME& f) { return double((u64(f.dwHighDateTime) << 32) | f.dwLowDateTime) * 1e-7; };
         return v(k) + v(u);
     };
     const auto t0 = std::chrono::steady_clock::now();
-    double last = cpu_s();
+    auto secs = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    const double first = cpu_s();
+    double last = first;
+    int quiet = 0;
+    // Wine: the driver's disk cache growing is the measure (a Steam Deck's CPU reading stayed low while DXVK had
+    // thousands of compiles queued, and the setup stopped after 6 s with 2.8 MB written of ~57). Done when it has not
+    // grown for 30 s, at least 30 s in; without a readable cache, the CPU rule (0.3 CPU over two samples), 30 s in.
+    const bool wine = UnderWine();
+    u64 cache = wine ? MesaCacheBytes(true) : ~0ull;
+    const u64 cache0 = cache;
+    double cache_changed = 0;
+    auto next_log = t0 + std::chrono::seconds(30);
     while (std::chrono::steady_clock::now() - t0 < cap) {
         std::this_thread::sleep_for(std::chrono::seconds(3));
         const double now = cpu_s();
-        if (now - last < 0.09)
-            break;
+        const double t = secs();
+        bool idle;
+        if (!wine) {
+            idle = now - last < 0.09; // under 3% of one CPU over 3 s
+        } else {
+            const bool cpu_quiet = now - last < 0.9;
+            quiet = cpu_quiet ? quiet + 1 : 0;
+            const u64 c = MesaCacheBytes(true);
+            if (c != cache)
+                cache = c, cache_changed = t;
+            LOG_INFO("Shader", "driver wait {:.0f} s: {:.2f} CPU s in the last {:.0f} s, Mesa cache {}", t, now - last,
+                     3.0, c == ~0ull ? std::string("?") : fmt::format("{:.1f} MB", double(c) / (1 << 20)));
+            idle = t >= 30 && (c != ~0ull ? t - cache_changed >= 30 : quiet >= 2);
+        }
         last = now;
+        if (idle)
+            break;
+        if (std::chrono::steady_clock::now() >= next_log) {
+            next_log += std::chrono::seconds(30);
+            const std::string line = fmt::format(
+                "The graphics driver is still compiling ({:.0f} s, {:.0f} CPU seconds so far{})...", t, now - first,
+                cache != ~0ull ? fmt::format(", its cache {:.0f} MB", double(cache) / (1 << 20)) : std::string());
+            LOG_INFO("Shader", "{}", line);
+            std::fputs((line + "\n").c_str(), stdout);
+            std::fflush(stdout);
+        }
     }
+    if (wine && cache != ~0ull)
+        LOG_INFO("Shader", "driver wait done at {:.0f} s: Mesa cache {:.1f} -> {:.1f} MB, {:.0f} CPU s", secs(),
+                 cache0 == ~0ull ? 0.0 : double(cache0) / (1 << 20), double(cache) / (1 << 20), last - first);
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -1850,7 +2147,27 @@ std::string DriverVersion(ID3D11Device* dev) {
         FAILED(adapter->GetDesc(&desc)) || FAILED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd)))
         return {};
     const u64 v = u64(umd.QuadPart);
-    return fmt::format("{:04x} {}.{}.{}.{}", desc.VendorId, v >> 48, (v >> 32) & 0xFFFF, (v >> 16) & 0xFFFF, v & 0xFFFF);
+    std::string s =
+        fmt::format("{:04x} {}.{}.{}.{}", desc.VendorId, v >> 48, (v >> 32) & 0xFFFF, (v >> 16) & 0xFFFF, v & 0xFFFF);
+    // Wine: DXVK's version is fixed; the Vulkan driver library changes with a Mesa / driver update
+    if (UnderWine())
+        if (const std::string lib = WineVulkanDriver(desc.VendorId); !lib.empty())
+            s += " " + lib;
+    return s;
+}
+
+// Wine: driver_warmed.bin's Mesa cache size kept current (the cache grows as the game plays and the driver finishes
+// compiling), so a later clear is told apart from a cache that was never large.
+void ShaderCache::RefreshDriverWarmed() {
+    if (!UnderWine())
+        return;
+    const std::string version = DriverVersion(dev_);
+    u64 saved = ~0ull;
+    const auto warmed = LoadWarmed(version, &saved);
+    const u64 now = MesaCacheBytes();
+    if (version.empty() || warmed.empty() || now == ~0ull || (saved != ~0ull && now <= saved + saved / 4))
+        return;
+    SaveWarmed(version, warmed);
 }
 
 void SaveDriverVersion(ID3D11Device* dev) {
@@ -1901,8 +2218,10 @@ void ShaderCache::StartDriverRewarm() {
         if (!warmed.count(h))
             blobs.push_back({e.offset, e.size, h});
     }
-    if (blobs.empty())
+    if (blobs.empty()) {
+        RefreshDriverWarmed();
         return;
+    }
     // An install from before driver_warmed.bin whose driver.txt names this driver: what its pack holds was handed over
     // then (the setup step, or a finished re-warm): recorded as such, not handed over again.
     std::error_code ec;
@@ -3219,6 +3538,8 @@ int BuildShadersAhead(const fs::path& game_dir) {
             say(fmt::format("Graphics driver shaders prepared in {:.0f} s ({:.0f} s after the last one was handed over)",
                             std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count(), secs));
             SaveDriverVersion(dev.Get());
+            cache.RefreshDriverWarmed();
+            say("Closing the graphics device...");
         }
     }
     return 0;
