@@ -18,6 +18,7 @@
 // debug_save; QUIT GAME to the title and CONTINUE then start there without a new process.
 #include "app/debug_chapter.h"
 #include "core/hle/mods.h"
+#include "core/memory.h"
 #include "core/system.h"
 
 #include <algorithm>
@@ -26,6 +27,7 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <windows.h>
 
 namespace app::debug_chapter {
 namespace {
@@ -92,6 +94,54 @@ bool SetFields(const fs::path& acct, int chapter, int section, int point, std::s
         return false;
     }
     return true;
+}
+
+// The running game keeps its save data in guest memory and autosaves it back over save00, so a jump written only to
+// the file never reaches the next CONTINUE (the stage sweep's parked -Chain). The file is a plain dump of that data:
+// find each in-memory copy by the 16 bytes before the first chapter field (as the file has them), check that the two
+// chapter fields and the checkpoint there hold what the file holds, and set the same fields in memory. Committed
+// guest memory only (VirtualQuery); nothing is written to disk here. Returns how many copies were set.
+int PatchGuestCopies(const std::vector<u8>& file, int chapter, int section, int point) {
+    constexpr size_t kKeyLen = 16;
+    const size_t key_at = kFields[0] - kKeyLen;
+    const u8* key = file.data() + key_at;
+    const u16 old_ch = Get16(file, kFields[0]);
+    const u8 old_s = file[kSection], old_p = file[kPoint];
+    core::Memory& mem = core::Sys().Mem();
+    u8* const base = mem.Base();
+    u8* const end = base + core::layout::kSpaceEnd;
+    int patched = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    for (u8* p = base; p < end && VirtualQuery(p, &mbi, sizeof(mbi)) == sizeof(mbi);) {
+        u8* const rb = static_cast<u8*>(mbi.BaseAddress);
+        u8* const re = rb + mbi.RegionSize;
+        const bool rw = mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) &&
+                        !(mbi.Protect & PAGE_GUARD);
+        if (rw && re - rb > ptrdiff_t(kKeyLen + 0x40)) {
+            for (u8* q = rb; q + (kKeyLen + 0x40) <= re;) {
+                q = static_cast<u8*>(std::memchr(q, key[0], size_t(re - q - (kKeyLen + 0x40))));
+                if (!q)
+                    break;
+                if (std::memcmp(q, key, kKeyLen) == 0) {
+                    u8* const f = q + kKeyLen; // the first chapter field
+                    const size_t d2 = kFields[1] - kFields[0], ds = kSection - kFields[0], dp = kPoint - kFields[0];
+                    if (u16(f[0] | f[1] << 8) == old_ch && u16(f[d2] | f[d2 + 1] << 8) == old_ch && f[ds] == old_s &&
+                        f[dp] == old_p) {
+                        f[0] = u8(chapter), f[1] = u8(chapter >> 8);
+                        f[d2] = u8(chapter), f[d2 + 1] = u8(chapter >> 8);
+                        f[ds] = u8(section), f[dp] = u8(point);
+                        LOG_INFO("Debug", "debug jump: in-memory save copy at guest {:#x} set", u64(f - base));
+                        patched++;
+                    }
+                }
+                q++;
+            }
+        }
+        if (re <= p)
+            break;
+        p = re;
+    }
+    return patched;
 }
 
 } // namespace
@@ -178,12 +228,15 @@ void Command(const std::string& line) {
         return;
     }
     std::string was;
+    const auto before = common::ReadFile(cfg.save_dir / "account" / "save00"); // (what memory holds as of the last autosave)
     if (!SetFields(cfg.save_dir / "account", chapter, section, point, was)) {
         LOG_WARN("Debug", "debug jump refused: {} ({})", was, (cfg.save_dir / "account").string());
         return;
     }
-    LOG_INFO("Debug", "debug jump: debug save set to chapter {} checkpoint {}:{} {} (was {}); QUIT GAME and CONTINUE",
-             chapter, section, point, DescribeCheckpoint(cfg, chapter, section, point), was);
+    const int copies = before.size() == kSaveSize ? PatchGuestCopies(before, chapter, section, point) : 0;
+    LOG_INFO("Debug", "debug jump: debug save set to chapter {} checkpoint {}:{} {} (was {}), {} in-memory cop{} set; QUIT "
+                      "GAME and CONTINUE",
+             chapter, section, point, DescribeCheckpoint(cfg, chapter, section, point), was, copies, copies == 1 ? "y" : "ies");
 }
 
 } // namespace app::debug_chapter
