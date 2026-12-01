@@ -42,6 +42,17 @@ thread_local const char* t_path = "";
 // the CPU when the in-process work ran out: a 7 s loop shader took ~100 s)
 bool g_setup_children = false;
 DWORD ServerPriority() { return g_setup_children ? NORMAL_PRIORITY_CLASS : BELOW_NORMAL_PRIORITY_CLASS; }
+// FXC flags for loop shaders. MUA3_FXC_SKIPOPT_LOOPS=1 (test, with a cache of its own: the bytecode keys do not record
+// it): D3DCOMPILE_SKIP_OPTIMIZATION, ~1.5x less FXC time on the slowest loop shaders; its GPU cost is what the A/B
+// measures. (The compile server and one-shot children inherit the variable.)
+UINT LoopFxcFlags() {
+    static const bool skip = [] {
+        const char* e = std::getenv("MUA3_FXC_SKIPOPT_LOOPS");
+        return e && *e == '1';
+    }();
+    return skip ? UINT(D3DCOMPILE_SKIP_OPTIMIZATION | D3DCOMPILE_IEEE_STRICTNESS)
+                : UINT(D3DCOMPILE_OPTIMIZATION_LEVEL1 | D3DCOMPILE_IEEE_STRICTNESS);
+}
 std::mutex g_times_mutex;
 FILE* TimesFile() {
     static FILE* f = [] {
@@ -406,7 +417,7 @@ int CompileServer() {
         const char* target = hdr[1] == 0 ? "vs_5_0" : hdr[1] == 1 ? "ps_5_0" : "cs_5_0";
         ComPtr<ID3DBlob> code, errors;
         const HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, "main", target,
-                                      D3DCOMPILE_OPTIMIZATION_LEVEL1 | D3DCOMPILE_IEEE_STRICTNESS, 0, &code, &errors);
+                                      LoopFxcFlags(), 0, &code, &errors); // (the server only gets loop shaders)
         ID3DBlob* b = SUCCEEDED(hr) ? code.Get() : errors.Get();
         const u32 reply[2] = {SUCCEEDED(hr) ? 0u : 1u, b ? u32(b->GetBufferSize()) : 0u};
         if (!write(reply, sizeof(reply)) || (b && !write(b->GetBufferPointer(), b->GetBufferSize())))
@@ -880,6 +891,15 @@ bool ShaderCache::Build(HostShader& s, bool slow) {
     }
     s.code.clear();
     s.code.shrink_to_fit();
+    // A shader's HLSL (~100 KB for a vertex / pixel shader, MBs for the big compute kernels, and every variant kept a
+    // copy of its base's: 71 MB held across an 11-level chain) is not needed once it is built: a variant built later
+    // gets its base's back (EnsureHlsl re-translates from the pack). Kept with MUA3_CAPTURE (the dispatch capture
+    // saves a kernel's HLSL).
+    static const bool keep_hlsl = std::getenv("MUA3_CAPTURE") != nullptr;
+    if (s.ok && !s.no_cache && !keep_hlsl) {
+        std::lock_guard lk(hlsl_mutex_);
+        std::string().swap(s.info.hlsl);
+    }
     {
         std::lock_guard lk(ready_mutex_);
         s.state = s.ok ? HostShader::Ready : HostShader::Failed;
@@ -1320,7 +1340,7 @@ void ShaderCache::EnsureHlsl(HostShader& base) { // (hlsl_mutex_ held)
         return;
     shader::TranslateOptions opt = base.opt;
     auto info = shader::Translate(base.stage, code.data(), code.size(), opt);
-    if (info.ok && info.uses_loop) {
+    if (info.ok && (info.uses_loop || base.stage == shader::Stage::Compute)) { // (as Build translates it)
         opt.force_lod0 = true;
         info = shader::Translate(base.stage, code.data(), code.size(), opt);
     }
@@ -1420,6 +1440,25 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
     auto direct_fallback = [&]() {
         // (doubles: the direct backend has none, and its parse error would be a C++ exception the crash handler
         // logs with a stack trace. The only such programs are harvest hits on data no draw uses.)
+        // FXC's own optimiser broke ("X8000: Internal Compiler Error: Invalid Bytecode: Abs / Negate modifier not
+        // allowed", 13 pixel shaders): the same HLSL without optimisation compiles, and its bytecode is FXC's (the
+        // direct backend's costs the drivers more), so that comes first.
+        if (err.find("X8000") != std::string::npos) {
+            ComPtr<ID3DBlob> code, errors;
+            if (SUCCEEDED(D3DCompile(source.data(), source.size(), nullptr, nullptr, nullptr, "main", target,
+                                     D3DCOMPILE_SKIP_OPTIMIZATION | D3DCOMPILE_IEEE_STRICTNESS, 0, &code, &errors))) {
+                t_path = "fxc-skipopt-retry";
+                LOG_INFO("Shader", "{} {:016x}: FXC's optimiser failed ({}), built without optimisation", StageTag(s.stage),
+                         s.hash, err.substr(0, 200));
+                blob.assign((const u8*)code->GetBufferPointer(), (const u8*)code->GetBufferPointer() + code->GetBufferSize());
+                err.clear();
+                if (!cached.empty()) {
+                    common::WriteFile(cached, blob);
+                    PackPut(PackDxbc, s.hash, blob);
+                }
+                return true;
+            }
+        }
         if (s.stage == shader::Stage::Compute || source.find("asdouble") != std::string::npos)
             return false;
         std::vector<u8> b;
@@ -1429,7 +1468,7 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
             return false;
         t_path = "direct-fallback";
         LOG_INFO("Shader", "{} {:016x}: FXC failed ({}), built by the direct backend", StageTag(s.stage), s.hash,
-                 err.substr(0, 100));
+                 err.substr(0, 200));
         blob = std::move(b);
         err.clear();
         if (!cached.empty()) {
@@ -1509,7 +1548,7 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
     }
     if (blob.empty()) {
         ComPtr<ID3DBlob> code, errors;
-        const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL1 | D3DCOMPILE_IEEE_STRICTNESS;
+        const UINT flags = s.info.uses_loop ? LoopFxcFlags() : UINT(D3DCOMPILE_OPTIMIZATION_LEVEL1 | D3DCOMPILE_IEEE_STRICTNESS);
         const HRESULT hr = D3DCompile(source.data(), source.size(), nullptr, nullptr, nullptr, "main", target, flags, 0,
                                       &code, &errors);
         if (FAILED(hr)) {
@@ -2250,6 +2289,10 @@ void ShaderCache::BuildVariantSource(HostShader& s) {
         }
         EnsureHlsl(*base);
         s.info = base->info;
+        // (the base's text, translated again for this variant, is not kept: MBs for the big compute kernels; the next
+        // variant translates it again, on its worker)
+        if (!std::getenv("MUA3_CAPTURE"))
+            std::string().swap(base->info.hlsl);
     }
     std::string& src = s.info.hlsl;
     if (overridden) {
@@ -2419,7 +2462,7 @@ bool CompileShaderFile(const char* in_path, const char* out_path, const char* ta
     const auto src = common::ReadFile(fs::u8path(in_path));
     ComPtr<ID3DBlob> code, errors;
     const HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, "main", target,
-                                  D3DCOMPILE_OPTIMIZATION_LEVEL1 | D3DCOMPILE_IEEE_STRICTNESS, 0, &code, &errors);
+                                  LoopFxcFlags(), 0, &code, &errors); // (the one-shot child only gets loop shaders)
     if (FAILED(hr)) {
         if (errors)
             common::WriteFile(fs::u8path(std::string(out_path) + ".err"),
@@ -2775,15 +2818,24 @@ void ShaderCache::Tick() {
         released += n;
         live_objects -= n;
         if (now % 6000 == 0 || n) {
-            size_t held = 0, resident = 0;
+            // CPU memory the cache holds, by kind (capacities; approximate while workers build: read without their
+            // locks): guest programs kept until compiled, bytecode (kept and direct builds), HLSL text, constant
+            // buffer 1 copies. The pack is a file mapping (file-backed, not private memory): its size separately.
+            size_t held = 0, resident = 0, code = 0, hlsl = 0, cb1 = 0;
             for (auto& [hash, sp] : shaders_) {
-                held += sp->dxbc.size();
+                held += sp->dxbc.capacity() + sp->direct_blob.capacity();
+                code += sp->code.capacity();
+                hlsl += sp->info.hlsl.capacity();
+                cb1 += sp->cbuf1.capacity();
                 resident += sp->resident.load(std::memory_order_relaxed);
             }
+            const auto mb = [](size_t b) { return b / 1048576.0; };
             LOG_INFO("Shader", "shader objects: {} live, {} created by draws so far, {} ahead, {} released as unused; "
-                     "{} shaders, {} resident, {:.1f} MB of bytecode held, {} released at stage changes",
+                     "{} shaders, {} resident, {:.1f} MB of bytecode held, {} released at stage changes; cache memory "
+                     "{:.1f} MB (guest code {:.1f}, bytecode {:.1f}, HLSL {:.1f}, cbuf1 {:.1f}), pack mapped {:.0f} MB",
                      live_objects.load(), realized.load(), created_ahead.load(), released, shaders_.size(), resident,
-                     held / 1048576.0, evicted_);
+                     mb(held), evicted_, mb(held + code + hlsl + cb1), mb(code), mb(held), mb(hlsl), mb(cb1),
+                     mb(pack_size_));
         }
     }
     if (prewarm_reported_)
@@ -2998,25 +3050,23 @@ int BuildShadersAhead(const fs::path& game_dir) {
         if (!cpus)
             cpus = std::max(2u, std::thread::hardware_concurrency());
         // Memory, not cores, limits it: each worker pair can have FXC on a loop shader at once (one compile server
-        // child each, ~1 GB at the worst). Under Wine (a Steam Deck: 8 threads, ~12 GB for everything) 8 pairs reached
-        // 11.7 GB: at most 3 there, and elsewhere at most one pair per 2 GB above the first 4. MUA3_SHADER_WORKERS
-        // overrides.
+        // child each). A Steam Deck (8 threads, ~12 GB available): 8 pairs peaked at 11.7 GB, 3 at only 2.2 GB (and took
+        // 118 min instead of 89): one pair per 2 GB of the memory available at the start, above 3 GB kept free (a Deck
+        // gets 4). MUA3_SHADER_WORKERS overrides.
         unsigned workers = cpus;
         MEMORYSTATUSEX ms{sizeof(ms)};
         if (GlobalMemoryStatusEx(&ms)) {
-            const u64 gb = ms.ullTotalPhys >> 30;
-            workers = std::min<unsigned>(workers, gb > 6 ? unsigned((gb - 4) / 2) : 1u);
+            const u64 avail_mb = ms.ullAvailPhys >> 20;
+            workers = std::min<unsigned>(workers, avail_mb > 5120 ? unsigned((avail_mb - 3072) / 2048) : 1u);
         }
-        if (UnderWine())
-            workers = std::min(workers, 3u);
         if (const char* e = std::getenv("MUA3_SHADER_WORKERS"); e && std::atoi(e) > 0)
             workers = unsigned(std::min(std::atoi(e), 32));
         workers = std::max(workers, 1u);
         ShaderCache& cache = *new ShaderCache(dev.Get(), workers);
         cache.Prewarm();
         total = cache.prewarm_total;
-        say(fmt::format("Compiling {} shaders with {} workers ({} CPUs{})...", total, workers, cpus,
-                        UnderWine() ? ", Wine" : ""));
+        say(fmt::format("Compiling {} shaders with {} workers ({} CPUs, {:.1f} GB available{})...", total, workers, cpus,
+                        double(ms.ullAvailPhys) / (1ull << 30), UnderWine() ? ", Wine" : ""));
         auto last = std::chrono::steady_clock::now();
         while (!cache.PrewarmDone()) {
             cache.Tick();
