@@ -117,7 +117,7 @@ def to_dds(t):
     data = t.data[:t.mip0_size()]
     if bb:
         fourcc = {'BC1': b'DXT1', 'BC2': b'DXT3', 'BC3': b'DXT5', 'BC4': b'ATI1', 'BC5': b'ATI2'}.get(name)
-        if fourcc and not t.srgb:
+        if fourcc:      # legacy FourCC also for sRGB data: Blender cannot decode the DX10 sRGB BC3 header
             pf = struct.pack('<II4s5I', 32, 4, fourcc, 0, 0, 0, 0, 0)
             dx10 = b''
         else:

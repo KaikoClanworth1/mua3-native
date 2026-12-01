@@ -69,7 +69,7 @@ def bank_image(bank, bank_name, index, colorspace='sRGB'):
     if bank is None or index >= len(bank.textures):
         return None
     t = bank.textures[index]
-    path = os.path.join(cache_dir(), name + '.dds')
+    path = os.path.join(cache_dir(), name + '.v2.dds')     # v2: BC1-BC5 always as FourCC DDS
     if not os.path.isfile(path):
         try:
             data = g1t.to_dds(t)

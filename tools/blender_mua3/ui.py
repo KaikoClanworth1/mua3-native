@@ -6,6 +6,7 @@ from . import catalog, prefs
 CHAR_GROUPS = [('ALL', 'All', 'Every model')] + [(g, l, '') for g, l in catalog.GROUP_LABELS]
 
 MAP_GROUPS = [
+    ('terrain', 'Terrain', "The ground (the stage's terrain mesh)", 'MESH_GRID'),
     ('geometry', 'Geometry', 'The map\'s static meshes', 'MESH_CUBE'),
     ('collision', 'Collision', 'Collision meshes (shown as wireframe)', 'MOD_PHYSICS'),
     ('breakables', 'Breakables', 'Objects the player can break', 'MOD_EXPLODE'),
@@ -29,6 +30,7 @@ class MUA3_Settings(bpy.types.PropertyGroup):
     textures: bpy.props.BoolProperty(name='Textures', default=True)
     # maps
     map_geometry: bpy.props.BoolProperty(name='Geometry', default=True)
+    map_terrain: bpy.props.BoolProperty(name='Terrain', default=True)
     map_collision: bpy.props.BoolProperty(name='Collision', default=False)
     map_breakables: bpy.props.BoolProperty(name='Breakables', default=True)
     map_gadgets: bpy.props.BoolProperty(name='Gadgets', default=True)

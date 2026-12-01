@@ -2,13 +2,14 @@
 sorted into object groups the panel can show or hide (geometry, collision, breakables, gadgets, other objects)."""
 import os
 import re
+import struct
 
 import bpy
 import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
 from . import catalog
-from .formats import g1co, g1m, stage, zl
+from .formats import g1co, g1m, g1t, ktf, stage, zl
 from .import_character import SCALE, build_material, build_submesh, load_bank, to_blender_points
 
 # game (Y up, cm) -> Blender (Z up, m)
@@ -77,6 +78,130 @@ def _build_model_objects(name, g1m_bytes, bank, bank_name, coll, mat_cache):
     return objs
 
 
+def _terrain_material(mat, terr, stage_dir, st):
+    """Approximate the game's terrain shading: the first layer (albedo + normal) tiled over the ground, and a
+    second layer where the stage's surface map (.trmd) marks paths. (The game blends its 8 layers with extra
+    per-layer strips; that is not reproduced.)"""
+    from .import_character import bank_image
+    nt = mat.node_tree
+    bsdf = nt.nodes['Principled BSDF']
+    bsdf.inputs['Roughness'].default_value = 0.9
+    layers = terr.texture_bank('layers')
+    bank_name = '%s_terrain_layer' % st
+    uv = nt.nodes.new('ShaderNodeUVMap')
+    uv.location = (-1100, 0)
+    tile = nt.nodes.new('ShaderNodeVectorMath')
+    tile.operation = 'SCALE'
+    tile.inputs['Scale'].default_value = terr.F[32] if terr.F[32] > 0 else 125.0   # repeats over the terrain
+    tile.location = (-900, 0)
+    nt.links.new(uv.outputs['UV'], tile.inputs[0])
+
+    def tex(index, cs, y):
+        n = nt.nodes.new('ShaderNodeTexImage')
+        n.image = bank_image(layers, bank_name, index, cs)
+        n.location = (-650, y)
+        nt.links.new(tile.outputs['Vector'], n.inputs['Vector'])
+        return n
+    if len(layers.textures) < 2:
+        return
+    base_c, base_n = tex(0, 'sRGB', 300), tex(1, 'Non-Color', -300)
+    colour, normal = base_c.outputs['Color'], base_n.outputs['Color']
+    trmd_path = os.path.join(stage_dir, st + '.trmd')
+    if len(layers.textures) >= 6 and os.path.isfile(trmd_path):
+        with open(trmd_path, 'rb') as f:
+            t = f.read()
+        w, h = struct.unpack_from('<II', t, 4)
+        ids = np.frombuffer(t[0x20:0x20 + w * h], 'u1').reshape(h, w)
+        mask = (ids >= 2).astype(np.float32)[::-1]          # Blender images go bottom-up
+        img = bpy.data.images.new('%s surface mask' % st, w, h)
+        img.pixels.foreach_set(np.repeat(mask.ravel(), 4).astype(np.float32))
+        img.pack()
+        img.colorspace_settings.name = 'Non-Color'
+        m = nt.nodes.new('ShaderNodeTexImage')
+        m.image = img
+        m.location = (-650, 0)
+        nt.links.new(uv.outputs['UV'], m.inputs['Vector'])
+        path_c, path_n = tex(4, 'sRGB', 600), tex(5, 'Non-Color', -600)
+        mix = nt.nodes.new('ShaderNodeMix')
+        mix.data_type = 'RGBA'
+        mix.location = (-350, 300)
+        nt.links.new(m.outputs['Color'], mix.inputs['Factor'])
+        nt.links.new(colour, mix.inputs['A'])
+        nt.links.new(path_c.outputs['Color'], mix.inputs['B'])
+        colour = mix.outputs['Result']
+        mixn = nt.nodes.new('ShaderNodeMix')
+        mixn.data_type = 'RGBA'
+        mixn.location = (-350, -300)
+        nt.links.new(m.outputs['Color'], mixn.inputs['Factor'])
+        nt.links.new(normal, mixn.inputs['A'])
+        nt.links.new(path_n.outputs['Color'], mixn.inputs['B'])
+        normal = mixn.outputs['Result']
+    gain = nt.nodes.new('ShaderNodeMix')         # the layer albedos are dark; the game brightens them in shading
+    gain.data_type = 'RGBA'
+    gain.blend_type = 'MULTIPLY'
+    gain.location = (-150, 300)
+    gain.inputs['Factor'].default_value = 1.0
+    gain.inputs['B'].default_value = (2.5, 2.5, 2.5, 1.0)
+    nt.links.new(colour, gain.inputs['A'])
+    nt.links.new(gain.outputs['Result'], bsdf.inputs['Base Color'])
+    nm = nt.nodes.new('ShaderNodeNormalMap')
+    nm.location = (-150, -300)
+    nt.links.new(normal, nm.inputs['Color'])
+    nt.links.new(nm.outputs['Normal'], bsdf.inputs['Normal'])
+
+
+def _terrain_objects(stage_dir, st, coll, textures=True):
+    """The stage's KTFK terrain as one mesh (the finest LOD patches), coloured with its macro colour texture."""
+    p = os.path.join(stage_dir, st + '.pktf.ZL_')
+    if not os.path.isfile(p):
+        p = os.path.join(stage_dir, st + '.pktf')
+        if not os.path.isfile(p):
+            return 0
+    ents = stage.respk(zl.read_file(p))
+    if not ents or not ents[0] or ents[0][:4] != b'KFTK':
+        return 0
+    terr = ktf.Terrain(ents[0])
+    verts, faces = [], []
+    base = 0
+    for patch in terr.finest():
+        pos = patch.positions()
+        tris = patch.triangles()
+        if not len(tris):
+            continue
+        verts.append(pos)
+        faces.append(tris + base)
+        base += len(pos)
+    if not verts:
+        return 0
+    P = np.concatenate(verts)
+    T = np.concatenate(faces)
+    me = bpy.data.meshes.new('%s terrain' % st)
+    me.vertices.add(len(P))
+    me.vertices.foreach_set('co', to_blender_points(P).astype(np.float32).ravel())
+    me.loops.add(len(T) * 3)
+    me.loops.foreach_set('vertex_index', T.ravel().astype(np.int32))
+    me.polygons.add(len(T))
+    me.polygons.foreach_set('loop_start', (np.arange(len(T)) * 3).astype(np.int32))
+    me.polygons.foreach_set('loop_total', np.full(len(T), 3, np.int32))
+    uv = me.uv_layers.new(name='UVMap')
+    lv = T.ravel()
+    u = np.stack([P[lv, 0] / terr.size[0], 1.0 - P[lv, 2] / terr.size[1]], 1).astype(np.float32)
+    uv.data.foreach_set('uv', u.ravel())
+    me.update(calc_edges=True)
+    me.validate()
+    for poly in me.polygons:
+        poly.use_smooth = True
+    mat = bpy.data.materials.new('%s terrain' % st)
+    mat.use_nodes = True
+    if textures:
+        _terrain_material(mat, terr, stage_dir, st)
+    me.materials.append(mat)
+    o = bpy.data.objects.new('%s terrain' % st, me)
+    o['mua3_terrain'] = True
+    coll.objects.link(o)
+    return 1
+
+
 def _collision_objects(stage_dir, st, parent_coll):
     p = os.path.join(stage_dir, st + '.pg1co')
     if not os.path.isfile(p):
@@ -126,10 +251,10 @@ def import_stage(context, entry, romfs, settings):
     root = bpy.data.collections.new(entry.name.split('  (')[0] + ' (%s)' % st)
     context.scene.collection.children.link(root)
     root['mua3_stage'] = st
-    labels = {'geometry': 'Geometry', 'collision': 'Collision', 'breakables': 'Breakables', 'gadgets': 'Gadgets',
+    labels = {'terrain': 'Terrain', 'geometry': 'Geometry', 'collision': 'Collision', 'breakables': 'Breakables', 'gadgets': 'Gadgets',
               'props': 'Other objects'}
     groups = {k: _group_collection(root, st, k, l) for k, l in labels.items()}
-    want = {k: getattr(settings, 'map_' + k) for k in labels}
+    want = {k: getattr(settings, 'map_' + k, True) for k in labels}
     count = 0
     lib_coll = bpy.data.collections.new('%s library' % st)     # mesh data holders (not in the scene)
     mat_cache = {}
@@ -191,6 +316,8 @@ def import_stage(context, entry, romfs, settings):
             for p in protos:
                 lib_coll.objects.unlink(p)
                 bpy.data.objects.remove(p)
+    if want.get('terrain'):
+        count += _terrain_objects(sdir, st, groups['terrain'], settings.map_textures)
     if want.get('collision'):
         count += _collision_objects(sdir, st, groups['collision'])
     for k, c in groups.items():

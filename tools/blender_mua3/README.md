@@ -50,6 +50,7 @@ A map (stage) is split into areas `STnnn_00` ... `STnnn_20`. Each area has a lib
 
 | Group | What goes in it |
 | --- | --- |
+| Terrain | the ground: the stage's KTFK terrain mesh (finest level of detail), with its first ground layer and the path layer where the stage's surface map marks paths (an approximation of the game's 8-layer blend) |
 | Geometry | rooms, floors, walls, props |
 | Breakables | objects with destruction data or `BRK` in their name |
 | Gadgets | interactive objects (`GADGET` in the name: doors, switches, containers, bridges) |
@@ -89,6 +90,7 @@ Rules that keep a model loadable:
 | G2A | per-bone cubic spline keys, quantised (20-bit, shared exponent); rotations are exponential maps |
 | `STAGE\STnnn\*.pg1m` / `.pg1co` | `MDLRESPK` / `COLRESPK` resource packs of named G1M / G1CO objects |
 | `STAGE\STnnn\*.pld` | `STPL` placement data; section 0 = the area's instances (96 bytes: offset to the model name, position, quaternion xyzw, scale, type, gadget code, instance number) |
+| `STAGE\STnnn\STnnn.pktf` | `TRRRESPK` pack; entry 0 = KTFK terrain: quadtree nodes, patches of 16-byte vertices (u16 grid x, int16 height, u16 grid z) and u16 triangle strips; y = quadrant node centre + height x node half-height / 32767 |
 | G1CO | collision: boxes (stored Z up) and BVH triangle meshes (Y up); `*-HIT` area collision is in world space |
 
 The format layouts were worked out from the game's files, with public notes on the KT G1 family (Joschuka's
