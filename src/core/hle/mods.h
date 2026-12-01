@@ -76,4 +76,8 @@ namespace hle {
 // replaces it, else the extracted game file. Code that reads game files directly (not through fsp-srv) uses this,
 // so it sees the same bytes as the game.
 fs::path ResolveRomfs(std::string_view rel);
+// Test aids only (set by app/debug_hero.cpp in debug mode): sees and may change the bytes a guest read of a host file
+// (save data) returns, after they are read. The file on disk is never changed. Null: no hook.
+using HostReadHook = void (*)(const fs::path& path, u64 offset, u8* data, size_t size);
+extern HostReadHook g_host_read_hook;
 } // namespace hle

@@ -102,7 +102,7 @@ Sdk FindSdk() {
     cands.push_back(fs::path(exe).parent_path() / "sdk");
     cands.push_back(fs::current_path() / "sdk");
     for (auto& c : cands)
-        if (Sdk s{c}; s.Valid())
+        if (Sdk s{fs::absolute(c)}; s.Valid()) // (absolute: the compile runs in the module's own folder)
             return s;
     return {};
 }

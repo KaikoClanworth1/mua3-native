@@ -29,6 +29,7 @@
 #include "core/hle/menu_mods.h"
 #include "gpu/d3d11/renderer_d3d11.h"
 #include "app/debug_chapter.h"
+#include "app/debug_hero.h"
 #include "platform/bug_capture.h"
 #include "gpu/d3d11/shader_cache.h"
 #include "gpu/d3d11/texture_stats.h"
@@ -359,6 +360,8 @@ void PollCommandFile(platform::Input* input) {
                 g_display->capture_path = fs::u8path(arg);
             } else if (cmd == "chapter") { // chapter <N> [S:P]: the debug save's next CONTINUE (MUA3_DEBUG_STAGE only)
                 app::debug_chapter::Command(line);
+            } else if (cmd == "herolevel") { // herolevel <all|id> <level> [xp|set] (MUA3_DEBUG_STAGE only)
+                app::debug_hero::Command(line);
             } else if (cmd == "crash") { // test aid: an access violation (exercises the crash files and report)
                 LOG_WARN("Main", "crash requested by the test channel");
                 *static_cast<volatile int*>(nullptr) = 1;
@@ -887,9 +890,10 @@ int main(int argc, char** argv) {
         if (input_script.empty())
             input_script = diag_dir / "script.txt";
     }
-    if (debug_chapter >= 0)
+    if (debug_chapter >= 0) {
         app::debug_chapter::Prepare(cfg, debug_chapter, debug_section, debug_point, save_template);
-    else if (!bad_stage.empty())
+        app::debug_hero::StartAuto(); // MUA3_DEBUG_HEROLEVEL (test runs only)
+    } else if (!bad_stage.empty())
         LOG_WARN("Debug", "--stage {}: takes ST010 .. ST120 (the first stage of story chapters 1-12); use --chapter <N> for others", bad_stage);
     timeBeginPeriod(1);
     StartAllocTrace(); // MUA3_TRACE_VALLOC (diagnostic)

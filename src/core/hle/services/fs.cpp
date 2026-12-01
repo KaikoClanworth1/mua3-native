@@ -747,6 +747,8 @@ public:
             std::vector<u8> buf(static_cast<size_t>(n));
             f.seekg(off);
             f.read(reinterpret_cast<char*>(buf.data()), n);
+            if (g_host_read_hook && n) // test aids only (app/debug_hero.cpp): the bytes the game gets, never the file
+                g_host_read_hook(path_, off, buf.data(), buf.size());
             r.WriteOut(buf);
             r.Push<u64>(n);
         });
@@ -969,6 +971,7 @@ public:
 } // namespace
 
 fs::path ResolveRomfs(std::string_view rel) { return GetRomfs()->Resolve(rel); }
+HostReadHook g_host_read_hook = nullptr;
 
 void RegisterFs(ServiceManager& sm) {
     sm.RegisterService("fsp-srv", [] { return Make<FspSrv>(); });
