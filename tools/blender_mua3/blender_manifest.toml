@@ -1,0 +1,14 @@
+schema_version = "1.0.0"
+
+id = "mua3_tools"
+version = "1.0.0"
+name = "MUA3 Tools"
+tagline = "Import Marvel Ultimate Alliance 3 characters and maps, play motions, export mods"
+maintainer = "MUA3 native port contributors"
+type = "add-on"
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+tags = ["Import-Export", "Animation"]
+
+[permissions]
+files = "Reads the game's files and writes decoded textures and mod files"

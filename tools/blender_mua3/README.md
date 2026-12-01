@@ -1,0 +1,82 @@
+# MUA3 Tools for Blender
+
+A Blender add-on for **Marvel Ultimate Alliance 3** modding. It reads the game's own files (Switch RomFS,
+Koei Tecmo G1 formats) directly:
+
+- **Characters**: import any model with its rig (skeleton), skin weights, materials and textures.
+- **Animation**: play the game's motions (idle, attacks, any of a character's ~80 motions) on an imported rig.
+- **Maps**: import a stage's models with collision, textures and object-group toggles (see *Maps* below).
+- **Export**: write an edited character back as game files (`.ZL_`-compressed) into a mod folder the game loads.
+- Everything is listed with **readable names** (character names from the game's own text, map names), not file
+  names or hashes.
+
+No game files are included. You need your own dump of the game's RomFS.
+
+## Install
+
+Blender 4.2 or newer (tested on 5.2).
+
+1. Zip the `blender_mua3` folder, or use it as it is.
+2. Blender > Edit > Preferences > Add-ons > the drop-down arrow > **Install from Disk...** and pick the zip.
+   (Or copy the folder into your Blender `scripts/addons` folder.)
+3. Turn on **MUA3 Tools**. In its preferences set **Game RomFS folder**: the folder that holds `ACTION`, `DATA`,
+   `STAGE`, `UI`. You can also set the language the names are shown in and where decoded textures are cached.
+
+## Use
+
+Open the 3D view's sidebar (**N**) and the **MUA3** tab. It has four tabs:
+
+| Tab | What it does |
+| --- | --- |
+| **Characters** | Pick a group (Heroes, Bosses, Enemies, DLC, Costumes, Other), search by name, **Import**. Options: textures, extra parts (alternate hands, faces, eyes), level of detail. |
+| **Animation** | With an imported character selected: **Idle** and **Attack 1** buttons, or **List all motions** and play any of them. The rest-pose button stops playback. |
+| **Maps** | Pick a map, choose what to load (geometry, collision, breakables, gadgets, other objects, textures), **Import**. Buttons below show or hide each group afterwards. |
+| **Export** | With an imported (and edited) character selected: pick the game's `mods` folder and a mod name, **Export mod**. |
+
+### What an import gives you
+
+- One armature per character, bones named `bone_NNN` by the game's global bone id (the same ids the game's
+  animations use). Meshes are one object per game sub-mesh, skinned to the armature, with the game's materials:
+  the diffuse texture is wired to Base Color and the normal map to Normal; every other map the material uses
+  (specular/mask, toon ramp, detail maps) is in the node tree as an image node labelled with its kind.
+- Alternate parts (e.g. Iron Man's open/closed faceplate, fists) come in sub-collections you can hide.
+- Units: 1 game unit = 1 cm (Blender metres, Z up).
+
+### Exporting a mod
+
+The exporter rebuilds the character's model file (`ACTION\MODEL\NNNN_NAME_mdl.bin.ZL_`) from the meshes under the
+rig and writes it to `mods\<Mod name>\romfs\ACTION\MODEL\`. Edited textures go to
+`mods\<Mod name>\romfs\ACTION\TEXTURE\NNNN_NAME_000.g1t.ZL_`. See the game's `docs/mods.md` for how mods load
+(restart the game after adding one).
+
+Rules that keep a model loadable:
+
+- Keep the armature as imported (don't rename or delete bones). Add or edit meshes freely; weight them to the
+  existing bones (at most 4 weights per vertex are kept).
+- Each mesh needs one material that came from the import (the material decides the game shader and textures).
+  A new mesh can use any imported material.
+- To replace a different character than the one you imported, type its model id in **Replace**
+  (e.g. `0001_IRON_MAN`): its skeleton must match (same character family).
+
+## Formats
+
+| File | Format |
+| --- | --- |
+| `*.ZL_` | u32 size, then zlib chunks of 0x8000 bytes, each with a u32 length; u32 0 at the end |
+| `ACTION\MODEL\*_mdl.bin` | package: u32 count + offsets; MDLPKG header, RIGB, joint list, base skeleton G1M, then one G1M per part |
+| G1M (0037) | Koei Tecmo model: G1MS skeleton, G1MM inverse binds (relative to the root joint), G1MG geometry. Vertices are stored relative to the root joint; joint indices are palette index x 3; palette joints are local indices into the base skeleton |
+| `ACTION\TEXTURE\*.g1t` | G1T 0060, linear (not swizzled) BC1/BC3/BC4/BC6H/BC7/RGBA8 |
+| `ACTION\MOTION\*_mot.bin` | package of G2A 0050 animations, one per motion slot (same slot = same move for every character) |
+| G2A | per-bone cubic spline keys, quantised (20-bit, shared exponent); rotations are exponential maps |
+| `STAGE\STnnn\*.pg1m` / `.pg1co` | `MDLRESPK` / `COLRESPK` resource packs of named G1M / G1CO objects |
+| `STAGE\STnnn\*.pld` | `STPL` placement data |
+
+The format layouts were worked out from the game's files, with public notes on the KT G1 family (Joschuka's
+Project-G1M and forks, GPL) as a reference for G2A spline decoding. All code here is original.
+
+## Developer notes
+
+- `formats/`: pure-Python readers/writers (numpy only), usable outside Blender.
+- `catalog.py`: names. `import_character.py`, `import_anim.py`, `import_map.py`, `export_character.py`: Blender side.
+- Bone axes: a Blender bone's Y axis is the game joint's X axis; mirrored joints (negative scale) get the mirror
+  folded out of the bone, so the deformation matches the game exactly.
