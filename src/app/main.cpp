@@ -962,10 +962,12 @@ int main(int argc, char** argv) {
     // resolution_scale 0 = auto: render the game's screen-sized targets (1080p docked, 720p handheld) at the
     // smallest multiple of 1/3 that covers the output: 1440p renders natively at 4/3 (not 2x then scaled down),
     // 4K at 2x, so the frame is never an upscaled 1080p one either.
+    // Below 900 output lines (the Steam Deck's 1280x800) auto stays at 1x: the next step, 4/3, renders 960 lines only
+    // to scale them down to 800, which cost ~11 fps in ST030 at the Deck's 15 W (0.4.6 test, 2026-12-01).
     u32 scale3 = u32(std::clamp(cfg.resolution_scale, 1, 4)) * 3;
     if (cfg.resolution_scale <= 0) {
         const u32 base = cfg.docked ? 1080 : 720;
-        scale3 = std::clamp<u32>((display.PixelHeight() * 3 + base - 1) / base, 3, 12);
+        scale3 = display.PixelHeight() < 900 ? 3 : std::clamp<u32>((display.PixelHeight() * 3 + base - 1) / base, 3, 12);
     }
     LOG_INFO("Display", "output {} px high, internal render scale {:.3g}x{}", display.PixelHeight(), scale3 / 3.0,
              cfg.resolution_scale <= 0 ? " (auto)" : "");
