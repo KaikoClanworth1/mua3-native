@@ -54,6 +54,7 @@ if ($rl -notmatch "`"version`": `"$([regex]::Escape($Version))`"") { throw 'reco
 [IO.File]::WriteAllText((Join-Path $out 'recomplauncher.json'), $rl, (New-Object Text.UTF8Encoding($false)))
 Copy-Item "$bin\recomp.exe" "$out\sdk\tools"
 Copy-Item "$root\src\core\cpu\recomp\recomp_rt.h" "$out\sdk\include\core\cpu\recomp"
+Copy-Item "$root\src\core\cpu\recomp\recomp_module.h" "$out\sdk\include\core\cpu\recomp" # exefs mods: patch modules
 $libs = @(
     "src\$cfg\nxcore.lib", "src\$cfg\platform.lib", "src\$cfg\nxloader.lib", "$cfg\imgui.lib",
     "external\SDL\$cfg\SDL3-static.lib", "external\dynarmic\externals\fmt\$cfg\fmt.lib")

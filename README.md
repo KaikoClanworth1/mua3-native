@@ -45,7 +45,9 @@ flicker or missing effects the first time.
 ## Mods
 
 Put each mod's folder into `mods\` next to `mua3.exe` and start the game. Emulator and Atmosphere layouts work as
-they are. Code patches and cheats can't apply to a native game. More in [docs/mods.md](docs/mods.md).
+they are. Code patches (`exefs\*.ips`) work too: the first start with a new set builds their functions natively (about a
+minute and a half), and they turn on and off in `mods\order.txt` like any mod. Cheats are not supported. More in
+[docs/mods.md](docs/mods.md).
 
 ## Found a bug?
 

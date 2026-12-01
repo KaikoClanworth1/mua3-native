@@ -59,11 +59,38 @@ does not have. The common ones:
 `.ZL_` files are zlib-compressed. The game reads the name it knows: a retexture saved as `X.g1t` where the game has
 `X.g1t.ZL_` is never read. The log warns about such a pair (`the game reads X.g1t.ZL_: compressed`).
 
+## Code patches (exefs `.ips`)
+
+Mods that change the game's code ship an IPS patch of the game's main program: `exefs\<build id>.ips` next to their
+`romfs\` folder (`E853C44FDF18B88F435925BA22EAD115.ips` for this game's version, 4.0.1). They work here too, as they
+come, and turn on and off with `order.txt` like any mod.
+
+- **The first start with a new set of code patches takes longer** (measured on the developer's PC: 84 s for three
+  patches together, 34 functions; 44 s for one camera patch, 8 functions; the next starts with the same set add
+  nothing). The port runs the game
+  as native PC code built ahead of time, so the functions a patch changes are built again: the setup's recompiler
+  reads the patched code and the C++ tools the setup used compile those functions (and only those) into a small
+  "patch module", `mods\.exefs\<number>\module.dll`. Nothing is emulated. The game's own copy of each changed
+  function is turned off (it no longer matches the code) and the module's version runs instead.
+- **Each set of enabled code patches has its own module.** Turning a mod off means its patch is not written: the game's
+  own functions match again and run as before, with no build. Turning it back on loads the module built before. A new
+  or changed `.ips` gets a new module at the next start. The `.exefs` folder can be deleted at any time; modules are
+  built again when needed.
+- **What it needs**: the setup's `sdk` folder (the setup notes where it is in `setup.ini`) and the C++ tools it
+  installed. Without either, `mods.log` says what is missing and the mod's code patch is left out; its other files
+  still load.
+- **The patch must be for this version** (the file name is the game's build id). A patch for another version is
+  skipped with a line in the log. Patches over the port's own code changes (the frame-rate patch) are refused.
+- **`mods.log`** lists, per patch, the records written (code or data), the game functions they change, the module
+  used, and conflicts when two mods patch the same bytes (the one lower in `order.txt` wins). `mua3.log` also says
+  how many patched functions are in use and whether any part of the patched code has no recompiled version (the game
+  stops there with a log line, as for any code the port has no native version of).
+- The port's own changes to a function a patch also changes (camera speed and mouse look on the camera update, for a
+  camera mod) wrap the patched version, so both work.
+- Text patches (`.pchtxt`), other files in `exefs\` (replacing the program itself) and cheats are not supported.
+
 ## What cannot work
 
-- **exefs patches** (`exefs\` folders, `.ips`, `.pchtxt`): they patch the Switch program's ARM code. This port runs
-  the game as native PC code built ahead of time, so there is no ARM code to patch. The log lists them as not
-  supported; the mod's other files still load.
 - **Cheats** (`cheats\<build id>.txt`, Atmosphere / emulator cheat codes): not supported.
 - **DLC files**: mods for the base game's RomFS only (the DLC's own data is a separate package).
 - Mods made for another game version than 4.0.1 (the one this port runs) may misbehave: use mods for the latest
@@ -88,6 +115,17 @@ does not have. The common ones:
   the game reads.
 - `hle::ResolveRomfs(rel)`: the host file the game reads for a RomFS path. Code that reads game files itself (menu
   label textures in `menu_mods.cpp`) uses it, so it works on the same bytes as the game.
-- For mod list UIs: `hle::mods::Scan(false)` (all mods in order, with `enabled`, `romfs` (empty: no files found),
-  `layout`, `unsupported`), `hle::mods::SaveOrder(list)`, `hle::mods::Loaded()` (what this launch loaded, with
-  replace / add counts) and `hle::mods::ChangedSinceLaunch()` ("restart to apply").
+- For mod list UIs: `hle::mods::Scan(false)` (all mods in order, with `enabled`, `romfs`, `ips`, `HasFiles()`
+  (false: no game files found), `layout`, `unsupported`), `hle::mods::SaveOrder(list)`, `hle::mods::Loaded()` (what
+  this launch loaded, with replace / add counts and `patched`, the IPS records written) and
+  `hle::mods::ChangedSinceLaunch()` ("restart to apply").
+- Code patches: `src/core/hle/mods_exefs.cpp` (finds and checks the `.ips` files, writes their records into guest
+  memory when main is loaded, builds or loads the patch module, logs), `src/core/ips.h` (the IPS reader shared with the
+  recompiler), `recomp.exe --ips <file>... --module <name>` (analyses the patched program with the full build's lists
+  and writes only the functions whose words changed, the new code the patch added, and the functions it jumps back
+  into, as one file; calls out of the module go through `Dispatch`, every block is a resume point),
+  `src/core/cpu/recomp/recomp_module.h` (the module's exports and the table of runtime helpers mua3.exe hands it), and
+  `CoreFactory::AddPatchModule` (cpu_dynarmic.cpp: each module function is checked against guest memory, takes over
+  its entry and resume points, and the game's own turned-off copy gets a jump to it so direct calls stay direct;
+  `MUA3_MODS_HOTPATCH=0` turns that off). `MUA3_SDK` names the sdk folder, `MUA3_MODS_DIR` another mods folder
+  (tests).

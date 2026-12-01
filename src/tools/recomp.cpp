@@ -24,6 +24,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "core/ips.h"
 #include "core/main_code_patches.h"
 
 #include <dynarmic/frontend/A64/a64_location_descriptor.h>
@@ -318,6 +319,7 @@ u64 PltTarget(u64 br) {
 }
 std::set<u64> g_missing;             // --missing: pcs the runtime had to run on the JIT
 bool g_sweep = false;                 // --sweep: entries for every code gap no scan reached
+bool g_module = false;                // --module: a patch module (only the functions --ips changed, one file)
 std::unordered_set<u64> g_extra_resume; // of those, block starts of recompiled functions
 
 const std::unordered_set<std::string>& GenericOps() {
@@ -854,7 +856,11 @@ struct Emitter {
     // Inline cache slots (recomp_rt.h): register call / jump sites of this shard, numbered in ic_<shard>[]
     u32* ic_count = nullptr;
     std::string ic_array;
-    std::string IcSite() { return "CallIc(s, " + ic_array + "[" + std::to_string((*ic_count)++) + "])"; }
+    // (a patch module has no inline caches: it lives outside mua3.exe, whose image base the slots are relative to)
+    std::string IcSite() {
+        return g_module ? std::string("Dispatch(s)")
+                        : "CallIc(s, " + ic_array + "[" + std::to_string((*ic_count)++) + "])";
+    }
     // Function-wide register promotion: the guest registers, SP and NZCV a function touches
     // live in locals for the whole function (MSVC cannot keep s.x[] in host registers: guest stores may alias the
     // State). They are loaded once on entry, stay in locals across the function's own gotos, and are written back
@@ -1445,6 +1451,8 @@ int main(int argc, char** argv) {
     size_t max_funcs = SIZE_MAX;
     bool stats_only = false, all_funcs = false, enter_all = false, cold_split = false;
     std::set<u64> noopt_funcs, skip_funcs, nogm_funcs, hugeopt_funcs;
+    std::vector<std::string> ips_files;
+    std::string module_name;
     int i = 2;
     for (; i + 2 < argc && argv[i][0] != '-'; i += 3) {
         Module m;
@@ -1493,8 +1501,38 @@ int main(int argc, char** argv) {
             cold_split = argv[i + 1][0] != '0';
         else if (k == "--max-funcs")
             max_funcs = std::strtoull(argv[i + 1], nullptr, 10);
+        else if (k == "--ips") // an exefs mod's patch of main (applied in the order given)
+            ips_files.push_back(argv[i + 1]);
+        else if (k == "--module") { // write only the functions the patches change, as patch module <name>.cpp
+            g_module = true;
+            module_name = argv[i + 1];
+        }
     }
     std::filesystem::create_directories(out);
+
+    // --ips: main's image as the patches leave it (the runtime writes the same records into guest memory, see
+    // core/ips.h); the unpatched copy tells which functions changed (--module)
+    std::vector<u8> main_unpatched;
+    for (auto& m : g_mods) {
+        if (m.base != mua3patches::kMainLoadBase || ips_files.empty())
+            continue;
+        main_unpatched = m.image;
+        for (const auto& path : ips_files) {
+            std::ifstream in(path, std::ios::binary);
+            const std::vector<u8> d((std::istreambuf_iterator<char>(in)), {});
+            const ips::Patch p = ips::Parse(d);
+            if (!p.error.empty()) {
+                std::printf("%s: %s\n", path.c_str(), p.error.c_str());
+                return 2;
+            }
+            const size_t n = ips::Apply(p, m.image.data(), m.image.size());
+            std::printf("%s: %zu of %zu records applied\n", path.c_str(), n, p.records.size());
+        }
+    }
+    if (g_module && main_unpatched.empty()) {
+        std::printf("--module needs --ips and main's image (base %llx)\n", (unsigned long long)mua3patches::kMainLoadBase);
+        return 2;
+    }
 
     for (const auto& m : g_mods) {
         g_image = m.image;
@@ -1821,6 +1859,57 @@ int main(int argc, char** argv) {
     std::erase_if(funcs, [](const Function& f) { return !g_blocks[f.entry].supported; });
     std::sort(funcs.begin(), funcs.end(), [](auto& x, auto& y) { return x.entry < y.entry; });
 
+    // --module: keep the functions whose words differ from the unpatched image (patched code, and new code in
+    // padding the patches filled), then, until nothing changes, every function holding a block such a function jumps
+    // to from outside itself (patched code that jumps back into the middle of another function).
+    if (g_module) {
+        const Module* mm = nullptr;
+        for (const auto& m : g_mods)
+            if (m.base == mua3patches::kMainLoadBase)
+                mm = &m;
+        auto changed = [&](const Function& f) {
+            for (u64 b : f.blocks)
+                for (u64 a = b; a < std::max(g_blocks[b].end, b + 4); a += 4)
+                    if (a >= mm->base && a + 4 <= mm->base + main_unpatched.size() &&
+                        std::memcmp(&main_unpatched[a - mm->base], &mm->image[a - mm->base], 4) != 0)
+                        return true;
+            return false;
+        };
+        std::vector<bool> keep(funcs.size());
+        std::unordered_map<u64, std::vector<u32>> holders; // block -> functions holding it
+        for (u32 k = 0; k < funcs.size(); k++)
+            for (u64 b : funcs[k].blocks)
+                holders[b].push_back(k);
+        std::vector<u32> work;
+        for (u32 k = 0; k < funcs.size(); k++)
+            if (changed(funcs[k]))
+                keep[k] = true, work.push_back(k);
+        const size_t direct = work.size();
+        while (!work.empty()) {
+            const Function& f = funcs[work.back()];
+            work.pop_back();
+            const std::unordered_set<u64> own(f.blocks.begin(), f.blocks.end());
+            for (u64 b : f.blocks)
+                for (u64 t : g_blocks[b].succ)
+                    if (!own.count(t) && !g_entries.count(t))
+                        for (u32 h : holders[t])
+                            if (!keep[h])
+                                keep[h] = true, work.push_back(h);
+        }
+        std::vector<Function> kept;
+        for (u32 k = 0; k < funcs.size(); k++)
+            if (keep[k])
+                kept.push_back(std::move(funcs[k]));
+        funcs = std::move(kept);
+        std::printf("module: %zu functions changed by the patches, %zu with the functions they jump into\n", direct,
+                    funcs.size());
+        if (FILE* mf = std::fopen((out / (module_name + ".funcs.txt")).string().c_str(), "w")) {
+            for (const Function& f : funcs)
+                std::fprintf(mf, "%llx\n", (unsigned long long)f.entry);
+            std::fclose(mf);
+        }
+    }
+
     std::unordered_map<u64, u32> gen_index;
     for (u32 i = 0; i < funcs.size(); i++)
         gen_index[funcs[i].entry] = i;
@@ -1849,12 +1938,12 @@ int main(int argc, char** argv) {
     // the SLP vectorizer, about 40% of clang's time on this code, and keep the profiled functions' flags as they are.
     // Only with profiles (without them every function would count as cold).
     static constexpr const char* kColdMark = "// mua3: cold";
-    const bool split_cold = cold_split && !samples.empty();
+    const bool split_cold = cold_split && !samples.empty() && !g_module;
     std::ostringstream cold;
     std::set<u64> cold_called;
     size_t hot_bytes = 0, cold_bytes = 0;
     auto flush = [&] {
-        if (!bucket_used)
+        if (!bucket_used || g_module) // (a module is one file, written after the last function)
             return;
         bucket_used = false;
         const std::string name = Emitter::fmt("recomp_%llx.cpp", cur_bucket);
@@ -2105,7 +2194,15 @@ int main(int argc, char** argv) {
                // instructions and spills (its write-backs and reloads around every call).
                "  s.icount++;\n  bool cbit = false;\n" << (nogm ? "" : "  u8* const gm = s.mem; volatile u32* const hp = s.halt;\n")
             << em.Declarations();
-        const std::vector<u64> resume = resumes_of(f); // (see resumes_of)
+        // (see resumes_of) A patch module's functions take over from functions of mua3.exe whose resume points
+        // were laid out by another analysis: every block of them can be entered.
+        std::vector<u64> resume = resumes_of(f);
+        if (g_module) {
+            resume.clear();
+            for (u64 b : f.blocks)
+                if (b != f.entry && g_blocks[b].supported)
+                    resume.push_back(b);
+        }
         if (!resume.empty()) {
             cur << "  if (s.pc != 0x" << std::hex << f.entry << "ull) switch (s.pc) {\n";
             for (u64 r : resume) {
@@ -2124,7 +2221,7 @@ int main(int argc, char** argv) {
         const std::string text = fo.str();
         const bool is_cold = split_cold && f.weight <= 0 && !hugeopt_funcs.count(f.entry);
         (is_cold ? cold_bytes : hot_bytes) += text.size();
-        if (!skip_funcs.count(f.entry) && !noopt_funcs.count(f.entry) && !g_intrinsics.count(f.entry) &&
+        if (!g_module && !skip_funcs.count(f.entry) && !noopt_funcs.count(f.entry) && !g_intrinsics.count(f.entry) &&
             text.size() > kSplitMin && text.size() <= kSplitMax) {
             const std::string name = Emitter::fmt("recomp_%llx", cur_bucket) + Emitter::fmt("_%llx.cpp", f.entry);
             written.insert(name);
@@ -2170,6 +2267,44 @@ int main(int argc, char** argv) {
         all_ranges.insert(all_ranges.end(), m.begin(), m.end());
     }
     flush();
+    if (g_module) {
+        // The patch module: its functions, their verification ranges and resume points (the runtime checks each
+        // function against guest memory before using it, as for mua3.exe's own table), the forwarding helpers and
+        // the two exports (core/cpu/recomp/recomp_module.h).
+        ChangedFile t(out / (module_name + ".cpp"));
+        t << "#include \"core/cpu/recomp/recomp_rt.h\"\n#define RECOMP_MODULE_SHIM\n"
+             "#include \"core/cpu/recomp/recomp_module.h\"\n#pragma warning(disable : 4102 4189 4100)\nnamespace recomp {\n";
+        for (u64 c : called)
+            t << "void f_" << std::hex << c << std::dec << "(State& s);\n";
+        t << cur.str();
+        t << "static u8* const kOk[] = {\n";
+        for (auto& f : funcs)
+            t << "&ok_" << std::hex << f.entry << ",\n" << std::dec;
+        if (funcs.empty())
+            t << "nullptr,\n";
+        t << "};\nstatic const FuncEntry kFuncs[] = {\n";
+        for (auto& [e, rf, rc, h] : table)
+            t << "{0x" << std::hex << e << "ull, " << (disabled.count(e) ? std::string("nullptr") : "f_" + Emitter::fmt("%llx", e))
+              << ", " << std::dec << rf << ", " << rc << ", 0x" << std::hex << h << "ull},\n" << std::dec;
+        if (table.empty())
+            t << "{0, nullptr, 0, 0, 0},\n";
+        t << "};\nstatic const CodeRange kRanges[] = {\n";
+        for (auto& [a, b] : all_ranges)
+            t << "{0x" << std::hex << a << "ull, 0x" << b << "ull},\n" << std::dec;
+        if (all_ranges.empty())
+            t << "{0, 0},\n";
+        t << "};\nstatic const ResumeEntry kResumes[] = {\n";
+        for (auto& [pc, fi] : resumes)
+            t << "{0x" << std::hex << pc << "ull, " << std::dec << fi << "},\n";
+        if (resumes.empty())
+            t << "{0, 0},\n";
+        t << "};\nstatic const Table kModuleTable{kFuncs, " << table.size() << ", kRanges, " << all_ranges.size()
+          << ", kOk, kResumes, " << resumes.size() << "};\n}\n"
+          << "extern \"C\" __declspec(dllexport) const recomp::Table* RecompModuleTable() { return &recomp::kModuleTable; }\n";
+        std::printf("module %s: %zu functions, %zu resume points, %zu blocks failed to emit\n", module_name.c_str(),
+                    funcs.size(), resumes.size(), g_emit_failures);
+        return 0;
+    }
     std::printf("%zu big functions in files of their own (%zu..%zu bytes of C++), %zu of them to optimise\n", split_funcs,
                 kSplitMin, kSplitMax, huge_marked);
     std::printf("C++: %.1f MB of profiled functions, %.1f MB of cold ones%s\n", hot_bytes / 1e6, cold_bytes / 1e6,

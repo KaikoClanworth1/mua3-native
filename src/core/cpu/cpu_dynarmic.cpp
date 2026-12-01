@@ -416,6 +416,9 @@ public:
             LOG_INFO("Recomp", "{} of {} recompiled functions enabled, {} resume points{}", ok, t.num_funcs, resumes,
                      native_enabled_ ? "" : " (MUA3_RECOMP=0)");
             recomp::IcCheck(); // library shards and table from one generation
+            for (auto& [mt, name] : pending_modules_)
+                ApplyPatchModule(*mt, name);
+            pending_modules_.clear();
             Publish();
             table_ready_ = true;
             auto pending = std::move(pending_overrides_);
@@ -423,6 +426,107 @@ public:
             for (cpu::FunctionOverride* o : pending)
                 ApplyOverride(*o);
         });
+    }
+    // ---- patch modules (exefs mods): recompiled patched functions from a DLL, see core/hle/mods_exefs.cpp
+    void AddPatchModule(const recomp::Table* t, const char* name) override {
+        std::unique_lock lk(native_mutex_);
+        if (!table_ready_) {
+            pending_modules_.emplace_back(t, name);
+            return;
+        }
+        ApplyPatchModule(*t, name);
+        Publish();
+    }
+    // native_mutex_ held, the main table verified
+    void ApplyPatchModule(const recomp::Table& t, const std::string& name) {
+        std::unordered_set<u64> covered;
+        size_t on = 0;
+        for (u32 i = 0; i < t.num_funcs; i++) {
+            if (!t.funcs[i].fn)
+                continue;
+            *t.ok[i] = native_enabled_ && Verify(t, i);
+            if (!*t.ok[i]) {
+                LOG_WARN("Mods", "{}: function {:#x} does not match the patched code in memory: not used", name,
+                         t.funcs[i].entry);
+                continue;
+            }
+            native_[t.funcs[i].entry] = t.funcs[i].fn;
+            covered.insert(t.funcs[i].entry);
+            on++;
+        }
+        for (u32 i = 0; i < t.num_resumes; i++)
+            if (*t.ok[t.resumes[i].func]) {
+                native_[t.resumes[i].pc] = t.funcs[t.resumes[i].func].fn;
+                covered.insert(t.resumes[i].pc);
+            }
+        // the game's own recompiled functions the patches turned off: every way into them must now be a module's
+        const auto& g = recomp::GetTable();
+        for (u32 k = 0; k < t.num_funcs; k++)
+            if (t.funcs[k].fn && *t.ok[k])
+                module_fns_[t.funcs[k].entry] = t.funcs[k].fn;
+        // Direct calls in mua3.exe still name the game's own (turned off) copy: it would return at once and the
+        // caller would unwind to Dispatch at every call. Instead its first bytes become a jump to the module's
+        // version (same signature), so those calls cost nothing more. MUA3_MODS_HOTPATCH=0: the unwinding way.
+        const char* hp_env = std::getenv("MUA3_MODS_HOTPATCH");
+        hotpatch_ = !(hp_env && hp_env[0] == '0');
+        if (hotpatch_) {
+            std::unordered_map<u64, u32> base_of;
+            for (u32 i = 0; i < g.num_funcs; i++)
+                if (g.funcs[i].fn)
+                    base_of.emplace(g.funcs[i].entry, i);
+            size_t jumps = 0;
+            for (u32 k = 0; k < t.num_funcs; k++) {
+                const auto it = base_of.find(t.funcs[k].entry);
+                if (!t.funcs[k].fn || !*t.ok[k] || it == base_of.end() || *g.ok[it->second])
+                    continue;
+                jumps += JumpTo(g.funcs[it->second].fn, t.funcs[k].fn);
+            }
+            LOG_INFO("Mods", "{}: {} of the game's functions jump straight to their patched version", name, jumps);
+        }
+        // Call-return points of turned-off functions the module has no code for: the patched code no longer reaches
+        // them (an early return, a branch taken around them), so only code that jumps into the middle of the function
+        // could get there. Counted per function; the pcs go to the debug log.
+        std::unordered_map<u32, std::vector<u64>> resumes_of;
+        for (u32 i = 0; i < g.num_resumes; i++)
+            resumes_of[g.resumes[i].func].push_back(g.resumes[i].pc);
+        size_t off = 0, no_entry = 0, unreached = 0;
+        for (u32 i = 0; i < g.num_funcs; i++) {
+            if (!g.funcs[i].fn || *g.ok[i] || !native_enabled_)
+                continue;
+            off++;
+            if (!covered.count(g.funcs[i].entry) && !native_.count(g.funcs[i].entry)) {
+                no_entry++;
+                LOG_WARN("Mods", "{}: patched function {:#x} has no recompiled version: the game stops if it is called",
+                         name, g.funcs[i].entry);
+            }
+            size_t n = 0;
+            if (auto it = resumes_of.find(i); it != resumes_of.end())
+                for (u64 pc : it->second)
+                    if (!covered.count(pc) && !native_.count(pc)) {
+                        n++;
+                        LOG_DEBUG("Mods", "{}: {:#x} in patched function {:#x} has no recompiled code", name, pc,
+                                  g.funcs[i].entry);
+                    }
+            unreached += n;
+        }
+        LOG_INFO("Mods", "{}: {} patched functions in use; {} of the game's functions turned off by the patches, {} of "
+                         "them without a recompiled version; {} of their call-return points the patched code no longer "
+                         "reaches",
+                 name, on, off, no_entry, unreached);
+    }
+    // Writes "jmp <to>" over the first 14 bytes of the native function `from` (same signature). True when written.
+    static bool JumpTo(recomp::Fn from_fn, recomp::Fn to_fn) {
+        u8* from = reinterpret_cast<u8*>(from_fn);
+        u8 jmp[14] = {0xFF, 0x25, 0, 0, 0, 0}; // jmp [rip+0]; <absolute target>
+        const u64 to = reinterpret_cast<u64>(to_fn);
+        std::memcpy(jmp + 6, &to, 8);
+        DWORD old = 0;
+        if (!VirtualProtect(from, sizeof(jmp), PAGE_EXECUTE_READWRITE, &old))
+            return false;
+        std::memcpy(from, jmp, sizeof(jmp));
+        VirtualProtect(from, sizeof(jmp), old, &old);
+        FlushInstructionCache(GetCurrentProcess(), from, sizeof(jmp));
+        return true;
     }
     // ---- host functions standing in for guest functions (FunctionOverride)
     void Override(FunctionOverride& o) override {
@@ -440,8 +544,24 @@ public:
         for (u32 i = 0; i < t.num_funcs; i++) {
             if (t.funcs[i].entry != o.pc)
                 continue;
-            if (!t.funcs[i].fn || !*t.ok[i])
+            if (!t.funcs[i].fn)
                 break;
+            if (!*t.ok[i]) {
+                // An exefs mod patched this function: the host hook wraps the patched version instead (its original
+                // is the patch module's function, and the game's own copy jumps to the hook).
+                std::unique_lock lk(native_mutex_);
+                const auto m = module_fns_.find(o.pc);
+                if (m == module_fns_.end() || !hotpatch_)
+                    break;
+                static u8 always_on = 1; // (the module's function keeps its own flag on: RunOriginal flips this one)
+                o.ok = &always_on;
+                o.original.store(m->second, std::memory_order_release);
+                native_[o.pc] = o.host;
+                SetSlot(o.pc, o.host);
+                JumpTo(t.funcs[i].fn, o.host);
+                LOG_INFO("Mods", "the port's hook at {:#x} now wraps the patched version", o.pc);
+                return;
+            }
             o.ok = t.ok[i];
             o.original.store(t.funcs[i].fn, std::memory_order_release);
             std::unique_lock lk(native_mutex_);
@@ -827,6 +947,9 @@ private:
     std::atomic<bool> table_ready_{false};
     std::once_flag table_once_;
     std::vector<cpu::FunctionOverride*> pending_overrides_; // native_mutex_
+    std::vector<std::pair<const recomp::Table*, std::string>> pending_modules_; // native_mutex_
+    std::unordered_map<u64, recomp::Fn> module_fns_; // patch modules' functions by entry (native_mutex_)
+    bool hotpatch_ = true;                          // MUA3_MODS_HOTPATCH (default on)
     std::shared_mutex native_mutex_;
     std::atomic<NativeMap*> map_{nullptr};
     std::deque<std::pair<std::chrono::steady_clock::time_point, NativeMap*>> retired_;

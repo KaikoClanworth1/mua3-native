@@ -11,6 +11,7 @@
 #include "core/hle/menu_repeat.h"
 #include "core/hle/camera_speed.h"
 #include "core/hle/menu_mods.h"
+#include "core/hle/mods_exefs.h"
 #include "core/hle/native_trace.h"
 #include "core/hle/service.h"
 #include "core/kernel/kernel.h"
@@ -151,6 +152,8 @@ bool System::Load(std::string& error) {
         }
         memory_->WriteBlock(addr, img->image.data(), size);
         ApplyGamePatches(*memory_, name, addr, img->module_id, cfg_);
+        if (std::string_view(name) == "main") // exefs mods: IPS patches of main (docs/mods.md)
+            hle::mods::ApplyExefs(*memory_, kernel_->Cpus(), addr, img->text_size, img->module_id, cfg_.game_dir);
         memory_->SetState(addr + img->text_off, common::AlignUp(img->text_size, 0x1000), MS_Code, MP_RX);
         memory_->SetState(addr + img->ro_off, common::AlignUp(img->ro_size, 0x1000), MS_Code, MP_R);
         memory_->SetState(addr + img->data_off, size - img->data_off, MS_CodeData, MP_RW);

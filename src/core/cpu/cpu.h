@@ -9,6 +9,7 @@ class Memory;
 }
 namespace recomp {
 struct State;
+struct Table;
 }
 
 namespace cpu {
@@ -78,6 +79,10 @@ public:
     // Registers `o` (kept alive by the caller); applied once the native function table is ready. A pc that is not
     // a recompiled function entry is logged and left alone (o.original stays null).
     virtual void Override(FunctionOverride& o) {}
+    // A patch module's table (exefs mods, core/hle/mods_exefs.cpp; kept alive by the caller): once the native table
+    // is ready, each of its functions that matches guest memory takes over its entry and resume points. Logs every
+    // pc of a recompiled function the patches turned off that no module function covers.
+    virtual void AddPatchModule(const recomp::Table* t, const char* name) {}
 };
 
 std::unique_ptr<CoreFactory> CreateDynarmicFactory(core::Memory& memory, size_t max_cores);
