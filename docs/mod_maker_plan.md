@@ -1,6 +1,6 @@
 # MUA3: Mod Maker — plan
 
-Status (2026-12-01): plan reviewed by the user, decisions in §8. **M0 + M1 done:** `tools/mua3_formats` (shared with the Blender add-on; text formats round-trip on all 1314 + 147 files) and the Mod Maker app with its text editor (`tools/mod_maker`); a text mod built with it showed in game (hero name in the dialogue box). Owner: the Mod Maker chat.
+Status (2026-12-01): plan reviewed by the user, decisions in §8. **M0 + M1 done:** `tools/mua3_formats` (shared with the Blender add-on; text formats round-trip on all 1314 + 147 files) and the Mod Maker app with its text editor (`tools/mod_maker`); a text mod built with it showed in game (hero name in the dialogue box). **M2 done:** the icon editor (`tools/mua3_formats/kslt.py`: all 3672 .kslt files / 8161 textures round-trip; BC3 and RGBA8); hero icons and a dialogue portrait replaced with it showed in game. Owner: the Mod Maker chat.
 
 The Mod Maker is a desktop tool that lets players make Marvel Ultimate Alliance 3 mods without hex editors:
 new heroes on the roster, new and edited abilities, icons and portraits, and text in every language. It writes

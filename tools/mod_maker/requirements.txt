@@ -1,0 +1,5 @@
+PySide6-Essentials>=6.8
+numpy
+Pillow
+etcpak            # BC3 encoding of edited textures
+texture2ddecoder  # BC decoding for previews

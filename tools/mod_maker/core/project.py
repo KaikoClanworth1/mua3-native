@@ -10,9 +10,14 @@
           "edit": {"<string number, 1-based>": {"<lang>": "new text", ...}, ...},
           "add":  [{"hash": 532807729, "note": "...", "text": {"<lang>": "...", ...}}, ...]
         }
+      },
+      "icons": {
+        "<romfs path of a .kslt>": {"<texture name>": {"png": "<base64 PNG at the texture's size>",
+                                                       "source": "<file name the image came from>"}, ...}
       }
     }
 """
+import base64
 import hashlib
 import json
 import re
@@ -49,6 +54,7 @@ class Project:
         self.target = 'switch'
         self.base = {}
         self.text = {}
+        self.icons = {}
         self.dirty = False
 
     # --- file
@@ -65,6 +71,7 @@ class Project:
                 setattr(p, k, d[k])
         p.base = dict(d.get('base', {}))
         p.text = d.get('text', {})
+        p.icons = d.get('icons', {})
         return p
 
     def to_json(self):
@@ -73,6 +80,7 @@ class Project:
             'id': self.id, 'name': self.name, 'author': self.author, 'version': self.version,
             'description': self.description, 'target': self.target,
             'base': dict(sorted(self.base.items())), 'text': self.text,
+            'icons': {k: self.icons[k] for k in sorted(self.icons)},
         }
 
     def save(self, path=None):
@@ -143,8 +151,33 @@ class Project:
         if g is not None and not g.get('edit') and not g.get('add'):
             del self.text[group]
 
+    # --- icon edits
+    def icon(self, rel, name):
+        return self.icons.get(rel, {}).get(name)
+
+    def set_icon(self, game, rel, name, png_bytes, source=''):
+        """Replace texture `name` of the .kslt at romfs path `rel` with a PNG already at the texture's size."""
+        if rel not in self.base and game.exists(rel):
+            self.base[rel] = sha1(game.read(rel))
+        self.icons.setdefault(rel, {})[name] = {'png': base64.b64encode(png_bytes).decode('ascii'),
+                                                'source': source}
+        self.dirty = True
+
+    def reset_icon(self, rel, name):
+        f = self.icons.get(rel)
+        if f and name in f:
+            del f[name]
+            if not f:
+                del self.icons[rel]
+            self.dirty = True
+
+    def icon_png(self, rel, name):
+        e = self.icon(rel, name)
+        return base64.b64decode(e['png']) if e else None
+
     def change_count(self):
         n = 0
         for g in self.text.values():
             n += sum(len(v) for v in g.get('edit', {}).values()) + len(g.get('add', []))
+        n += sum(len(v) for v in self.icons.values())
         return n

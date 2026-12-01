@@ -4,12 +4,13 @@
 
 mes:        write(read(f)) == f for every UI\\string\\mes_*.bin, and each file fills its own language's section.
 hash_table: write(read(f)) == f, one group id per file, count == the group's mes string count in every language.
+kslt:       every UI\\screenlayout\\**\\*.kslt parses (texture list, sizes inside the file) and rewrites byte for byte.
 """
 import glob
 import os
 import sys
 
-from . import hash_table, mes
+from . import hash_table, kslt, mes
 
 
 def main(romfs):
@@ -52,6 +53,20 @@ def main(romfs):
             fails += 1
             print('FAIL hash_table %s: %s' % (name, ex))
     print('%-10s %d/%d ok' % ('hash_table', ok, len(files)))
+
+    files = sorted(glob.glob(os.path.join(romfs, 'UI', 'screenlayout', '**', '*.kslt'), recursive=True))
+    ok = textures = 0
+    for f in files:
+        try:
+            raw = open(f, 'rb').read()
+            k = kslt.Kslt(raw)
+            assert k.write() == raw, 'rewrite differs'
+            textures += len(k.textures)
+            ok += 1
+        except Exception as ex:
+            fails += 1
+            print('FAIL kslt %s: %s' % (os.path.relpath(f, romfs), ex))
+    print('%-10s %d/%d ok (%d textures)' % ('kslt', ok, len(files), textures))
     return fails
 
 

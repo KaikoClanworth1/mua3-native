@@ -31,6 +31,28 @@ def build_files(proj, db):
                 out[rel] = mes.write_lang(L, strings)
         if adds:
             out[textdb.hash_rel(group)] = hash_table.write(list(g.records) + [a['hash'] for a in adds])
+    if proj.icons:
+        out.update(build_icons(proj, db.game))
+    return out
+
+
+def build_icons(proj, game):
+    import io
+    from PIL import Image
+    from mua3_formats import kslt
+    from . import texcodec
+    out = {}
+    for rel, texs in sorted(proj.icons.items()):
+        k = kslt.Kslt(game.read(rel))
+        for name in texs:
+            t = k.find(name)
+            if t is None or t.kind is None:
+                raise ValueError('%s has no editable texture %s' % (rel, name))
+            img = Image.open(io.BytesIO(proj.icon_png(rel, name)))
+            if img.size != (t.width, t.height):
+                img = texcodec.fit(img, t.width, t.height)
+            k.replace(t, texcodec.encode(t.kind, img, t.width, t.height))
+        out[rel] = k.write()
     return out
 
 
@@ -80,6 +102,20 @@ def check(proj, db):
             elif missing:
                 probs.append(Problem(YELLOW, '%s: a new string has no %s text; English is used there.'
                                      % (group, ', '.join(missing))))
+    for rel, texs in sorted(proj.icons.items()):
+        if not db.game.exists(rel):
+            probs.append(Problem(RED, '%s is not in this game.' % rel))
+            continue
+        from mua3_formats import kslt
+        try:
+            k = kslt.Kslt(db.game.read(rel))
+        except ValueError as ex:
+            probs.append(Problem(RED, '%s: %s' % (rel, ex)))
+            continue
+        for name in texs:
+            t = k.find(name)
+            if t is None or t.kind is None:
+                probs.append(Problem(RED, '%s has no editable texture "%s".' % (rel, name)))
     return probs
 
 

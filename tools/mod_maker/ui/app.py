@@ -7,7 +7,8 @@ import sys
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ..core import build, game, install, project, textdb
+from ..core import build, game, icons, install, project, textdb
+from .icons_page import IconsPage
 from .text_page import TextPage
 
 Qt = QtCore.Qt
@@ -174,7 +175,10 @@ class HelpPage(QtWidgets.QTextBrowser):
             '<h3>Text</h3><p>Every name, description and line of dialogue, in all nine languages. Pick a group on '
             'the left, or search all groups. Changed strings are yellow. Codes such as <b>%%s</b> or tags in '
             '&lt;&gt; are filled in by the game: keep the same ones in every language.</p>'
-            '<h3>Coming next</h3><p>Icons and portraits, then ability tuning.</p>'
+            '<h3>Icons</h3><p>Hero icons, ability icons, portraits, hero art, gallery and every menu texture. Drop '
+            'a picture on "Your mod" (or use Replace); it is scaled to the texture\'s size and stored in the '
+            'game\'s format. "Save the game\'s picture as PNG" gives a template at the exact size.</p>'
+            '<h3>Coming next</h3><p>Ability tuning.</p>'
             '<h3>Your files</h3><p>The game\'s own files are never changed. Turning a mod off in the Installed mods '
             'page (or with a "-" in mods\\order.txt) undoes it.</p>' % project.VERSION)
 
@@ -194,9 +198,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.stack = QtWidgets.QStackedWidget()
         self.mod_page = ModPage()
         self.text_page = TextPage(self)
+        self.icons_page = IconsPage(self)
         self.installed = InstalledPage(self)
         pages = [('MAKE', None), ('Mod', self.mod_page), ('Text', self.text_page),
-                 ('Icons (soon)', None), ('Abilities (soon)', None),
+                 ('Icons', self.icons_page), ('Abilities (soon)', None),
                  ('LOOK', None), ('Installed mods', self.installed), ('HELP', None), ('Help', HelpPage())]
         for title, page in pages:
             it = QtWidgets.QListWidgetItem(title)
@@ -260,6 +265,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.mod_page.changed.connect(self.on_changed)
         self.text_page.changed.connect(self.on_changed)
+        self.icons_page.changed.connect(self.on_changed)
         self.resize(1280, 860)
         self.rail.setCurrentRow(2)
         self.set_game(game.guess_install(self.settings.value('game')))
@@ -273,12 +279,14 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, 'Game folder', str(ex))
             self.game = None
         self.db = textdb.TextDB(self.game) if self.game else None
+        self.idb = icons.IconDB(self.game) if self.game else None
         if self.game:
             self.settings.setValue('game', self.game.folder)
             self.game_label.setText('  Game: %s  ' % self.game.folder)
         else:
             self.game_label.setText('  No game folder: pick the folder that holds mua3.exe  ')
         self.text_page.set_data(self.db, self.proj)
+        self.icons_page.set_data(self.idb, self.proj)
         self.installed.refresh()
         self.on_changed()
 
@@ -292,6 +300,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.proj = proj
         self.mod_page.load(proj)
         self.text_page.set_data(self.db, proj)
+        self.icons_page.set_project(proj)
         self.on_changed()
 
     def ask_save(self):
