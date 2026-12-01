@@ -1950,10 +1950,13 @@ void ModsPage(Wizard& w) {
             hle::mods::Mod& m = w.mods[i];
             ImGui::PushID(i);
             std::string sub, warn;
-            if (m.romfs.empty())
+            if (!m.HasFiles())
                 warn = "No game files found in this folder: nothing to load.";
-            else
+            if (!m.romfs.empty())
                 sub = "Game files in " + m.layout;
+            if (!m.ips.empty()) // exefs\*.ips: the game builds a patch module for them the first time they are on
+                (sub.empty() ? sub : sub += " · ") += m.ips.size() == 1 ? std::string("Code patch (1 IPS file)")
+                                                                          : fmt::format("Code patch ({} IPS files)", m.ips.size());
             if (!m.unsupported.empty()) {
                 std::string parts;
                 for (auto& u : m.unsupported)
@@ -2007,7 +2010,8 @@ void ModsPage(Wizard& w) {
     ImGui::Dummy(S(1, 4));
     {
         FontScope f(g_regular, kSmall);
-        Dim("Code patches (exefs, .ips, .pchtxt) and cheats cannot work in this port: the game runs as native PC code. "
+        Dim("Code patches as exefs\\*.ips work: the first start with a new set of them builds a patch module with the "
+            "C++ tools the setup used. Cheats and .pchtxt patches cannot work in this port. "
             "mods\\mods.log lists what each mod changed at the last start.");
     }
     if (g_scroll_bottom)

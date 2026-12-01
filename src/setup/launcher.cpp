@@ -543,7 +543,7 @@ std::string InstallMod(const fs::path& src, bool& ok) {
     // which mods it holds: the game's own mod finder, on the extracted copy
     std::vector<hle::mods::Mod> found = hle::mods::Scan(false, tmp);
     auto useful = [](const std::vector<hle::mods::Mod>& v) {
-        return std::any_of(v.begin(), v.end(), [](const hle::mods::Mod& m) { return !m.romfs.empty() || !m.unsupported.empty(); });
+        return std::any_of(v.begin(), v.end(), [](const hle::mods::Mod& m) { return m.HasFiles() || !m.unsupported.empty(); });
     };
     if (!useful(found)) // an emulator's whole mods folder (010060700AC50000\<mod>\romfs): its folders are the mods
         found = hle::mods::Scan(false, into);
@@ -554,9 +554,9 @@ std::string InstallMod(const fs::path& src, bool& ok) {
     std::vector<std::string> names, replaced;
     bool code_only = false;
     for (auto& m : found) {
-        if (m.romfs.empty() && m.unsupported.empty())
+        if (!m.HasFiles() && m.unsupported.empty())
             continue;
-        if (m.romfs.empty())
+        if (!m.HasFiles())
             code_only = true;
         const fs::path dest = ModsDir() / m.name;
         hle::mods::EnsureFolder(ModsDir());
@@ -588,7 +588,7 @@ std::string InstallMod(const fs::path& src, bool& ok) {
     }
     std::string msg = (replaced.empty() ? "Installed " : "Updated ") + list + ".";
     if (code_only)
-        msg += " Its code patches cannot work in this port.";
+        msg += " It has nothing this port can load (only cheats or other parts it does not support).";
     return msg + " Applies the next time the game starts.";
 }
 
@@ -1067,15 +1067,21 @@ void ModsSection(ImDrawList* dl, const Layout& L) {
             Font f(g_body, 12.5f);
             std::string sub;
             ImU32 sc = col::dim;
-            if (r.mod.romfs.empty()) {
+            if (!r.mod.HasFiles()) {
                 sub = "No game files found in this folder: nothing to load.";
                 sc = col::amber;
+            } else if (r.mod.romfs.empty()) { // exefs\*.ips only
+                sub = r.mod.ips.size() == 1 ? std::string("Code patch (1 IPS file)") : fmt::format("Code patch ({} IPS files)", r.mod.ips.size());
+                if (!r.mod.enabled)
+                    sub += " · off";
             } else if (r.counted) {
                 sub = fmt::format("{} file{}", r.files, r.files == 1 ? "" : "s");
                 if (r.replaced)
                     sub += fmt::format(" · {} replaced", r.replaced);
                 if (r.added)
                     sub += fmt::format(" · {} added", r.added);
+                if (!r.mod.ips.empty())
+                    sub += " · code patch";
                 if (!r.mod.enabled)
                     sub += " · off";
             } else {
@@ -1091,7 +1097,7 @@ void ModsSection(ImDrawList* dl, const Layout& L) {
                                          : fmt::format(" · {} of them overridden by {}", r.lost, r.lost_to);
             if (!r.mod.unsupported.empty())
                 warn += std::string(" · ") + (r.mod.unsupported.size() == 1 ? "1 part" : fmt::format("{} parts", r.mod.unsupported.size())) +
-                        " not supported here (code patches / cheats)";
+                        " not supported here (cheats / other parts)";
             if (!warn.empty()) {
                 ImGui::PushClipRect(ImVec2(sx, a.y), ImVec2(b.x - right_w - U(110), b.y), true);
                 ldl->AddText(ImVec2(sx, sy), r.mod.unsupported.empty() ? col::yellow : col::amber, warn.c_str());
@@ -1172,8 +1178,8 @@ void ModsSection(ImDrawList* dl, const Layout& L) {
     // the line under the list
     {
         Font f(g_body, 13.5f);
-        const std::string note = g.mods_note.empty() ? std::string("Changes apply the next time the game starts. Code patches "
-                                                                    "(exefs) and cheats cannot work in this port.")
+        const std::string note = g.mods_note.empty() ? std::string("Changes apply the next time the game starts. Code patches (exefs .ips) "
+                                                                    "work; cheats and .pchtxt patches do not.")
                                                      : g.mods_note;
         ImGui::PushClipRect(ImVec2(x0, list_bottom), ImVec2(x1, L.y1), true);
         dl->AddText(ImVec2(x0, list_bottom + U(10)), g.mods_note.empty() ? col::dim : g.mods_note_col, note.c_str());
