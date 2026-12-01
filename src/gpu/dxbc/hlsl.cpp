@@ -1269,9 +1269,21 @@ private:
         PutDst(tok, {OT_TEMP, r, u8((1u << t.n) - 1)});
         for (const Val& s : srcs)
             PutSrc(tok, Spread(s, t.n), t.n == 1);
+        const size_t at = code_.size();
         Emit(op, tok, ctrl);
+        last_op_ = {r, t.n, at + 1, code_.size()}; // (its destination token follows the opcode token)
         return TempVal(t, r);
     }
+    // The last Op: where its destination is, so an assignment of its value can write the variable directly instead
+    // of a mov from the scratch register (Store). Valid while code_ has not grown since. Compute only for now (as the
+    // immediate-compare folding): kernels are rebuilt at each launch, nothing cached goes stale; vertex / pixel output
+    // (cached, and costlier at the driver) stays as it was until measured.
+    struct LastOp {
+        u32 reg = ~0u;
+        u8 n = 0;
+        size_t dst = 0, end = ~size_t(0);
+    } last_op_;
+    bool retargeted_ = false; // the last Store rewrote the last Op's destination (its scratch register was never written)
     // Source swizzle feeding destination components 0..n-1 (dst mask xyzw[0..n)).
     static Opnd Spread(const Val& v, int n) {
         Opnd o = v.o;
@@ -1421,6 +1433,27 @@ private:
             swz[dc] = val.o.swz[val.t.n == 1 ? 0 : i];
         }
         std::memcpy(src.swz, swz, 4);
+        // The value is the instruction just emitted (Op, into a scratch register): that instruction writes the
+        // variable instead (no mov). Scalar: its sources select one component, so any destination component works.
+        // Vector: only when the components line up one to one (the variable from x, the value unswizzled).
+        retargeted_ = false;
+        if (stage_ == Stage::Compute && val.o.k == Opnd::Temp && !val.o.neg && !val.o.abs && val.o.reg == last_op_.reg &&
+            code_.size() == last_op_.end && last_op_.n == cs.size()) {
+            bool aligned = true;
+            if (last_op_.n == 1) {
+                aligned = val.o.swz[0] == 0;
+            } else {
+                for (size_t i = 0; i < cs.size(); i++)
+                    aligned = aligned && v.t.n > 1 && cs[i] == i && val.o.swz[i] == i;
+            }
+            if (aligned) {
+                code_[last_op_.dst] = 2 | (u32(mask) << 4) | (OT_TEMP << 12) | (1u << 20);
+                code_[last_op_.dst + 1] = v.reg;
+                last_op_ = {};
+                retargeted_ = true;
+                return;
+            }
+        }
         std::vector<u32> tok;
         PutDst(tok, {OT_TEMP, v.reg, mask});
         PutSrc(tok, src, false);
@@ -1577,8 +1610,10 @@ private:
             rhs = Binary(bop, ReadLValue(lv), rhs);
         }
         rhs = Plain(Convert(rhs, lv.t));
+        retargeted_ = false;
         WriteLValue(lv, rhs);
-        return rhs; // the assignment's value: no need to read the target back
+        // the assignment's value: rhs, unless Store wrote the variable directly (rhs's scratch register never was)
+        return retargeted_ ? ReadLValue(lv) : rhs;
     }
 
     Val Binary(const std::string& op, Val a, Val b) {
@@ -1632,6 +1667,14 @@ private:
         a = Plain(a);
         b = Plain(b);
         const bool s = tb == B::Int;
+        // Two scalar immediates compared (the translator's shift guards: `2u >= 32u ? 0 : x >> 2u`): a constant,
+        // so the ?: around it picks its side without a movc
+        if (stage_ == Stage::Compute && cmp && n == 1 && a.o.k == Opnd::Imm && b.o.k == Opnd::Imm) {
+            const u32 x = a.o.imm[a.o.swz[0]], y = b.o.imm[b.o.swz[0]];
+            const bool lt = s ? s32(x) < s32(y) : x < y, eq = x == y;
+            const bool r = op == "==" ? eq : op == "!=" ? !eq : op == "<" ? lt : op == ">" ? !lt && !eq : op == "<=" ? lt || eq : !lt;
+            return Imm(rt, r ? ~0u : 0u);
+        }
         if (op == "+") return Op(OP_IADD, rt, {a, b});
         if (op == "-") {
             if (b.o.k == Opnd::Imm)
@@ -1648,7 +1691,9 @@ private:
             PutDst(tok, {OT_TEMP, r, u8((1u << n) - 1)});
             PutSrc(tok, Spread(a, n), n == 1);
             PutSrc(tok, Spread(b, n), n == 1);
+            const size_t at = code_.size();
             Emit(s ? OP_IMUL : OP_UMUL, tok);
+            last_op_ = {r, n, at + 2, code_.size()}; // (the low-half destination, after the null high half)
             return TempVal(rt, r);
         }
         if (op == "/" || op == "%") {
@@ -1665,7 +1710,9 @@ private:
             }
             PutSrc(tok, Spread(a, n), n == 1);
             PutSrc(tok, Spread(b, n), n == 1);
+            const size_t at = code_.size();
             Emit(OP_UDIV, tok);
+            last_op_ = {r, n, op == "/" ? at + 1 : at + 2, code_.size()}; // (quotient first, remainder second)
             return TempVal(rt, r);
         }
         if (op == "==") return Op(OP_IEQ, rt, {a, b});
@@ -1742,6 +1789,8 @@ private:
             B tb = x.t.b == y.t.b ? x.t.b : Promote(x.t.b, y.t.b);
             x = Plain(Convert(x, {tb, n}));
             y = Plain(Convert(y, {tb, n}));
+            if (stage_ == Stage::Compute && c.o.k == Opnd::Imm && c.t.n == 1) // constant condition (folded compare): no movc
+                return c.o.imm[c.o.swz[0]] ? x : y;
             c = Convert(c, {B::Bool, n});
             return Op(OP_MOVC, {tb, n}, {c, x, y});
         }
@@ -2262,7 +2311,9 @@ private:
             PutDst(tok, {OT_TEMP, out, 0xF});
             PutSrc(tok, Spread(addr, 4), false);
             PutResource(tok, OT_RESOURCE, r.reg);
+            const size_t at = code_.size();
             EmitRaw(OP_LD, 0, tok, ext);
+            last_op_ = {out, 4, at + 1 + ext.size(), code_.size()}; // (all four components: a whole-vector store only)
             return TempVal(rt, out);
         }
         if (m == "SampleLevel") {
