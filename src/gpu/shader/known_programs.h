@@ -25,10 +25,13 @@ struct KnownProgram {
 };
 constexpr u32 kUnknownCbuf = 0xFFFFFFFF;
 
-// Integer variants the game is known to draw with: the base program hash and ShaderCache::VariantKey's fields.
+// Integer variants the game is known to draw with: the base program hash and ShaderCache::VariantKey's fields, and for
+// a compute variant its narrowed global memory windows (variants.txt's 8th field; 0: none; used only where the renderer
+// narrows, AMD: a Steam Deck's driver takes 60-70 s on some of these at first dispatch, so the setup warms them).
 struct KnownVariant {
     u64 base;
     u32 key[6];
+    u32 gmem_windows;
 };
 
 std::span<const char* const> KnownFiles();

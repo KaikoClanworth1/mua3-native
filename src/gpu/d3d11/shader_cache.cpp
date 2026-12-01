@@ -2009,10 +2009,15 @@ u32 ShaderCache::WarmDriverCache(u32* already_warm) {
     // Progress on stdout (the setup's window): a big kernel can take a Steam Deck's driver over a minute, ~10 min for
     // all of them, so the player sees which one of how many, and that it is still working
     u32 to_do = 0;
-    for (auto& [hash, sp] : shaders_)
-        if (sp->stage == shader::Stage::Compute && sp->state == HostShader::Ready && sp->ok && !sp->dxbc.empty() &&
-            !(!version.empty() && warmed.count(Hash64(sp->dxbc.data(), sp->dxbc.size()))))
-            to_do++;
+    {
+        std::unordered_set<u64> blobs; // (variants with the same bytecode as another: one compile)
+        for (auto& [hash, sp] : shaders_)
+            if (sp->stage == shader::Stage::Compute && sp->state == HostShader::Ready && sp->ok && !sp->dxbc.empty()) {
+                const u64 h = Hash64(sp->dxbc.data(), sp->dxbc.size());
+                if (!(!version.empty() && warmed.count(h)) && blobs.insert(h).second)
+                    to_do++;
+            }
+    }
     const auto c0 = std::chrono::steady_clock::now();
     auto last_say = c0 - std::chrono::minutes(1);
     auto say = [&](const std::string& line) {
@@ -3488,8 +3493,9 @@ int BuildShadersAhead(const fs::path& game_dir) {
         for (const auto& v : shader::KnownVariants()) {
             if (!v.base)
                 continue;
-            const std::string line = fmt::format("{:016x} {:x} {:x} {:x} {:x} {:x} {:x}", v.base, v.key[0], v.key[1],
-                                                 v.key[2], v.key[3], v.key[4], v.key[5]);
+            const std::string line = fmt::format("{:016x} {:x} {:x} {:x} {:x} {:x} {:x}{}", v.base, v.key[0], v.key[1],
+                                                 v.key[2], v.key[3], v.key[4], v.key[5],
+                                                 v.gmem_windows ? fmt::format(" {:x}", v.gmem_windows) : std::string());
             if (have.insert(line).second) {
                 out << line << "\n";
                 var_added++;
