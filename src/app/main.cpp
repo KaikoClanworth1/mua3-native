@@ -775,6 +775,16 @@ int main(int argc, char** argv) {
     // Stack overflows need stack left for the filter to run.
     ULONG guarantee = 64 * 1024;
     SetThreadStackGuarantee(&guarantee);
+    // Proton / Wine (DXVK): 2 shader compiler threads unless the player set DXVK_CONFIG or DXVK_CONFIG_FILE (GPL stays on:
+    // the stage's shaders compile on its loading screen). A Steam Deck with DXVK's default
+    // (one per CPU thread) peaked at 10.5 GB in a fight, 7.1 GB with 2, no hitches either way once the shader pack is
+    // complete. DXVK reads it when the D3D11 device is created (long after this).
+    bool dxvk_config_set = false;
+    if (const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        ntdll && GetProcAddress(ntdll, "wine_get_version") && !std::getenv("DXVK_CONFIG") && !std::getenv("DXVK_CONFIG_FILE")) {
+        _putenv_s("DXVK_CONFIG", "dxvk.numCompilerThreads = 2");
+        dxvk_config_set = true;
+    }
     // The game's files (mua3.ini, mua3.log, logs\, reports\, save\, game\ ...) are relative to its folder, and a
     // launcher may start it from another working folder (#8: the new log landed there and the game folder kept a
     // stale mua3.log). An installed exe (its folder holds mua3.ini or game\) therefore works from its own folder.
@@ -857,6 +867,8 @@ int main(int argc, char** argv) {
     common::RotateLog("mua3", 5); // the previous run's log goes to logs/
     common::SetLogFile("mua3.log");
     LOG_INFO("Main", "MUA3 Native {}", common::Version());
+    if (dxvk_config_set)
+        LOG_INFO("Main", "Wine: DXVK_CONFIG set to \"dxvk.numCompilerThreads = 2\" (not set by the player)");
     if (moved_to_exe)
         LOG_INFO("Main", "started from {}: working in the game's folder {}", start_cwd.string(), fs::current_path().string());
     if (!bad_checkpoint.empty())
