@@ -24,10 +24,15 @@ struct Mod {
     fs::path romfs;      // the folder holding its RomFS files; empty: none found
     std::string layout;  // which layout it was found in, for the log
     bool enabled = true;
-    std::vector<std::string> unsupported; // parts that cannot apply natively (exefs patches, cheats)
+    std::vector<fs::path> ips;            // exefs\*.ips: patches of the game's code / data (core/hle/mods_exefs.cpp)
+    std::vector<std::string> unsupported; // parts that cannot apply natively (cheats, text patches, exefs files)
     // filled in by the RomFS layer at launch
     bool loaded = false;
     int overrides = 0, addons = 0;
+    // filled in by the exefs layer at launch: the mod's IPS records written into the game (0: none, or refused)
+    int patched = 0;
+    // Something to load: RomFS files or IPS patches. (A mod list should say "no game files" only when this is false.)
+    bool HasFiles() const { return !romfs.empty() || !ips.empty(); }
 };
 
 // The mods folder (mods\ in the working directory, next to mua3.exe and mua3.ini).
@@ -61,6 +66,8 @@ fs::path ResolveLoose(const fs::path& game_dir, std::string_view rel, bool mods_
 // ---- for the RomFS layer
 void SetLoaded(std::vector<Mod> mods);
 void WriteLog(const std::vector<Mod>& mods, const std::vector<std::string>& lines);
+// ---- for the exefs layer (runs first, when the game's code is loaded): what it applied, and its mods.log section
+void SetExefsResult(std::vector<Mod> mods, std::vector<std::string> lines);
 
 } // namespace hle::mods
 

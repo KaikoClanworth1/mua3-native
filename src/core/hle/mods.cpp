@@ -52,15 +52,28 @@ fs::path Child(const fs::path& dir, const std::string& name) {
 }
 
 void NoteUnsupported(const fs::path& base, Mod& m) {
-    if (!Child(base, "exefs").empty())
-        m.unsupported.push_back("exefs (code patches: the game's code is recompiled ahead of time, they cannot apply)");
+    std::error_code ec;
+    // exefs: IPS patches of main (<build id>.ips) are supported (core/hle/mods_exefs.cpp); anything else there is not
+    if (const fs::path ex = Child(base, "exefs"); !ex.empty())
+        for (auto& e : fs::directory_iterator(ex, ec)) {
+            if (!e.is_regular_file(ec))
+                continue;
+            const std::string ext = Lower(U8(e.path().extension()));
+            if (ext == ".ips")
+                m.ips.push_back(e.path());
+            else if (ext == ".pchtxt")
+                m.unsupported.push_back("exefs\\" + U8(e.path().filename()) + " (text patch: not supported, IPS is)");
+            else
+                m.unsupported.push_back("exefs\\" + U8(e.path().filename()) + " (replacing the game's code files is not "
+                                        "possible: it is recompiled ahead of time)");
+        }
+    std::sort(m.ips.begin(), m.ips.end());
     if (!Child(base, "cheats").empty())
         m.unsupported.push_back("cheats (not supported)");
-    std::error_code ec;
     for (auto& e : fs::directory_iterator(base, ec)) {
         const std::string ext = Lower(U8(e.path().extension()));
-        if (ext == ".ips" || ext == ".pchtxt")
-            m.unsupported.push_back(U8(e.path().filename()) + " (code patch: cannot apply)");
+        if (ext == ".pchtxt")
+            m.unsupported.push_back(U8(e.path().filename()) + " (text patch: not supported, IPS is)");
     }
 }
 
@@ -86,6 +99,14 @@ bool FindRomfs(const fs::path& dir, Mod& m, const std::string& prefix = {}, int 
             NoteUnsupported(t.base, m);
             return true;
         }
+        if (!Child(t.base, "exefs").empty()) { // code patches only
+            NoteUnsupported(t.base, m);
+            if (!m.ips.empty()) {
+                std::string l = t.layout;
+                m.layout = prefix + l.replace(l.size() - 5, 5, "exefs");
+                return true;
+            }
+        }
     }
     for (const char* top : kTopDirs)
         if (!Child(dir, top).empty()) {
@@ -93,8 +114,8 @@ bool FindRomfs(const fs::path& dir, Mod& m, const std::string& prefix = {}, int 
             NoteUnsupported(dir, m);
             return true;
         }
-    for (const Try& t : tries) // no RomFS part, but maybe code patches or cheats to tell the player about
-        if (!t.base.empty())
+    for (const Try& t : tries) // no RomFS part, but maybe cheats to tell the player about (exefs: noted above)
+        if (!t.base.empty() && Child(t.base, "exefs").empty())
             NoteUnsupported(t.base, m);
     if (depth == 0) {
         const auto subs = SubDirs(dir);
@@ -145,11 +166,18 @@ std::vector<OrderLine> ReadOrder(const fs::path& dir, bool* exists) {
 
 std::mutex g_mutex;
 std::vector<Mod> g_loaded;
+std::vector<Mod> g_exefs_loaded;    // mods whose IPS patches this launch applied
+std::vector<std::string> g_exefs_lines; // the exefs layer's part of mods.log
 bool g_launch_enabled = false, g_launch_set = false;
 
 } // namespace
 
-fs::path ModsDir() { return "mods"; }
+fs::path ModsDir() {
+    // MUA3_MODS_DIR: another mods folder (tests point a shared test install at their own, leaving its mods\ empty)
+    if (const char* d = std::getenv("MUA3_MODS_DIR"); d && *d)
+        return fs::u8path(d);
+    return "mods";
+}
 
 void EnsureFolder(const fs::path& dir) {
     std::error_code ec;
@@ -176,7 +204,9 @@ void EnsureFolder(const fs::path& dir) {
          "            A '-' in front of a name turns that mod off. New mod folders are added at the bottom.\r\n"
          "mods.log    what each mod replaced and added at the last start, conflicts, and parts that cannot work.\r\n"
          "\r\n"
-         "Code patches (exefs, .ips, .pchtxt) and cheats cannot work in this port: the game runs as native PC code.\r\n"
+         "Code patches: exefs\\<build id>.ips files (next to romfs\\) work. The first start with a new set of them\r\n"
+         "builds their code (about a minute; needs the C++ tools the setup used). .pchtxt patches, other exefs\r\n"
+         "files and cheats cannot work in this port.\r\n"
          "All mods off at once: [mods] enabled=0 in mua3.ini.\r\n"
          "More: https://github.com/KaikoClanworth1/mua3-native/blob/master/docs/mods.md\r\n";
 }
@@ -269,7 +299,25 @@ fs::path ResolveLoose(const fs::path& game_dir, std::string_view rel, bool mods_
 
 std::vector<Mod> Loaded() {
     std::lock_guard lk(g_mutex);
-    return g_loaded;
+    std::vector<Mod> out = g_loaded;
+    for (const Mod& e : g_exefs_loaded) { // the IPS part: merged into the mod's entry (or its own for exefs-only)
+        auto it = std::find_if(out.begin(), out.end(), [&](const Mod& m) { return IEq(m.name, e.name); });
+        if (it == out.end()) {
+            out.push_back(e);
+            out.back().loaded = true;
+        } else
+            it->patched = e.patched;
+    }
+    return out;
+}
+
+void SetExefsResult(std::vector<Mod> mods, std::vector<std::string> lines) {
+    std::lock_guard lk(g_mutex);
+    g_exefs_loaded.clear();
+    for (Mod& m : mods)
+        if (m.patched > 0)
+            g_exefs_loaded.push_back(std::move(m));
+    g_exefs_lines = std::move(lines);
 }
 
 bool ChangedSinceLaunch() {
@@ -282,14 +330,21 @@ bool ChangedSinceLaunch() {
         launch_enabled = g_launch_enabled;
         for (const Mod& m : g_loaded)
             then.push_back(Lower(m.name));
+        for (const Mod& m : g_exefs_loaded)
+            then.push_back(Lower(m.name) + "|exefs");
     }
     if (Enabled() != launch_enabled)
         return true;
     if (!launch_enabled)
         return false;
-    for (const Mod& m : Scan(false))
+    for (const Mod& m : Scan(false)) {
         if (m.enabled && !m.romfs.empty())
             now.push_back(Lower(m.name));
+        if (m.enabled && !m.ips.empty())
+            now.push_back(Lower(m.name) + "|exefs");
+    }
+    std::sort(now.begin(), now.end());
+    std::sort(then.begin(), then.end());
     return now != then;
 }
 
@@ -310,15 +365,29 @@ void WriteLog(const std::vector<Mod>& mods, const std::vector<std::string>& line
     f << "MUA3 mods loaded at the last launch (mods\\order.txt order; later mods win)\r\n\r\n";
     for (const Mod& m : mods) {
         f << (m.enabled ? "[on]  " : "[off] ") << m.name;
-        if (m.romfs.empty())
-            f << ": no RomFS files found (expected romfs\\, 010060700AC50000\\romfs\\ or game folders like DATA\\)";
-        else if (m.enabled)
+        if (!m.HasFiles())
+            f << ": no game files found (expected romfs\\, exefs\\, 010060700AC50000\\romfs\\ or game folders like "
+                 "DATA\\)";
+        else if (m.enabled && !m.romfs.empty())
             f << ": " << m.overrides << " replaced, " << m.addons << " added (" << m.layout << ")";
+        else if (m.enabled)
+            f << " (" << m.layout << ")";
         f << "\r\n";
         for (const std::string& u : m.unsupported)
             f << "      not supported: " << u << "\r\n";
     }
     f << "\r\n";
+    std::vector<std::string> exefs;
+    {
+        std::lock_guard lk(g_mutex);
+        exefs = g_exefs_lines;
+    }
+    if (!exefs.empty()) {
+        f << "Code patches (exefs):\r\n";
+        for (const std::string& l : exefs)
+            f << "  " << l << "\r\n";
+        f << "\r\n";
+    }
     for (const std::string& l : lines)
         f << l << "\r\n";
 }
