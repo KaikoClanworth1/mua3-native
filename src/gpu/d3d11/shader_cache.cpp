@@ -104,7 +104,7 @@ extern "C" const PfnDliHook __pfnDliNotifyHook2 = DelayLoadHook;
 namespace gpu {
 
 // Bump kTranslatorVersion whenever the translator output changes, to invalidate cached bytecode.
-constexpr int kTranslatorVersion = 34; // 34: TXD (gradient sampling) and LOP3 a/c order (#23)
+constexpr int kTranslatorVersion = 35; // 35: IPA multipliers other than rcp(position.w) applied (#22: 38 programs)
 // Failure markers carry this: older ones (before the direct backend took over what FXC fails on) are retried once.
 // 3: constant buffers 13+ read 0, BRX tables found through a clamp further back (only programs that failed change,
 // so no kTranslatorVersion bump: their failure markers are retried instead)

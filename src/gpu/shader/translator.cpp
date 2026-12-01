@@ -89,8 +89,12 @@ private:
         if (i >= RZ) // writes to RZ (and past it) are discarded
             return;
         gw_lo_[i] = gw_hi_[i] = 0;
+        w_mark_[i] = 0;
         Line(fmt::format("{} = {};", R(i), v));
     }
+    // IPA multipliers (#22): 1 = the register holds IPA of position.w, 2 = its reciprocal (the standard perspective
+    // multiplier, which the attribute reads already include). Cleared by any other write (SetR).
+    u8 w_mark_[256] = {};
     void SetF(u32 i, const std::string& v) { SetR(i, fmt::format("asuint({})", v)); }
     std::string P(u32 i, bool neg) {
         std::string s = i == PT ? "true" : fmt::format("p{}", i);
@@ -1276,7 +1280,10 @@ void Translator::EmitInstruction(u32 pc, u64 insn, Op op) {
         case 8: v = "sqrt(" + s + ")"; break;
         default: Unimpl(op, pc, insn); return;
         }
+        const bool rcp_of_w = Bits(insn, 20, 4) == 4 && a < RZ && w_mark_[a] == 1 && !Bit(insn, 46) && !Bit(insn, 48);
         SetF(d, Sat(v, Bit(insn, 50)));
+        if (rcp_of_w && d < RZ)
+            w_mark_[d] = 2; // (the standard IPA multiplier)
         return;
     }
     case Op::RRO_reg: case Op::RRO_cbuf: case Op::RRO_imm:
@@ -1857,9 +1864,18 @@ void Translator::EmitInstruction(u32 pc, u64 insn, Op op) {
     case Op::IPA: {
         const u32 attr = u32(Bits(insn, 28, 10));
         std::string v = AttrRead(attr);
+        // MULTIPLY mode: the hardware result is (attribute / w) * multiplier. Attribute reads here are already
+        // perspective-correct, which is that result for the usual multiplier rcp(IPA position.w) (dropped). Any
+        // other multiplier is applied (#22: the terrain composite's screen UV is attr0.xy * rcp(PASS attr0.z), a
+        // projective divide; without it the layers were sampled at the wrong place: black or flat-colour ground).
+        const u32 mult = u32(Bits(insn, 20, 8));
+        if (Bits(insn, 54, 2) == 1 && mult != RZ && w_mark_[mult] != 2)
+            v = fmt::format("asuint(asfloat({}) * {})", v, F(mult));
         if (Bit(insn, 51))
             v = fmt::format("asuint(saturate(asfloat({})))", v);
         SetR(d, v);
+        if (attr == 0x7C && d < RZ) // position.w
+            w_mark_[d] = 1;
         return;
     }
     case Op::LDC: {
