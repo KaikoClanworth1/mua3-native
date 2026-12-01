@@ -2346,9 +2346,10 @@ HostShader* ShaderCache::GetVariant(HostShader* base, const VariantKey& key_in) 
     s->seq = replaying_ ? ++queued_ : 0;
     s->base = base;
     s->key = {v.attr_uint, v.attr_sint, v.attr_scaled, v.attr_snorm10, v.tex_uint, v.tex_sint, v.velocity, v.gmem_windows};
-    // newly seen (not replayed from the manifest): remember it for the next prewarm. Not a window-count variant: its
-    // direct build takes milliseconds at first use, and variants.txt has no field for it.
-    s->record = !replaying_ && !v.gmem_windows;
+    // newly seen (not replayed from the manifest): remember it for the next prewarm and the setup's driver warm-up.
+    // Window-count variants too (variants.txt's 8th field): their direct build takes milliseconds, but the driver's
+    // first-dispatch compile of one took a Steam Deck 97 s on ST110.
+    s->record = !replaying_;
     new_variants += !replaying_;
     auto* raw = s.get();
     shaders_[key] = std::move(s);
