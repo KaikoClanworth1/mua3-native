@@ -146,13 +146,12 @@ Gpu::~Gpu() {
 // ---------------------------------------------------------------- watchdog stacks
 // A thread's host stack: raw return addresses while it is suspended (it may hold the heap or loader lock, so nothing
 // here allocates or names), named by StackText after it runs again.
-static int WalkStack(HANDLE th, DWORD64 (&pcs)[24]) {
+// The unwind itself, under SEH: a frame it cannot follow ends the walk (under Wine / Proton the thread may sit in
+// native Linux code, DXVK or the Vulkan driver, with no PE unwind data: following its "return address" read address 0
+// and the watchdog crashed the game where it should only have reported a stall).
+static int UnwindFrames(CONTEXT& ctx, DWORD64 (&pcs)[24]) {
     int n = 0;
-    if (SuspendThread(th) == DWORD(-1))
-        return 0;
-    CONTEXT ctx{};
-    ctx.ContextFlags = CONTEXT_FULL;
-    if (GetThreadContext(th, &ctx))
+    __try {
         for (; n < 24 && ctx.Rip; n++) {
             pcs[n] = ctx.Rip;
             DWORD64 image = 0;
@@ -166,6 +165,19 @@ static int WalkStack(HANDLE th, DWORD64 (&pcs)[24]) {
             DWORD64 frame = 0;
             RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ctx.Rip, fn, &ctx, &handler_data, &frame, nullptr);
         }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // (the frames found so far are kept)
+    }
+    return n;
+}
+static int WalkStack(HANDLE th, DWORD64 (&pcs)[24]) {
+    int n = 0;
+    if (SuspendThread(th) == DWORD(-1))
+        return 0;
+    CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_FULL;
+    if (GetThreadContext(th, &ctx))
+        n = UnwindFrames(ctx, pcs);
     ResumeThread(th);
     return n;
 }
@@ -495,6 +507,19 @@ void Gpu::ThreadMain() {
                 g->jobs_done_.fetch_add(1, std::memory_order_relaxed);
             }
         } job_done{this};
+        // Test aid: MUA3_TEST_GPU_STALL=<seconds> holds one job that long, once, 60 s after the GPU thread starts (the
+        // watchdog's stall reports and stack walks, e.g. under Proton, without waiting for a real stall).
+        static const u64 test_stall_s = [] {
+            const char* e = std::getenv("MUA3_TEST_GPU_STALL");
+            return e ? u64(std::strtoull(e, nullptr, 10)) : 0ull;
+        }();
+        static const u64 thread_start = NowNs();
+        static bool test_stalled = false;
+        if (test_stall_s && !test_stalled && NowNs() - thread_start > 60'000'000'000ull) {
+            test_stalled = true;
+            LOG_WARN("GPU", "MUA3_TEST_GPU_STALL: holding this job {} s", test_stall_s);
+            Sleep(DWORD(test_stall_s * 1000));
+        }
         switch (job.kind) {
         case Job::Host: {
             const u64 t0 = NowNs();
