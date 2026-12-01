@@ -428,6 +428,8 @@ def import_character(context, entry, romfs, lod=0, parts='ALL', with_textures=Tr
             if sm.material not in mats and sm.material < len(m.materials):
                 mats[sm.material] = build_material('%s_p%d_m%d' % (entry.id, pi, sm.material),
                                                    m.materials[sm.material], bank, bank_name)
+                mats[sm.material]['mua3_part'] = pi
+                mats[sm.material]['mua3_index'] = sm.material
             pal = m.palettes[sm.palette] if sm.palette < len(m.palettes) else []
             # palette joint = local index into the base skeleton (bit 31: "the other skeleton")
             sk = base[1].skeleton if base else m.skeleton
