@@ -15,6 +15,7 @@
 
 #include <windows.h>
 #include <psapi.h>
+#include <malloc.h>
 #include <d3d11_1.h>
 #include <d3d11sdklayers.h>
 #include <dxgi1_4.h>
@@ -1153,6 +1154,63 @@ void D3D11Renderer::LogMemoryBreakdown() {
                                  mv[i].first >> 20, maps[mv[i].second].second >> 20);
         }
         LOG_INFO("Memory", "  largest mapped views:{}", names.empty() ? " none" : names);
+    }
+    // the process's heaps (HeapSummary): which one holds the small allocations ("other private" under 16 MB): the
+    // CRT's (ours: malloc / new), the process default heap, or one a driver made
+    {
+        HANDLE heaps[128];
+        const DWORD n = std::min<DWORD>(GetProcessHeaps(128, heaps), 128);
+        const HANDLE crt = reinterpret_cast<HANDLE>(_get_heap_handle()), def = GetProcessHeap();
+        std::vector<std::tuple<u64, u64, HANDLE>> hv; // committed, allocated, heap
+        u64 total_c = 0, total_a = 0;
+        for (DWORD i = 0; i < n; i++) {
+            HEAP_SUMMARY hs{};
+            hs.cb = sizeof(hs);
+            if (HeapSummary(heaps[i], 0, &hs)) { // (BOOL: nonzero = success)
+                hv.push_back({u64(hs.cbCommitted), u64(hs.cbAllocated), heaps[i]});
+                total_c += hs.cbCommitted, total_a += hs.cbAllocated;
+            }
+        }
+        std::sort(hv.rbegin(), hv.rend());
+        std::string hs_txt;
+        for (size_t i = 0; i < hv.size() && i < 6; i++) {
+            const HANDLE h = std::get<2>(hv[i]);
+            hs_txt += fmt::format(" {}{:p}:{}/{}MB", h == crt ? "CRT " : h == def ? "default " : "", (void*)h,
+                                  std::get<1>(hv[i]) >> 20, std::get<0>(hv[i]) >> 20);
+        }
+        ULONG info = ~0u;
+        HeapQueryInformation(crt, HeapCompatibilityInformation, &info, sizeof(info), nullptr);
+        LOG_INFO("Memory", "  heaps: {} of them, {} MB allocated of {} MB committed; largest (allocated/committed):{}; CRT heap "
+                           "type {} (0 standard, 2 low-fragmentation)", n, total_a >> 20, total_c >> 20, hs_txt, info);
+        // MUA3_MEM_HISTO=1 (debug, locks the CRT heap while it walks): busy blocks by size class, count and MB
+        static const bool histo = std::getenv("MUA3_MEM_HISTO") != nullptr;
+        if (histo) {
+            constexpr int kClasses = 12; // < 256 B, < 1 KB, < 4 KB, < 16 KB, < 64 KB, < 256 KB, < 1 MB, < 4 MB, < 16 MB, < 64 MB, more
+            static const u64 bounds[kClasses - 1] = {256, 1 << 10, 4 << 10, 16 << 10, 64 << 10, 256 << 10, 1 << 20, 4 << 20,
+                                                     16 << 20, 64 << 20, 256ull << 20};
+            u64 cnt[kClasses]{}, bytes[kClasses]{}, free_bytes = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            if (HeapLock(crt)) {
+                PROCESS_HEAP_ENTRY e{};
+                while (HeapWalk(crt, &e)) {
+                    if (e.wFlags & PROCESS_HEAP_ENTRY_BUSY) {
+                        int c = 0;
+                        while (c < kClasses - 1 && e.cbData >= bounds[c])
+                            c++;
+                        cnt[c]++, bytes[c] += e.cbData;
+                    } else if (!(e.wFlags & (PROCESS_HEAP_REGION | PROCESS_HEAP_UNCOMMITTED_RANGE)))
+                        free_bytes += e.cbData;
+                }
+                HeapUnlock(crt);
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            static const char* names[kClasses] = {"<256B", "<1K", "<4K", "<16K", "<64K", "<256K", "<1M", "<4M", "<16M", "<64M", "<256M", ">=256M"};
+            std::string h;
+            for (int c = 0; c < kClasses; c++)
+                if (cnt[c])
+                    h += fmt::format(" {}:{}x/{}MB", names[c], cnt[c], bytes[c] >> 20);
+            LOG_INFO("Memory", "  CRT heap blocks (count/MB):{}; free inside the heap {} MB ({:.0f} ms walk)", h, free_bytes >> 20, ms);
+        }
     }
     LOG_INFO("Memory", "  ours: compute buffers {} ({} MB CPU snapshots, {} MB GPU diff copies), index/vertex caches {}/{}, "
                        "surfaces {}, shaders {}", gbufs_.size(), mb(snap), mb(snap_prev), index_cache_.size(),
