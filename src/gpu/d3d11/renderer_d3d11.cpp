@@ -1173,7 +1173,12 @@ void D3D11Renderer::LogMemoryBreakdown() {
     }
     // the process's heaps (HeapSummary): which one holds the small allocations ("other private" under 16 MB): the
     // CRT's (ours: malloc / new), the process default heap, or one a driver made
-    {
+    // HeapSummary is resolved at run time: Wine / Proton doesn't implement it, and a static import aborts the game at
+    // the call there, so the heaps line is skipped
+    using HeapSummaryFn = BOOL(WINAPI*)(HANDLE, DWORD, LPHEAP_SUMMARY);
+    static const auto heap_summary = reinterpret_cast<HeapSummaryFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "HeapSummary")));
+    if (heap_summary) {
         HANDLE heaps[128];
         const DWORD n = std::min<DWORD>(GetProcessHeaps(128, heaps), 128);
         const HANDLE crt = reinterpret_cast<HANDLE>(_get_heap_handle()), def = GetProcessHeap();
@@ -1182,7 +1187,7 @@ void D3D11Renderer::LogMemoryBreakdown() {
         for (DWORD i = 0; i < n; i++) {
             HEAP_SUMMARY hs{};
             hs.cb = sizeof(hs);
-            if (HeapSummary(heaps[i], 0, &hs)) { // (BOOL: nonzero = success)
+            if (heap_summary(heaps[i], 0, &hs)) { // (BOOL: nonzero = success)
                 hv.push_back({u64(hs.cbCommitted), u64(hs.cbAllocated), heaps[i]});
                 total_c += hs.cbCommitted, total_a += hs.cbAllocated;
             }
