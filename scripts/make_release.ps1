@@ -129,6 +129,21 @@ This package contains no part of the game.
 5. Mods made for the Switch version (retextures, data and UI files) go in the "mods" folder of the installed game
    (mods\README.txt there explains it). Update, repair and uninstall leave that folder alone.
 
+Steam Deck
+----------
+The game can't be built on the Steam Deck itself (Microsoft's C++ tools don't install under Proton), so build it on
+a Windows PC and copy it over:
+1. Do steps 1-3 above on a Windows PC.
+2. Copy the whole installed game folder (the one with mua3.exe in it, including its "game" and "shader_cache"
+   folders) to the Deck, for example to /home/deck/mua3. Your dump and prod.keys are not needed on the Deck.
+   Copy the "save" folder too if you want your progress.
+3. On the Deck, in Desktop Mode: Steam > Add a Game > Add a Non-Steam Game > mua3.exe. Then the game's
+   Properties > Compatibility > force "Proton 10.0" (Proton 11 is not supported yet).
+4. The first start on the Deck prepares the shaders for its graphics driver once ("preparing shaders", about
+   15-20 minutes), then the title comes up. Later starts take under a minute.
+5. In the game (title screen > SYSTEM > GRAPHICS): RESOLUTION "1280 x 800 (STEAM DECK)", DISPLAY MODE
+   fullscreen, and on the PC SETTINGS page an FPS LIMIT of 60.
+
 https://github.com/KaikoClanworth1/mua3-native
 "@ | Set-Content "$out\READ ME FIRST.txt" -Encoding utf8
 
