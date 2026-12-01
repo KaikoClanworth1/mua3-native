@@ -203,6 +203,110 @@ def _terrain_objects(stage_dir, st, coll, textures=True):
     return 1
 
 
+def _quat_rotate(q, v):
+    x, y, z, w = q
+    u = np.array([x, y, z])
+    v = np.array(v, float)
+    return 2 * np.dot(u, v) * u + (w * w - np.dot(u, u)) * v + 2 * w * np.cross(u, v)
+
+
+def read_light_sets(stage_dir, st):
+    """{zone: (lights, ambient)} from STnnn.scene: after the pack's textures and models come one group per zone
+    (u32 header [1, 6 entries per group, 4 sets, zone count]): a settings block (3460 bytes), 4 light sets
+    (704 bytes; set 0 is the one in use) and an empty entry. A light set: 4 directional lights at 48-byte steps
+    from byte 32 (f32 colour[3] (above 1 = brighter), pad, f32 quaternion xyzw (the light travels along the
+    rotated +Z axis), u32 flags (2 = character rim light)), and the ambient colour at byte 224."""
+    p = os.path.join(stage_dir, st + '.scene.ZL_')
+    if not os.path.isfile(p):
+        return {}
+    ents = stage.respk(zl.read_file(p))
+    try:
+        g0 = next(i for i, e in enumerate(ents) if e and len(e) == 3460)
+    except StopIteration:
+        return {}
+    out = {}
+    for z in range((len(ents) - g0) // 6):
+        e = ents[g0 + 6 * z + 1]
+        if not e or len(e) < 240:
+            continue
+        lights = []
+        for k in range(4):
+            o = 32 + 48 * k
+            col = struct.unpack_from('<3f', e, o)
+            q = struct.unpack_from('<4f', e, o + 16)
+            flags = struct.unpack_from('<I', e, o + 32)[0]
+            if max(col) <= 0:
+                continue
+            lights.append((col, _quat_rotate(q, (0, 0, 1)), flags))
+        out[z] = (lights, struct.unpack_from('<3f', e, 224))
+    return out
+
+
+def _lighting(stage_dir, st, parent, zones):
+    """One light rig per zone (suns for the key and fill lights; the rim lights, which the game uses on
+    characters, are made but switched off). Only one zone's rig is on at a time, like in the game."""
+    sets = read_light_sets(stage_dir, st)
+    if not sets:
+        return 0
+    coll = _group_collection(parent, st, 'lighting', 'Lighting')
+    n = 0
+    first = None
+    for z in sorted(set(zones) | {0}):
+        if z not in sets:
+            continue
+        lights, amb = sets[z]
+        zc = bpy.data.collections.new('%s lights zone %d' % (st, z))
+        zc['mua3_light_zone'] = z
+        coll.children.link(zc)
+        for k, (col, d, flags) in enumerate(lights):
+            strength = max(col)
+            ld = bpy.data.lights.new('%s zone %d light %d' % (st, z, k), 'SUN')
+            ld.color = tuple(c / strength for c in col)
+            ld.energy = strength * 3.0
+            ld.angle = 0.05
+            o = bpy.data.objects.new(ld.name, ld)
+            db = Vector((d[0], -d[2], d[1]))                      # game -> Blender axes
+            o.rotation_euler = (-db).to_track_quat('Z', 'Y').to_euler()   # a sun shines along its -Z
+            o.location = (0, 0, 10)
+            o['mua3_light_flags'] = flags
+            if flags & 2:
+                o.hide_viewport = o.hide_render = True        # character rim light
+                o.name = ld.name + ' (rim, characters)'
+            zc.objects.link(o)
+            n += 1
+        zc['mua3_ambient'] = list(amb)
+        zc['mua3_fill'] = list(lights[1][0]) if len(lights) > 1 else list(amb)
+        if first is None or z == 1:
+            first = z
+    if first is not None:
+        set_light_zone(st, first)
+    return n
+
+
+def set_light_zone(st, zone):
+    """Turn on the light rig of one zone (and its sky colour), turn the other zones' rigs off."""
+    scene = bpy.context.scene
+    for c in bpy.data.collections:
+        z = c.get('mua3_light_zone')
+        if z is None or not c.name.startswith(st):
+            continue
+        on = z == zone
+        c.hide_viewport = not on
+        c.hide_render = not on
+        if on:
+            fill = c.get('mua3_fill', [0.3, 0.3, 0.3])
+            if scene.world is None:
+                scene.world = bpy.data.worlds.new('World')
+            w = scene.world
+            w.use_nodes = True
+            bg = w.node_tree.nodes.get('Background')
+            col = tuple(min(1.0, 0.35 * x) for x in fill)
+            if bg is not None:
+                bg.inputs['Color'].default_value = col + (1.0,)
+            w.color = col
+    scene['mua3_light_zone'] = zone
+
+
 def _collision_objects(stage_dir, st, parent_coll):
     p = os.path.join(stage_dir, st + '.pg1co')
     if not os.path.isfile(p):
@@ -335,6 +439,9 @@ def import_stage(context, entry, romfs, settings):
         count += _terrain_objects(sdir, st, _group_collection(root, st, 'terrain', 'Terrain'), settings.map_textures)
     if want.get('collision'):
         count += _collision_objects(sdir, st, _group_collection(root, st, 'collision', 'Collision'))
+    if getattr(settings, 'map_lights', True):
+        zones = {o.get('mua3_zone', 0) for o in root.all_objects}
+        count += _lighting(sdir, st, root, zones)
     for c in list(root.children):
         if not c.all_objects:
             bpy.data.collections.remove(c)

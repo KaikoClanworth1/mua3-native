@@ -64,6 +64,11 @@ Zones: the game shows and hides parts of a map depending on where the player is.
 zone (room) number, so the importer files objects as **Map > Area NN > Zone K (room)**: hide a zone collection to
 see the map the way the game streams it. Zone 0 holds pieces shared by several zones. The Geometry / Gadgets /
 Breakables / Other objects buttons hide by object, so they work together with the zone collections.
+Lights: each zone has its own light set in the stage's `.scene` (a key sun, a fill light, and two rim lights the
+game uses on characters). The importer makes one rig per zone in the map's *Lighting* collection with the rim
+lights switched off, and turns on one zone's rig at a time: pick it with **Lighting zone** in the Maps tab. The
+world colour is a dim version of the fill light (an approximation: the game lights the rest with baked lightmaps
+and environment maps).
 Use **Areas** (e.g. `3,5-7`) to load part of a map; empty loads all of it.
 
 ### Exporting a mod
@@ -94,6 +99,7 @@ Rules that keep a model loadable:
 | G2A | per-bone cubic spline keys, quantised (20-bit, shared exponent); rotations are exponential maps |
 | `STAGE\STnnn\*.pg1m` / `.pg1co` | `MDLRESPK` / `COLRESPK` resource packs of named G1M / G1CO objects |
 | `STAGE\STnnn\*.pld` | `STPL` placement data; section 0 = the area's instances (96 bytes: offset to the model name, position, quaternion xyzw, scale, type, gadget code, instance number) |
+| `STAGE\STnnn\STnnn.scene` | `SCEN` pack: after its textures and models, one group of 6 entries per zone: settings (3460 B), 4 light sets (704 B; set 0 in use: 4 x (colour, quaternion: light travels along rotated +Z, flags 2 = rim), ambient at byte 224), empty |
 | `STAGE\STnnn\STnnn.pktf` | `TRRRESPK` pack; entry 0 = KTFK terrain: quadtree nodes, patches of 16-byte vertices (u16 grid x, int16 height, u16 grid z) and u16 triangle strips; y = quadrant node centre + height x node half-height / 32767 |
 | G1CO | collision: boxes (stored Z up) and BVH triangle meshes (Y up); `*-HIT` area collision is in world space |
 

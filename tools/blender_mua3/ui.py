@@ -15,6 +15,14 @@ MAP_GROUPS = [
 ]
 
 
+def _light_zone_changed(self, context):
+    from .import_map import set_light_zone
+    for c in bpy.data.collections:
+        st = c.get('mua3_stage')
+        if st:
+            set_light_zone(st, self.light_zone)
+
+
 class MUA3_Settings(bpy.types.PropertyGroup):
     tab: bpy.props.EnumProperty(items=[
         ('CHAR', 'Characters', 'Import characters', 'ARMATURE_DATA', 0),
@@ -31,6 +39,10 @@ class MUA3_Settings(bpy.types.PropertyGroup):
     # maps
     map_geometry: bpy.props.BoolProperty(name='Geometry', default=True)
     map_terrain: bpy.props.BoolProperty(name='Terrain', default=True)
+    map_lights: bpy.props.BoolProperty(name='Lights', default=True,
+                                       description="The game's light set for each zone (sun, fill, rim lights)")
+    light_zone: bpy.props.IntProperty(name='Lighting zone', min=0, max=63, default=1, update=_light_zone_changed,
+                                      description='Use the lights of this zone (the game lights each zone its own way)')
     map_collision: bpy.props.BoolProperty(name='Collision', default=False)
     map_breakables: bpy.props.BoolProperty(name='Breakables', default=True)
     map_gadgets: bpy.props.BoolProperty(name='Gadgets', default=True)
@@ -150,6 +162,7 @@ class MUA3_PT_main(bpy.types.Panel):
         for key, label, desc, icon in MAP_GROUPS:
             grid.prop(s, 'map_' + key, toggle=True, icon=icon)
         grid.prop(s, 'map_textures', toggle=True, icon='TEXTURE')
+        grid.prop(s, 'map_lights', toggle=True, icon='LIGHT_SUN')
         box.prop(s, 'map_areas')
         sel = wm.mua3_stages[wm.mua3_stages_index].name if 0 <= wm.mua3_stages_index < len(wm.mua3_stages) else '-'
         lay.operator('mua3.import_map', icon='IMPORT', text='Import  %s' % sel)
@@ -160,6 +173,8 @@ class MUA3_PT_main(bpy.types.Panel):
             for key, label, desc, icon in MAP_GROUPS:
                 op = row.operator('mua3.toggle_group', text='', icon=icon)
                 op.group = key
+            if any(c.get('mua3_light_zone') is not None for c in bpy.data.collections):
+                box.prop(s, 'light_zone', icon='LIGHT_SUN')
 
     def draw_export(self, context, lay, s, wm):
         from .ops import active_rig
