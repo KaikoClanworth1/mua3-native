@@ -1890,12 +1890,30 @@ HostShader* ShaderCache::Get(shader::Stage stage, const u8* code, size_t size, c
         HostShader* found = it->second.get();
         // A program built with one constant buffer 1 (BRX jump table), looked up again with a different one: its
         // translation would use a stale table (logged once; tables have been per-program constants so far).
-        if (opt && opt->cbuf1 && stage != shader::Stage::Compute && !found->cbuf1.empty() && !found->c1_differs &&
+        if (opt && opt->cbuf1 && stage != shader::Stage::Compute && !found->cbuf1.empty() &&
             (found->cbuf1.size() != opt->cbuf1_size ||
              std::memcmp(found->cbuf1.data(), opt->cbuf1, found->cbuf1.size()) != 0)) {
-            found->c1_differs = true;
-            LOG_WARN("Shader", "{} {:016x}: constant buffer 1 (BRX jump table) differs from the one it was built with",
-                     StageTag(stage), hash);
+            // Constant buffer 1 holds the program's other constants too: only a different jump table matters. Both
+            // translated (milliseconds; once per program address and launch, the renderer caches the result): the
+            // same code, the shader is right as it is; other code (#22/#28: a BRX switch that matches none of its
+            // baked entries skips its code), a second version built with this table, kept like any program.
+            shader::TranslateOptions o_old = found->opt, o_new = found->opt;
+            o_old.cbuf1 = found->cbuf1.data(), o_old.cbuf1_size = u32(found->cbuf1.size());
+            o_new.cbuf1 = opt->cbuf1, o_new.cbuf1_size = opt->cbuf1_size;
+            const auto t_old = shader::Translate(stage, code, size, o_old), t_new = shader::Translate(stage, code, size, o_new);
+            const bool table_differs = t_new.ok && t_old.hlsl != t_new.hlsl;
+            if (!found->c1_differs) {
+                found->c1_differs = true;
+                LOG_WARN("Shader", "{} {:016x}: constant buffer 1 differs from the one it was built with: {}", StageTag(stage),
+                         hash, table_differs ? "a different BRX jump table, built a second version with it"
+                                             : "the same BRX jump table (other constants), shader kept");
+            }
+            if (table_differs) {
+                const u64 alt = hash ^ (Hash64(opt->cbuf1, opt->cbuf1_size) * 0x9E3779B97F4A7C15ull) ^ 0x4231544142ull;
+                if (auto a = shaders_.find(alt); a != shaders_.end())
+                    return a->second.get();
+                return Queue(stage, alt, code, size, opt, false, true);
+            }
         }
         if (found->needs_c1 && !anticipating_ && opt && opt->cbuf1 && found->state == HostShader::Failed) {
             // a BRX program built without its jump table, and a draw brings constant buffer 1: build it again
