@@ -258,26 +258,43 @@ static void HashPages(CachedTexture& t) {
 // The dirty pages whose contents differ from when the texture was decoded, as (offset, size) in the texture: each dirty
 // page is write-tracked again first, then re-hashed (its new hash kept), so a write that lands meanwhile marks it
 // dirty again instead of being lost. Returns the bytes tracked again.
+// The dirty pages are found first and tracked again in contiguous runs (one VirtualProtect a run: page by page was ~7%
+// of the GPU thread in ST030, from textures the game rewrites every frame), then hashed.
 static u64 ChangedPages(CachedTexture& t, std::vector<std::pair<u64, u64>>& out) {
     out.clear();
+    struct Dirty {
+        size_t k;
+        u64 off, cpu, n;
+    };
+    static thread_local std::vector<Dirty> dirty;
+    dirty.clear();
     u64 off = 0, tracked = 0;
     ForEachPage(t, [&](size_t k, u64 cpu, u64 n) {
-        const u64 o = off;
+        if (G().Mem().ConsumeDirty(cpu, n))
+            dirty.push_back({k, off, cpu, n});
         off += n;
-        if (!G().Mem().ConsumeDirty(cpu, n))
-            return;
-        G().Mem().TrackWrites(cpu, n);
-        tracked += n;
-        const u64 h = ContentHash(G().Mem().Ptr(cpu), size_t(n));
-        if (k < t.page_hash.size() && h == t.page_hash[k])
-            return;
-        if (k < t.page_hash.size())
-            t.page_hash[k] = h;
-        if (!out.empty() && out.back().first + out.back().second == o)
-            out.back().second += n;
-        else
-            out.emplace_back(o, n);
     });
+    static const bool per_page = std::getenv("MUA3_TEX_TRACK_PAGES") != nullptr; // (A/B: one VirtualProtect a page, as before)
+    for (size_t i = 0; i < dirty.size();) { // runs of guest-contiguous dirty pages
+        size_t j = i + 1;
+        while (!per_page && j < dirty.size() && dirty[j].cpu == dirty[j - 1].cpu + dirty[j - 1].n)
+            j++;
+        const u64 end = dirty[j - 1].cpu + dirty[j - 1].n;
+        G().Mem().TrackWrites(dirty[i].cpu, end - dirty[i].cpu);
+        tracked += end - dirty[i].cpu;
+        i = j;
+    }
+    for (const Dirty& d : dirty) {
+        const u64 h = ContentHash(G().Mem().Ptr(d.cpu), size_t(d.n));
+        if (d.k < t.page_hash.size() && h == t.page_hash[d.k])
+            continue;
+        if (d.k < t.page_hash.size())
+            t.page_hash[d.k] = h;
+        if (!out.empty() && out.back().first + out.back().second == d.off)
+            out.back().second += d.n;
+        else
+            out.emplace_back(d.off, d.n);
+    }
     return tracked;
 }
 
