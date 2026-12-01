@@ -535,6 +535,7 @@ public:
     // a draw (that would discard ranges the draw already uses).
     void RingReserve(u32 bytes) {
         if (ctx1_ && ring_off_ + bytes > kRingBytes) {
+            FlushConstants(); // (the next map discards)
             ring_off_ = 0;
             ring_gen_++;
             ring_discard_ = true;
@@ -542,6 +543,13 @@ public:
     }
     // Ring wraps so far: ranges handed out before the last one no longer hold their data.
     u64 RingGen() const { return ring_gen_; }
+    // Unmaps the constant ring if ConstantAt left it mapped: before its ranges are bound or anything draws.
+    void FlushConstants() {
+        if (ring_ptr_) {
+            ctx_->Unmap(ring_.Get(), 0);
+            ring_ptr_ = nullptr;
+        }
+    }
     // `size` bytes as a constant buffer: from the ring (`first`/`num` constants of the returned buffer), or the
     // slot's own buffer (first = num = 0) without one.
     ID3D11Buffer* ConstantAt(u32 slot_key, const void* data, u32 size, u32& first, u32& num) {
@@ -552,14 +560,21 @@ public:
         const u32 n = common::AlignUp(std::max<u32>(size, 16), 256u); // offsets and counts: multiples of 16 constants
         if (ring_off_ + n > kRingBytes) // (RingReserve keeps this from happening inside a draw)
             RingReserve(kRingBytes);
-        const D3D11_MAP mode = std::exchange(ring_discard_, false) ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE;
-        D3D11_MAPPED_SUBRESOURCE m;
-        if (FAILED(ctx_->Map(ring_.Get(), 0, mode, 0, &m))) {
-            first = num = 0;
-            return Constant(slot_key, data, size);
+        // The ring stays mapped while a stage's constant buffers are written (FlushConstants unmaps it before they are
+        // bound): one Map a stage, not one a buffer (~3% of the GPU thread in the driver, ST030).
+        static const bool map_each = std::getenv("MUA3_CB_MAP_EACH") != nullptr; // (A/B: a Map per buffer, as before)
+        if (!ring_ptr_) {
+            const D3D11_MAP mode = std::exchange(ring_discard_, false) ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE;
+            D3D11_MAPPED_SUBRESOURCE m;
+            if (FAILED(ctx_->Map(ring_.Get(), 0, mode, 0, &m))) {
+                first = num = 0;
+                return Constant(slot_key, data, size);
+            }
+            ring_ptr_ = static_cast<u8*>(m.pData);
         }
-        std::memcpy(static_cast<u8*>(m.pData) + ring_off_, data, size);
-        ctx_->Unmap(ring_.Get(), 0);
+        std::memcpy(ring_ptr_ + ring_off_, data, size);
+        if (map_each)
+            FlushConstants();
         first = ring_off_ / 16;
         num = n / 16;
         ring_off_ += n;
@@ -619,6 +634,7 @@ private:
     u32 ring_off_ = 0;
     u64 ring_gen_ = 0;
     bool ring_discard_ = true; // the next map starts a new copy of the ring
+    u8* ring_ptr_ = nullptr;   // the ring while ConstantAt keeps it mapped (FlushConstants)
     // (MUA3_RING_HALF=1: 16 MB, the VRAM A/B)
     static inline const u32 kGeomBytes = std::getenv("MUA3_RING_HALF") ? 16u << 20 : 32u << 20;
     ComPtr<ID3D11Buffer> geom_;
@@ -4080,6 +4096,7 @@ void D3D11Renderer::Draw() {
                 raws[i] = raw;
             }
         }
+        dc.FlushConstants(); // (the ring was mapped once for this stage's uploads)
         // textures
         Prof(kProfTextures);
         ID3D11ShaderResourceView* srvs[32]{};
