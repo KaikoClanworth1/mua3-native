@@ -28,6 +28,9 @@ def main(romfs, every=False):
             try:
                 d = zl.decompress(raw)
                 assert zl.compress(d) == raw, 'zl recompression differs'
+                if not d:
+                    ok += 1          # (two motion packs are empty)
+                    continue
                 if kind == 'texture':
                     assert g1t.G1T(d).write() == d, 'g1t rewrite differs'
                 else:

@@ -1,6 +1,6 @@
 """G2A animations (version 0050, little-endian), one per slot of ACTION\\MOTION\\*_mot.bin.
 
-Header (0x20 bytes): "_A2G", "0500", u32 file size, f32 fps,
+Header (0x20 bytes; 0x1C in version 0030, which has no flags word): "_A2G", "0500", u32 file size, f32 fps,
 u32 [bits 0-15 last frame, 16-19 motion type (0 model), 20-31 target count], u32 key-info size,
 u32 curve count, u32 flags. Then u32 per target: [bits 0-3 channel count, 4-13 global bone id,
 14-31 dword offset into the key-info block]. Each channel: u16 kind (0 rotation, 1 translation, 2 scale),
@@ -55,20 +55,21 @@ class Channel:
 
 class G2A:
     def __init__(self, data):
-        magic, ver, size, fps, w, kis, ncurves, flags = struct.unpack_from('<4s4sIfIIII', data, 0)
+        magic, ver, size, fps, w, kis, ncurves = struct.unpack_from('<4s4sIfIII', data, 0)
         if magic != b'_A2G':
             raise ValueError('not a G2A')
         self.version = ver[::-1].decode()
+        head = 0x20 if self.version >= '0040' else 0x1C     # version 0030 has no flags word
         self.fps = fps
         self.last_frame = w & 0xFFFF
         self.motion_type = (w >> 16) & 15
         ntargets = w >> 20
-        kbase = 0x20 + ntargets * 4
+        kbase = head + ntargets * 4
         cbase = kbase + kis
         self.tracks = {}            # gid -> {kind: Channel}
         for i in range(ntargets):
-            t = struct.unpack_from('<I', data, 0x20 + 4 * i)[0]
-            n, gid, off = t & 15, (t >> 4) & 0x3FF, (t >> 14) * 4
+            t = struct.unpack_from('<I', data, head + 4 * i)[0]
+            n, gid, off = t & 15, (t >> 4) & 0x3FF, (t >> 14) * (4 if head == 0x20 else 1)  # 0030: bytes
             p = kbase + off
             chans = {}
             for _ in range(n):
