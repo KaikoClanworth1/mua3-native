@@ -413,7 +413,7 @@ void VicExecute(const VicState& s, const std::function<u64(u64)>& translate) {
 
     // FFmpeg's I420 picture: straight into the YUV surface (the game converts it as it does the console's decoder
     // output, no RGB round trip), or to BGRX (BT.601, limited range) for the RGBA surfaces below.
-    std::vector<u8> bgrx;
+    thread_local std::vector<u8> bgrx; // (reused frame to frame)
     const std::vector<u8>* rgb = &m.frame;
     if (m.yuv) {
         const u32 w = m.width, h = m.height, cw = (w + 1) / 2, ch = (h + 1) / 2;
@@ -423,7 +423,9 @@ void VicExecute(const VicState& s, const std::function<u64(u64)>& translate) {
         if (fmt == 0x44) {
             const u64 chroma = s.chroma ? translate(s.chroma) : 0;
             const u32 pitch = (sw + 255) & ~255u, sch = (sh + 1) / 2, scw = (sw + 1) / 2;
-            std::vector<u8> y_plane(size_t(pitch) * sh, 16), uv(size_t(pitch) * sch, 128);
+            // (per frame: reused, not reallocated; the planes are 1-3 MB each, every frame of a movie)
+            thread_local std::vector<u8> y_plane, uv;
+            y_plane.assign(size_t(pitch) * sh, 16), uv.assign(size_t(pitch) * sch, 128);
             for (u32 y = 0; y < sh; y++) {
                 const u8* srow = Y + size_t(u64(y) * h / sh) * w;
                 u8* d = &y_plane[size_t(y) * pitch];
@@ -462,7 +464,7 @@ void VicExecute(const VicState& s, const std::function<u64(u64)>& translate) {
     }
 
     // Scale (nearest) the decoded BGRX frame to the output surface and convert to its format.
-    std::vector<u8> out;
+    thread_local std::vector<u8> out; // (reused frame to frame)
     if (fmt == 0x1F || fmt == 0x20) { // RGBA8 / BGRA8
         out.resize(size_t(sw) * sh * 4);
         for (u32 y = 0; y < sh; y++) {
@@ -478,7 +480,8 @@ void VicExecute(const VicState& s, const std::function<u64(u64)>& translate) {
             }
         }
         if (bl_kind) {
-            std::vector<u8> bl(size_t(gpu::BlockLinearSize(sw, sh, 1, 4, bh, 0)), 0);
+            thread_local std::vector<u8> bl;
+            bl.assign(size_t(gpu::BlockLinearSize(sw, sh, 1, 4, bh, 0)), 0);
             Swizzle(out.data(), bl.data(), sw, sh, 4, bh);
             if (mem.IsValid(luma, bl.size()))
                 mem.WriteBlock(luma, bl.data(), bl.size());
@@ -488,7 +491,8 @@ void VicExecute(const VicState& s, const std::function<u64(u64)>& translate) {
     } else if (fmt == 0x44) { // YUV 4:2:0, Y plane + interleaved UV plane (pitch aligned to 256)
         const u64 chroma = s.chroma ? translate(s.chroma) : 0;
         const u32 pitch = (sw + 255) & ~255u;
-        std::vector<u8> y_plane(size_t(pitch) * sh, 16), uv(size_t(pitch) * ((sh + 1) / 2), 128);
+        thread_local std::vector<u8> y_plane, uv; // (reused frame to frame)
+        y_plane.assign(size_t(pitch) * sh, 16), uv.assign(size_t(pitch) * ((sh + 1) / 2), 128);
         for (u32 y = 0; y < sh; y++) {
             const u8* srow = &(*rgb)[size_t(u64(y) * m.height / sh) * m.width * 4];
             for (u32 x = 0; x < sw; x++) {
