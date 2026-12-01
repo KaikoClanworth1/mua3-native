@@ -35,6 +35,24 @@ namespace {
 // must not log there (a log line in the pipe read as a reply header made every loop shader "no reply" since 543b19d,
 // on Windows too, and they all fell back to the direct backend).
 bool g_quiet_loader = false;
+// MUA3_SHADER_TIMES=<file>: how the worker's current shader got its bytecode (Compile sets it, Build writes the line)
+thread_local const char* t_path = "";
+// FXC children (compile server, one-shot): below normal in game (the game's threads first), normal in the setup's
+// shader step, where its in-process workers run at normal priority too (below normal there, the children only got
+// the CPU when the in-process work ran out: a 7 s loop shader took ~100 s)
+bool g_setup_children = false;
+DWORD ServerPriority() { return g_setup_children ? NORMAL_PRIORITY_CLASS : BELOW_NORMAL_PRIORITY_CLASS; }
+std::mutex g_times_mutex;
+FILE* TimesFile() {
+    static FILE* f = [] {
+        const char* p = std::getenv("MUA3_SHADER_TIMES");
+        FILE* f = p && *p ? std::fopen(p, "w") : nullptr;
+        if (f) // (path "create": the driver's CreateVertex/Pixel/ComputeShader of that bytecode; compile_ms is its time)
+            std::fputs("hash,stage,variant,loop,hlsl_bytes,translate_ms,path,compile_ms,ok,slow_queue\n", f);
+        return f;
+    }();
+    return f;
+}
 std::string FileVersion(const wchar_t* path) {
     DWORD h = 0;
     const DWORD n = GetFileVersionInfoSizeW(path, &h);
@@ -98,6 +116,17 @@ namespace {
 const char* StageTag(shader::Stage st) {
     return st == shader::Stage::Vertex ? "vs" : st == shader::Stage::Compute ? "cs" : "ps";
 }
+// Release v0.4.5's cache (translator v33) has no bytecode by HLSL text: its programs' HLSL hashes are listed here,
+// so the first update from it already reuses the bytecode of the programs whose HLSL did not change.
+constexpr int kLegacyVersion = 33;
+struct LegacyHlsl {
+    u64 prog, hlsl;
+    u8 stage; // 0 vertex, 1 pixel
+};
+constexpr LegacyHlsl kLegacyHlslV33[] = {
+#include "gpu/shader/legacy_hlsl_v33.inc"
+};
+
 const char* StageTarget(shader::Stage st) {
     return st == shader::Stage::Vertex ? "vs_5_0" : st == shader::Stage::Compute ? "cs_5_0" : "ps_5_0";
 }
@@ -127,7 +156,37 @@ struct FxcServer {
         proc = in_w = out_r = nullptr;
         jobs = 0;
     }
+    // "alive" or "exited <code>": logged when a server stops answering
+    std::string State() const {
+        DWORD code = 0;
+        if (!proc || !GetExitCodeProcess(proc, &code))
+            return "unknown";
+        return code == STILL_ACTIVE ? "alive" : fmt::format("exited {:#x}", u32(code));
+    }
+    // Every server child belongs to this job: closed with the game (a crash too), it ends them (under Proton a child
+    // left waiting on its input kept the Wine session alive after the game).
+    static HANDLE Job() {
+        static HANDLE job = [] {
+            HANDLE j = CreateJobObjectW(nullptr, nullptr);
+            if (j) {
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+                li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                SetInformationJobObject(j, JobObjectExtendedLimitInformation, &li, sizeof(li));
+            }
+            return j;
+        }();
+        return job;
+    }
+    static bool Wine() {
+        static const bool w = [] {
+            const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+            return ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+        }();
+        return w;
+    }
     bool Start() {
+        if (Wine())
+            return StartWine();
         SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
         HANDLE in_r = nullptr, out_w = nullptr;
         if (!CreatePipe(&in_r, &in_w, &sa, 1 << 16))
@@ -161,11 +220,13 @@ struct FxcServer {
             si.lpAttributeList = attrs;
             PROCESS_INFORMATION pi{};
             ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
-                                CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+                                CREATE_NO_WINDOW | ServerPriority() | EXTENDED_STARTUPINFO_PRESENT, nullptr,
                                 nullptr, &si.StartupInfo, &pi);
             if (ok) {
                 CloseHandle(pi.hThread);
                 proc = pi.hProcess;
+                if (HANDLE j = Job())
+                    AssignProcessToJobObject(j, proc);
             }
             DeleteProcThreadAttributeList(attrs);
         }
@@ -173,6 +234,50 @@ struct FxcServer {
         CloseHandle(out_w);
         if (!ok)
             Close(true);
+        return ok;
+    }
+    // Wine (Proton 10): with an attribute list (PROC_THREAD_ATTRIBUTE_HANDLE_LIST) the child does not get the
+    // STARTF_USESTDHANDLES handles, it waits on Wine's default input forever. There: no attribute list; the pipes are
+    // created not inheritable and made inheritable only for this CreateProcess, one worker at a time, so no other
+    // worker's pipe ends go to the child.
+    bool StartWine() {
+        static std::mutex spawn;
+        HANDLE in_r = nullptr, out_w = nullptr;
+        if (!CreatePipe(&in_r, &in_w, nullptr, 1 << 16))
+            return false;
+        if (!CreatePipe(&out_r, &out_w, nullptr, 1 << 16)) {
+            CloseHandle(in_r);
+            Close();
+            return false;
+        }
+        wchar_t exe[MAX_PATH];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --compile-server";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = in_r;
+        si.hStdOutput = out_w;
+        si.hStdError = out_w;
+        PROCESS_INFORMATION pi{};
+        bool ok;
+        {
+            std::lock_guard lk(spawn);
+            SetHandleInformation(in_r, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            SetHandleInformation(out_w, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | ServerPriority(),
+                                nullptr, nullptr, &si, &pi);
+            CloseHandle(in_r); // (closed before another worker's CreateProcess can inherit them)
+            CloseHandle(out_w);
+        }
+        if (ok) {
+            CloseHandle(pi.hThread);
+            proc = pi.hProcess;
+            if (HANDLE j = Job())
+                AssignProcessToJobObject(j, proc);
+        } else {
+            Close(true);
+        }
         return ok;
     }
     bool Write(const void* p, size_t n) {
@@ -227,6 +332,10 @@ int FxcServerCompile(const std::string& source, const char* target, std::vector<
         f.jobs++;
         const u32 hdr[3] = {kFxcMagic, u32(target[0] == 'v' ? 0 : target[0] == 'p' ? 1 : 2), u32(source.size())};
         if (!f.Write(hdr, sizeof(hdr)) || !f.Write(source.data(), source.size())) {
+            static std::atomic<int> logged{0};
+            if (logged++ < 8)
+                LOG_WARN("Shader", "shader compile server: request not delivered (error {}, server {}, {} jobs)",
+                         GetLastError(), f.State(), f.jobs);
             f.Close(true); // died (crashed on the previous one?): a new server, once
             continue;
         }
@@ -234,6 +343,10 @@ int FxcServerCompile(const std::string& source, const char* target, std::vector<
         u32 reply[2];
         if (!f.Read(reply, sizeof(reply), deadline) || reply[1] > (256u << 20)) {
             const bool timed_out = std::chrono::steady_clock::now() > deadline;
+            static std::atomic<int> logged{0};
+            if (!timed_out && logged++ < 8)
+                LOG_WARN("Shader", "shader compile server: no reply (error {}, server {}, {} jobs)", GetLastError(),
+                         f.State(), f.jobs);
             f.Close(true);
             if (!timed_out)
                 continue;
@@ -380,7 +493,8 @@ std::string WithoutIsnan(const std::string& src) {
 // and #8's AMD compiler ran for minutes and took tens of GB of host memory on some kernels, dispatched or not.
 bool SkippedCompute(const HostShader& s) {
     static const std::unordered_set<u64> listed = [] {
-        std::string list = core::Sys().Cfg().skip_cs;
+        // (no game session in the setup's --build-shaders step: the environment only)
+        std::string list = core::SysIfAny() ? core::SysIfAny()->Cfg().skip_cs : std::string();
         if (const char* e = std::getenv("MUA3_SKIP_CS_HASH"))
             list += std::string(",") + e;
         std::unordered_set<u64> set;
@@ -410,11 +524,13 @@ bool FailureApplies(shader::Stage stage, u64 hash) {
 
 ShaderCache::ShaderCache(ID3D11Device* dev, unsigned build_workers) : dev_(dev), setup_(build_workers != 0) {
     LOG_INFO("Shader", "opening the shader cache");
+    g_setup_children = setup_;
     std::error_code ec;
     fs::create_directories(dump_dir_, ec);
     fs::create_directories(cache_dir_, ec);
     overrides_ = fs::exists("shader_override", ec);
     OpenPack();
+    LoadStagePrograms();
     if (!build_workers)
         StartDriverRewarm();
     // The last session's first uses (session.txt) become last_session.txt, which the prewarm compiles first: after an
@@ -467,7 +583,32 @@ ShaderCache::ShaderCache(ID3D11Device* dev, unsigned build_workers) : dev_(dev),
     unsigned cpus = GetProcessAffinityMask(GetCurrentProcess(), &mask, &sys) ? unsigned(std::popcount(u64(mask))) : 0;
     if (!cpus)
         cpus = std::max(2u, std::thread::hardware_concurrency());
-    const unsigned n = build_workers ? build_workers : std::clamp(cpus > 2 ? cpus - 2 : 1u, 2u, 14u);
+    // In game on 8 logical CPUs or fewer, or under Wine (Steam Deck: 4 cores / 8 threads, and Wine barely honours
+    // thread priorities): 2 background workers, so the game's own threads (input, audio, rendering) keep the rest of
+    // the CPU while a cold cache compiles (8 workers there made the controls lag). MUA3_SHADER_WORKERS=<n> overrides.
+    unsigned game_workers = std::clamp(cpus > 2 ? cpus - 2 : 1u, 2u, 14u);
+    const bool small_pc = cpus <= 8 || UnderWine();
+    if (small_pc)
+        game_workers = 2;
+    // Shader compiling ([video] shader_compile, MUA3_SHADER_COMPILE): on demand = only what a draw waits for, by the
+    // two urgent workers (no launch prewarm, no background workers: a slow machine's CPU stays with the game; the
+    // setup's --build-shaders step has compiled the known programs before). Auto: on demand on small machines.
+    int mode = core::SysIfAny() ? core::SysIfAny()->Cfg().shader_compile : 0;
+    if (const char* e = std::getenv("MUA3_SHADER_COMPILE"))
+        mode = std::clamp(std::atoi(e), 0, 2);
+    on_demand_ = !build_workers && (mode == 1 || (mode == 0 && small_pc));
+    // (on demand with stage lists: one worker for the stage preparation, which only reads bytecode from the pack and
+    // builds compute kernels in milliseconds: QueueKnown never queues an FXC compile then. The two urgent workers
+    // leave prewarm items alone, so with none, the preparation never ran.)
+    if (on_demand_)
+        game_workers = stage_programs_.size() >= 2 && !std::getenv("MUA3_FULL_PREWARM") ? 1 : 0;
+    if (const char* e = std::getenv("MUA3_SHADER_WORKERS"); e && *e)
+        game_workers = unsigned(std::clamp(std::atoi(e), 0, 14));
+    const unsigned n = build_workers ? build_workers : game_workers;
+    if (!build_workers)
+        LOG_INFO("Shader", "shader compiling: {} ({}{} CPUs{}), {} background workers",
+                 on_demand_ ? "on demand" : "background", mode == 0 ? "auto, " : "set, ", cpus,
+                 UnderWine() ? ", Wine" : "", n);
     for (unsigned i = 0; i < n; i++)
         workers_.emplace_back([this] { Worker(false); });
     workers_.emplace_back([this] { Worker(false, true); });
@@ -591,7 +732,9 @@ bool ShaderCache::Build(HostShader& s, bool slow) {
             s.info = shader::Translate(s.stage, s.code.data(), s.code.size(), opt);
         }
         s.translated = true;
-        translate_ns += u64((std::chrono::steady_clock::now() - t0).count());
+        const u64 tn = u64((std::chrono::steady_clock::now() - t0).count());
+        translate_ns += tn;
+        s.translate_us = u32(tn / 1000);
         if (s.info.ok && !s.no_cache && s.stage != shader::Stage::Compute)
             SaveInfoFor(s, s.info);
     }
@@ -602,7 +745,24 @@ bool ShaderCache::Build(HostShader& s, bool slow) {
     // the direct backend first (milliseconds instead of up to minutes per loop shader), but its bytecode costs the
     // driver ~2.5x FXC's to compile at first draw, so it is not the default.
     static const bool direct_vsps = std::getenv("MUA3_DIRECT_VSPS") != nullptr;
-    if (s.stage != shader::Stage::Compute && direct_vsps && !overrides_ && s.info.ok && !s.direct_tried &&
+    // MUA3_DIRECT_LOOPS=1 (test): loop vertex / pixel shaders from the direct backend first (FXC spends ~75% of a cold
+    // compile on them; the Steam Deck hung with direct-backend loop shaders while the compile server was broken)
+    static const bool direct_loops = [] {
+        const char* e = std::getenv("MUA3_DIRECT_LOOPS");
+        return e && *e == '1';
+    }();
+    // The same HLSL text compiled before (an earlier translator version's pack, carried over at the update, or
+    // another program translated to identical text): its FXC bytecode, without FXC (no slow queue for loop shaders).
+    if (!direct && !overrides_ && !s.no_cache && s.info.ok && s.direct_blob.empty() && !HasBytecode(s)) {
+        std::vector<u8> b;
+        if (PackGet(PackText, TextKey(Hash64(s.info.hlsl.data(), s.info.hlsl.size()), target), b) && !b.empty()) {
+            s.direct_blob = std::move(b); // (Compile takes it as it takes a direct build, into the cache and pack)
+            s.direct_tried = true;
+            s.text_reused = true;
+            text_hits++;
+        }
+    }
+    if (s.stage != shader::Stage::Compute && (direct_vsps || (direct_loops && s.info.uses_loop)) && !overrides_ && s.info.ok && !s.direct_tried &&
         !HasBytecode(s)) {
         s.direct_tried = true;
         std::string derr;
@@ -643,17 +803,41 @@ bool ShaderCache::Build(HostShader& s, bool slow) {
     }
     std::string err;
     const auto c0 = std::chrono::steady_clock::now();
+    // MUA3_FXC_INPROC=1: loop shaders compile with FXC in this process (on their slow worker, which then cannot be
+    // stopped) instead of the compile server child (test switch: under Wine the child does not answer, and loop
+    // shaders fell back to the direct backend)
+    static const bool inproc = [] {
+        const char* e = std::getenv("MUA3_FXC_INPROC");
+        return e && *e == '1';
+    }();
+    // MUA3_FXC_SERVER_ALL=1 (test): every vertex / pixel shader through the compile server children, not only loop
+    // shaders (FXC in this process may serialise its callers: one D3DCompile at a time across the workers)
+    static const bool all_server = [] {
+        const char* e = std::getenv("MUA3_FXC_SERVER_ALL");
+        return e && *e == '1';
+    }();
+    const bool out_of_process = (slow || (all_server && s.stage != shader::Stage::Compute)) && !inproc;
+    t_path = "";
     if (s.is_variant) {
-        Compile(s, s.info.hlsl, err, slow);
+        Compile(s, s.info.hlsl, err, out_of_process);
     } else if (s.info.ok && s.info.uses_loop && std::getenv("MUA3_NO_LOOP_SHADERS")) {
         err = "loop shaders disabled (MUA3_NO_LOOP_SHADERS)";
     } else if (s.info.ok) {
-        Compile(s, s.info.hlsl, err, slow);
+        Compile(s, s.info.hlsl, err, out_of_process);
     } else {
         err = s.info.error;
     }
-    compile_ns += u64((std::chrono::steady_clock::now() - c0).count());
+    const u64 cn = u64((std::chrono::steady_clock::now() - c0).count());
+    compile_ns += cn;
     s.ok = err.empty() && (s.vs || s.ps || s.cs || !s.created);
+    // MUA3_SHADER_TIMES=<file>: one CSV line per shader built (where the minutes of a cold cache go)
+    if (FILE* times = TimesFile()) {
+        std::lock_guard lk(g_times_mutex);
+        std::fprintf(times, "%016llx,%s,%d,%d,%zu,%.2f,%s,%.2f,%d,%d\n", (unsigned long long)s.hash, tag, int(s.is_variant),
+                     int(s.info.uses_loop), s.info.hlsl.size(), s.translate_us / 1000.0, *t_path ? t_path : "none",
+                     cn / 1e6, int(s.ok), int(slow));
+        std::fflush(times);
+    }
     // A vertex / pixel BRX program looked up without its constant buffer 1 (prewarm, setup, a set-up-only lookup):
     // not a failure, the draw that uses it brings the jump table.
     const bool needs_c1 = !s.ok && s.stage != shader::Stage::Compute && s.cbuf1.empty() &&
@@ -821,9 +1005,19 @@ bool ShaderCache::DecodeInfo(const std::vector<u8>& data, shader::TranslateResul
     return true;
 }
 
-void ShaderCache::OpenPack() {
+std::pair<size_t, size_t> ShaderCache::MapPack() {
     const fs::path path = cache_dir_ / fmt::format("pack_v{}.bin", kTranslatorVersion);
     constexpr u32 kMagic = 0x314B5053; // 'SPK1'
+    if (pack_)
+        UnmapViewOfFile(pack_);
+    if (pack_map_)
+        CloseHandle(pack_map_);
+    if (pack_file_)
+        CloseHandle(pack_file_);
+    pack_ = nullptr, pack_map_ = nullptr, pack_file_ = nullptr, pack_size_ = 0;
+    for (auto* m : {&pack_dxbc_, &pack_info_, &pack_prog_[0], &pack_prog_[1], &pack_prog_[2], &pack_opt_, &pack_text_})
+        m->clear();
+    pack_fail_.clear();
     pack_file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                              FILE_ATTRIBUTE_NORMAL, nullptr);
     if (pack_file_ != INVALID_HANDLE_VALUE) {
@@ -839,6 +1033,7 @@ void ShaderCache::OpenPack() {
         pack_file_ = nullptr;
     }
     size_t entries = 0, pos = 0;
+    std::vector<std::pair<u64, u64>> refs; // PackDxbcRef: program, TextKey
     if (pack_) {
         // One sequential read of the whole pack: walking its entry headers through page faults read a 200 MB pack
         // from a hard disk in small pieces (24 s at launch, and the prewarm then faulted the bytecode in again).
@@ -866,10 +1061,27 @@ void ShaderCache::OpenPack() {
                 pack_prog_[kind - PackProgram][hash] = {pos + 13, size};
             else if (kind == PackOpt)
                 pack_opt_[hash] = {pos + 13, size};
+            else if (kind == PackText)
+                pack_text_[hash] = {pos + 13, size};
+            else if (kind == PackDxbcRef && size == 8) {
+                u64 key;
+                std::memcpy(&key, pack_ + pos + 13, 8);
+                refs.emplace_back(hash, key);
+            }
             pos += 13 + size;
             entries++;
         }
     }
+    for (const auto& [hash, key] : refs) // (the same bytes as its PackText entry)
+        if (auto t = pack_text_.find(key); t != pack_text_.end())
+            pack_dxbc_[hash] = t->second;
+    return {pos, entries};
+}
+
+void ShaderCache::OpenPack() {
+    const fs::path path = cache_dir_ / fmt::format("pack_v{}.bin", kTranslatorVersion);
+    constexpr u32 kMagic = 0x314B5053; // 'SPK1'
+    const auto [pos, entries] = MapPack();
     // Appends go after the last complete entry; a new or foreign-version pack starts over.
     const bool fresh = !pack_ || entries == 0; // (a foreign-version pack is rewritten)
     pack_out_ = _wfopen(path.c_str(), fresh ? L"wb" : L"r+b");
@@ -885,8 +1097,18 @@ void ShaderCache::OpenPack() {
     LOG_INFO("Shader", "packed cache: {} entries ({} MB), {} bytecodes, {} infos, {} failures, {} programs", entries,
              pack_size_ >> 20, pack_dxbc_.size(), pack_info_.size(), pack_fail_.size(),
              pack_prog_[0].size() + pack_prog_[1].size() + pack_prog_[2].size());
-    if (pack_prog_[0].empty() && pack_prog_[1].empty() && pack_prog_[2].empty())
+    if (pack_prog_[0].empty() && pack_prog_[1].empty() && pack_prog_[2].empty()) {
         CarryPrograms();
+        if (!carried_text_)
+            return;
+        // the bytecode by HLSL text was copied into this pack: mapped again to be read from it
+        {
+            std::lock_guard lk(pack_mutex_);
+            if (pack_out_)
+                std::fflush(pack_out_);
+        }
+        MapPack();
+    }
 }
 
 void ShaderCache::CarryPrograms() {
@@ -903,6 +1125,10 @@ void ShaderCache::CarryPrograms() {
     if (best < 0)
         return;
     const auto t0 = std::chrono::steady_clock::now();
+    std::unordered_map<u64, std::pair<u64, u8>> legacy; // program -> its v33 HLSL hash, stage (1 pixel)
+    if (best == kLegacyVersion)
+        for (const LegacyHlsl& l : kLegacyHlslV33)
+            legacy[l.prog] = {l.hlsl, l.stage};
     std::ifstream in(cache_dir_ / fmt::format("pack_v{}.bin", best), std::ios::binary);
     std::vector<char> buf(1 << 20);
     in.rdbuf()->pubsetbuf(buf.data(), std::streamsize(buf.size()));
@@ -917,6 +1143,29 @@ void ShaderCache::CarryPrograms() {
             !in.read(reinterpret_cast<char*>(&size), 4))
             break;
         const bool prog = kind >= PackProgram && kind < PackProgram + 3;
+        if (kind == PackText) { // copied into the new pack as it is (valid in every version)
+            std::vector<u8> data(size);
+            if (size && !in.read(reinterpret_cast<char*>(data.data()), size))
+                break;
+            PackPut(PackText, hash, data);
+            carried_text_++;
+            continue;
+        }
+        // v33 (release v0.4.5, before PackText): its bytecode by program, keyed by the HLSL v33 made of the program
+        // (kLegacyHlslV33). Only FXC's (its creator string: not the direct backend's or another compiler's).
+        if (kind == PackDxbc && best == kLegacyVersion) {
+            if (auto l = legacy.find(hash); l != legacy.end()) {
+                std::vector<u8> data(size);
+                if (size && !in.read(reinterpret_cast<char*>(data.data()), size))
+                    break;
+                static constexpr std::string_view kFxc = "Microsoft (R) HLSL Shader Compiler";
+                if (std::search(data.begin(), data.end(), kFxc.begin(), kFxc.end()) != data.end()) {
+                    PackPut(PackText, TextKey(l->second.first, l->second.second ? "ps_5_0" : "vs_5_0"), data);
+                    carried_text_++;
+                }
+                continue;
+            }
+        }
         if (!prog && kind != PackOpt) {
             in.seekg(size, std::ios::cur);
             continue;
@@ -929,8 +1178,9 @@ void ShaderCache::CarryPrograms() {
         else
             carried_opt_[hash] = std::move(data);
     }
-    LOG_INFO("Shader", "shader cache version {} -> {}: {} programs and {} launch options carried over from the old "
-             "pack in {:.1f} s", best, kTranslatorVersion, carried_prog_.size(), carried_opt_.size(),
+    LOG_INFO("Shader", "shader cache version {} -> {}: {} programs, {} launch options and {} compiled shaders (by "
+             "their HLSL text: reused where it did not change) carried over from the old pack in {:.1f} s", best,
+             kTranslatorVersion, carried_prog_.size(), carried_opt_.size(), carried_text_,
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
@@ -938,6 +1188,7 @@ bool ShaderCache::PackGet(PackKind kind, u64 hash, std::vector<u8>& out) const {
     const auto& map = kind == PackDxbc    ? pack_dxbc_
                       : kind == PackInfo  ? pack_info_
                       : kind == PackOpt   ? pack_opt_
+                      : kind == PackText  ? pack_text_
                                           : pack_prog_[kind - PackProgram];
     const auto it = map.find(hash);
     if (it == map.end())
@@ -961,6 +1212,55 @@ void ShaderCache::PackPut(PackKind kind, u64 hash, std::span<const u8> data) {
 
 bool ShaderCache::HasBytecode(const HostShader& s) const {
     return pack_dxbc_.count(s.hash) || fs::exists(CachePath(s, StageTarget(s.stage)));
+}
+
+// The HLSL compiler's identity for TextKey: its file version and size (Microsoft's beside mua3.exe, or the system's:
+// under Wine a different compiler, so different bytecode).
+static u64 CompilerId() {
+    static const u64 id = [] {
+        // (delay-loaded: the hook's own choice of file, the one D3DCompile uses; no delayimp helper, so targets that
+        // link this file without delayimp, MUA3Setup, still link)
+        HMODULE m = GetModuleHandleW(L"d3dcompiler_47.dll");
+        if (!m)
+            m = LoadShaderCompiler();
+        wchar_t path[MAX_PATH] = {};
+        if (m)
+            GetModuleFileNameW(m, path, MAX_PATH);
+        std::error_code ec;
+        const std::string v = m ? fmt::format("{} {}", FileVersion(path), u64(fs::file_size(path, ec))) : "none";
+        return Hash64(v.data(), v.size());
+    }();
+    return id;
+}
+
+// `hlsl_hash`: Hash64 of the translator's HLSL (before the Wine rewrite, which the key's tail records)
+u64 ShaderCache::TextKey(u64 hlsl_hash, const char* target) {
+    constexpr u32 kFlags = D3DCOMPILE_OPTIMIZATION_LEVEL1 | D3DCOMPILE_IEEE_STRICTNESS; // (every FXC call's flags)
+    const std::string tail = fmt::format("|{}|{:x}|{:016x}|{}", target, kFlags, CompilerId(), UnderWine() ? "wine" : "");
+    return hlsl_hash * 0x9E3779B97F4A7C15ull ^ Hash64(tail.data(), tail.size());
+}
+
+// The renderer's choice (renderer_d3d11.cpp, compute dispatch): global memory helpers narrowed to the bound windows on
+// AMD GPUs by default, [debug] gmem_narrow / MUA3_GMEM_NARROW overriding.
+bool ShaderCache::NarrowsGmem() {
+    static const bool on = [this] {
+        int mode = core::SysIfAny() ? core::SysIfAny()->Cfg().gmem_narrow : -1;
+        if (const char* e = std::getenv("MUA3_GMEM_NARROW"))
+            mode = std::atoi(e) ? 1 : 0;
+        u32 vendor = 0;
+        ComPtr<IDXGIDevice> dd;
+        ComPtr<IDXGIAdapter> ad;
+        DXGI_ADAPTER_DESC desc{};
+        if (SUCCEEDED(dev_->QueryInterface(IID_PPV_ARGS(&dd))) && SUCCEEDED(dd->GetAdapter(&ad)) && SUCCEEDED(ad->GetDesc(&desc)))
+            vendor = desc.VendorId;
+        return mode == 1 || (mode == -1 && vendor == 0x1002);
+    }();
+    return on;
+}
+
+bool ShaderCache::HasBytecodeFor(u64 hash, shader::Stage stage) const {
+    return pack_dxbc_.count(hash) ||
+           fs::exists(cache_dir_ / fmt::format("{:016x}_{}_v{}.dxbc", hash, StageTarget(stage), kTranslatorVersion));
 }
 
 bool ShaderCache::GetBytecode(const HostShader& s, std::vector<u8>& out) {
@@ -1044,6 +1344,17 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
             LOG_INFO("Shader", "using override {}", ovr.string());
         }
         if (dxbc::CompileHlsl(src, dxbc::Stage::Compute, blob, derr)) {
+            // (#8) Where the renderer narrows the global memory helpers (AMD; the Steam Deck), a kernel that uses them is
+            // dispatched through its narrowed variant: the base's own driver object (the 8-window form, the largest:
+            // 5f7eecfb's took the Deck's shader compiler ~1 GB for nothing) is made only if a dispatch uses the base
+            // itself (GetVariant).
+            if (!s.is_variant && s.info.uses_gmem && NarrowsGmem() && !std::getenv("MUA3_DXBC_VERIFY")) {
+                s.dxbc = std::move(blob);
+                s.direct_dxbc = true;
+                s.created = false;
+                t_path = "cs-direct-deferred";
+                return true;
+            }
             HRESULT hr;
             {
                 std::shared_lock dl(device_mutex_);
@@ -1053,6 +1364,7 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
             }
             if (SUCCEEDED(hr)) {
                 s.direct_dxbc = true;
+                t_path = "cs-direct";
                 if (std::getenv("MUA3_DXBC_VERIFY")) {
                     // Reference build through FXC (out of process, bounded) for the renderer's A/B comparison.
                     ComPtr<ID3D11ComputeShader> mine = s.cs;
@@ -1077,6 +1389,7 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
     std::vector<u8> blob;
     if (!s.no_cache && GetBytecode(s, blob))
         cache_hits++;
+        t_path = "cache";
     // Debug aid: shader_override/<hash>.<vs|ps>.hlsl replaces the translated HLSL (never cached).
     std::string source = UnderWine() ? WithoutIsnan(hlsl) : hlsl;
     const fs::path override_path =
@@ -1090,10 +1403,16 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
     }
     if (blob.empty() && !s.direct_blob.empty()) { // built by the direct backend in Build
         blob = std::move(s.direct_blob);
+        t_path = s.text_reused ? "reused-text" : "direct-first";
         s.direct_blob.clear();
         if (!cached.empty()) {
             common::WriteFile(cached, blob);
-            PackPut(PackDxbc, s.hash, blob);
+            if (s.text_reused) { // (its PackText entry is in the pack already: referred to, not stored again)
+                const u64 k = TextKey(Hash64(hlsl.data(), hlsl.size()), target);
+                PackPut(PackDxbcRef, s.hash, std::span(reinterpret_cast<const u8*>(&k), 8));
+            } else {
+                PackPut(PackDxbc, s.hash, blob);
+            }
         }
     }
     // FXC failed on a vertex / pixel shader (an internal compiler error on some, or a 2-minute timeout): the direct
@@ -1108,6 +1427,7 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
         if (!dxbc::CompileHlsl(source, s.stage == shader::Stage::Vertex ? dxbc::Stage::Vertex : dxbc::Stage::Pixel, b,
                                derr))
             return false;
+        t_path = "direct-fallback";
         LOG_INFO("Shader", "{} {:016x}: FXC failed ({}), built by the direct backend", StageTag(s.stage), s.hash,
                  err.substr(0, 100));
         blob = std::move(b);
@@ -1121,13 +1441,22 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
     // FXC in a child process we can kill: some loop shaders make it spin for many minutes. Each worker keeps one
     // compile server child for as long as there are loop shaders queued, instead of starting mua3.exe (240 MB) for
     // every one; the one-shot child is the fallback.
+    // FXC's bytecode goes into the pack by its HLSL text (TextKey: the next translator version reuses it where the text
+    // did not change), and the program refers to that entry (stored once)
+    auto put_bytecode = [&] {
+        const u64 k = TextKey(Hash64(hlsl.data(), hlsl.size()), target);
+        if (!pack_text_.count(k))
+            PackPut(PackText, k, blob);
+        PackPut(PackDxbcRef, s.hash, std::span(reinterpret_cast<const u8*>(&k), 8));
+    };
     bool served = false;
     if (blob.empty() && out_of_process) {
         if (const int r = FxcServerCompile(source, target, blob, err); r >= 0) {
             served = true;
+            t_path = "fxc-server";
             if (r > 0 && !cached.empty()) {
                 common::WriteFile(cached, blob);
-                PackPut(PackDxbc, s.hash, blob);
+                put_bytecode();
             }
             if (!err.empty() && !direct_fallback())
                 return false;
@@ -1143,7 +1472,7 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
                            out.wstring() + L"\" " + std::wstring(target, target + std::strlen(target));
         STARTUPINFOW si{sizeof(si)};
         PROCESS_INFORMATION pi{};
-        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | ServerPriority(),
                             nullptr, nullptr, &si, &pi)) {
             err = "could not start shader compiler process";
             return false;
@@ -1161,9 +1490,10 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
         if (err.empty()) {
             if (code == 0) {
                 blob = common::ReadFile(out);
-                if (!cached.empty()) {
+                t_path = "fxc-oneshot";
+                if (!cached.empty() && !blob.empty()) {
                     common::WriteFile(cached, blob);
-                    PackPut(PackDxbc, s.hash, blob);
+                    put_bytecode();
                 }
             } else {
                 const auto e = common::ReadFile(out.string() + ".err");
@@ -1188,15 +1518,18 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
                 return false;
         } else {
             blob.assign((const u8*)code->GetBufferPointer(), (const u8*)code->GetBufferPointer() + code->GetBufferSize());
+            t_path = "fxc-inproc";
             if (!cached.empty()) {
                 common::WriteFile(cached, blob);
-                PackPut(PackDxbc, s.hash, blob);
+                put_bytecode();
             }
         }
     }
     if (s.prewarm && s.stage != shader::Stage::Compute) {
-        // Nobody is waiting for it: the driver object (~2.8 MB of driver memory each) is created at first use.
-        s.dxbc = std::move(blob);
+        // Nobody is waiting for it: the driver object (~2.8 MB of driver memory each) is created at first use. Not
+        // resident (by stage, another stage's): built into the pack only, read back at its first use.
+        if (s.resident)
+            s.dxbc = std::move(blob);
         s.created = false;
         return true;
     }
@@ -1217,7 +1550,14 @@ bool ShaderCache::CreateObject(HostShader& s, const std::vector<u8>& blob, std::
         s.dxbc = blob; // kept: input layouts (vertex), recreation after the object was released, ResetDevice
     if (s.key[6]) // a motion-vector variant has them if its signature names VELPREV (cached bytecode included)
         s.velocity = std::search(blob.begin(), blob.end(), std::begin("VELPREV"), std::end("VELPREV") - 1) != blob.end();
-    create_ns += u64((std::chrono::steady_clock::now() - k0).count());
+    const u64 kn = u64((std::chrono::steady_clock::now() - k0).count());
+    create_ns += kn;
+    if (FILE* times = TimesFile()) {
+        std::lock_guard lk(g_times_mutex);
+        std::fprintf(times, "%016llx,%s,%d,0,%zu,0,create,%.2f,%d,0\n", (unsigned long long)s.hash, StageTag(s.stage),
+                     int(s.is_variant), blob.size(), kn / 1e6, int(SUCCEEDED(hr)));
+        std::fflush(times);
+    }
     if (FAILED(hr)) {
         err = fmt::format("Create shader failed {:#x}", u32(hr));
         return false;
@@ -1235,6 +1575,9 @@ void ShaderCache::Realize(HostShader* s) {
     }
     std::string err;
     const auto r0 = std::chrono::steady_clock::now();
+    if (s->dxbc.empty()) // (not resident: from the pack, mapped)
+        GetBytecode(*s, s->dxbc);
+    s->resident = true;
     const bool made = CreateObject(*s, s->dxbc, err);
     realize_ns += u64((std::chrono::steady_clock::now() - r0).count());
     if (!made) {
@@ -1258,6 +1601,8 @@ void ShaderCache::CreateObjectsAhead(std::vector<HostShader*> list) {
         // (the GPU thread may have made it at a draw meanwhile; `creating` keeps the two from both making it)
         if (s->created.load(std::memory_order_acquire) || s->creating.exchange(true, std::memory_order_acq_rel))
             continue;
+        if (s->dxbc.empty()) // (by stage: read back from the pack)
+            GetBytecode(*s, s->dxbc);
         std::string err;
         if (!CreateObject(*s, s->dxbc, err)) {
             LOG_ERROR("Shader", "{} {:016x}: {}", StageTag(s->stage), s->hash, err);
@@ -1475,7 +1820,8 @@ void ShaderCache::DriverRewarm(std::vector<std::pair<size_t, u32>> blobs, size_t
 void ShaderCache::Anticipate() {
     constexpr size_t kPerFrame = 64; // programs looked up per frame (each a GPU memory read of its code)
     for (const u64 va : shader::TakeAnticipated())
-        anticipate_pending_.push_back(va), anticipate_taken_++;
+        if (!on_demand_) // (on demand: compiled when a draw asks, not when the game sets them up)
+            anticipate_pending_.push_back(va), anticipate_taken_++;
     if (frame % 600 == 0 && anticipate_taken_ != anticipate_logged_) {
         anticipate_logged_ = anticipate_taken_;
         LOG_INFO("Shader", "programs set up by the game: {}, looked up {}, {} of them new (compiled ahead), {} to go",
@@ -1506,6 +1852,14 @@ void ShaderCache::Anticipate() {
         const size_t got = G().ReadGpuPartial(va, buf.data(), buf.size());
         if (got < 0x60)
             continue;
+        if (staged_) { // by stage: a program the prewarm knows waits for its stage (or first use); new ones compile
+            const shader::Stage st = type == 1 ? shader::Stage::Vertex : shader::Stage::Fragment;
+            const u64 h = Hash64(buf.data(), shader::ProgramSize(buf.data(), got)) ^ (u64(st) << 60);
+            if (known_files_.count(h) && !prepared_.count(h)) {
+                anticipate_lookups_++;
+                continue;
+            }
+        }
         const u32 before = new_programs;
         anticipating_ = true;
         Get(type == 1 ? shader::Stage::Vertex : shader::Stage::Fragment, buf.data(), got);
@@ -1529,6 +1883,8 @@ HostShader* ShaderCache::Get(shader::Stage stage, const u8* code, size_t size, c
         AppendLine(dump_dir_ / "order.txt", fmt::format("{:016x}\n", hash));
     if (!anticipating_ && !setup_ && session_seen_.insert(hash).second) // (this launch's first uses: the next prewarm)
         AppendLine(dump_dir_ / "session.txt", fmt::format("{:016x}\n", hash));
+    if (!anticipating_ && !setup_)
+        NoteStageUse(hash);
     auto it = shaders_.find(hash);
     if (it != shaders_.end()) {
         HostShader* found = it->second.get();
@@ -1611,6 +1967,7 @@ HostShader* ShaderCache::Queue(shader::Stage stage, u64 hash, const u8* code, si
     s->quiet = anticipating_ && !prewarm;
     s->stage = stage;
     s->hash = hash;
+    s->resident = queue_resident_;
     s->code.assign(code, code + size);
     if (opt) {
         s->opt = *opt;
@@ -1783,6 +2140,17 @@ bool AddMotionVectors(std::string& src, shader::Stage stage) {
 
 } // namespace
 
+// A variant's hash (its cache key): its base's, mixed with the variant fields (as GetVariant normalises them)
+u64 ShaderCache::VariantHash(u64 base, const VariantKey& v) {
+    // (hashed without the velocity field, so every variant keyed before it existed keeps its hash)
+    u64 vh = Hash64(&v, offsetof(VariantKey, velocity));
+    if (v.velocity)
+        vh = ~vh ^ 0x56454C4F43495459ull;
+    if (v.gmem_windows) // (likewise outside the first hash: variants keyed before it keep theirs)
+        vh = (vh ^ (0x474D454D00000000ull | v.gmem_windows)) * 0xBF58476D1CE4E5B9ull;
+    return base ^ (vh * 0x9E3779B97F4A7C15ull);
+}
+
 HostShader* ShaderCache::GetVariant(HostShader* base, const VariantKey& key_in) {
     if (!base || base->state != HostShader::Ready)
         return base;
@@ -1792,15 +2160,12 @@ HostShader* ShaderCache::GetVariant(HostShader* base, const VariantKey& key_in) 
         v.velocity = 0;
     if (base->stage != shader::Stage::Compute || v.gmem_windows >= shader::kGmemWindows)
         v.gmem_windows = 0;
-    if (!(v.attr_uint | v.attr_sint | v.attr_snorm10 | v.tex_uint | v.tex_sint | v.velocity | v.gmem_windows))
+    if (!(v.attr_uint | v.attr_sint | v.attr_snorm10 | v.tex_uint | v.tex_sint | v.velocity | v.gmem_windows)) {
+        if (base->stage == shader::Stage::Compute && !base->created.load(std::memory_order_acquire))
+            Realize(base); // (a kernel whose driver object waited for a dispatch of the base itself: Compile)
         return base;
-    // (hashed without the velocity field, so every variant keyed before it existed keeps its hash)
-    u64 vh = Hash64(&v, offsetof(VariantKey, velocity));
-    if (v.velocity)
-        vh = ~vh ^ 0x56454C4F43495459ull;
-    if (v.gmem_windows) // (likewise outside the first hash: variants keyed before it keep theirs)
-        vh = (vh ^ (0x474D454D00000000ull | v.gmem_windows)) * 0xBF58476D1CE4E5B9ull;
-    const u64 key = base->hash ^ (vh * 0x9E3779B97F4A7C15ull);
+    }
+    const u64 key = VariantHash(base->hash, v);
     auto it = shaders_.find(key);
     if (it != shaders_.end()) {
         HostShader* found = it->second.get();
@@ -1974,6 +2339,34 @@ void ShaderCache::BuildVariantSource(HostShader& s) {
 }
 
 // Small appends (order.txt, variants.txt) from the GPU thread, written by a background thread.
+// stages.txt: which programs each stage has used ("<stage> <hash>"; "-" for boot / title / menus before the first
+// stage), all launches merged: a stage's list is what its loading screen prepares.
+void ShaderCache::LoadStagePrograms() {
+    std::ifstream in(dump_dir_ / "stages.txt");
+    size_t n = 0;
+    for (std::string stage, hex; in >> stage >> hex;) {
+        char* end = nullptr;
+        const u64 h = std::strtoull(hex.c_str(), &end, 16);
+        if (end && *end == 0 && h) {
+            stage_programs_[stage == "-" ? std::string() : stage].insert(h);
+            n++;
+        }
+    }
+    if (n)
+        LOG_INFO("Shader", "stage program lists: {} stages, {} entries", stage_programs_.size(), n);
+}
+
+// GPU thread: a program used (not just set up) under the current stage; new pairs go to stages.txt.
+void ShaderCache::NoteStageUse(u64 hash) {
+    if (const u32 seq = shader::StageSeq(); seq != stage_seq_) {
+        auto [s, name] = shader::CurrentStage();
+        stage_seq_ = s;
+        stage_ = std::move(name);
+    }
+    if (stage_programs_[stage_].insert(hash).second)
+        AppendLine(dump_dir_ / "stages.txt", fmt::format("{} {:016x}\n", stage_.empty() ? "-" : stage_, hash));
+}
+
 void ShaderCache::AppendLine(const fs::path& file, std::string line) {
     struct Appender {
         std::mutex mutex;
@@ -2027,12 +2420,11 @@ void ShaderCache::Prewarm() {
     // The last session's programs in the order it first used them (last_session.txt), then those of all sessions
     // in first-use order (order.txt, appended by Get), then the rest: a cold cache compiles the boot and title
     // shaders and those of the stage the player was last on first.
-    struct Prog {
-        int stage; // StageIndex
-        fs::path path; // empty: in the pack
-    };
-    std::unordered_map<u64, Prog> files;
-    std::unordered_set<u64> opt_files; // <hash>.<vs|ps|cs>.opt in the dump folder
+    using Prog = KnownProg;
+    auto& files = known_files_; // (kept: a stage's preparation queues from it later)
+    auto& opt_files = known_opt_files_;
+    files.clear();
+    opt_files.clear();
     std::vector<u64> order;
     for (int st = 0; st < 3; st++)
         for (const auto& [h, e] : pack_prog_[st])
@@ -2107,78 +2499,80 @@ void ShaderCache::Prewarm() {
             LOG_INFO("Shader", "prewarm: {} program files read in {:.1f} s ({} from the last version's pack)",
                      want.size(), (tick() - r0) / 1e9, carried_prog_.size());
     }
-    for (const u64 hash : order) {
-        const Prog& prog = files[hash];
-        const shader::Stage stage = prog.stage == 0   ? shader::Stage::Vertex
-                                    : prog.stage == 1 ? shader::Stage::Fragment
-                                                      : shader::Stage::Compute;
-        u64 t0 = tick();
-        const bool skip = shaders_.find(hash) != shaders_.end() || (HasFailed(hash) && FailureApplies(stage, hash));
-        t_check += tick() - t0;
-        if (skip)
-            continue;
-        std::vector<u8> code;
-        if (!PackGet(PackKind(PackProgram + prog.stage), hash, code)) {
-            t0 = tick();
-            if (auto c = carried_prog_.find(hash); c != carried_prog_.end())
-                code = std::move(c->second.second);
-            else if (auto r = read_ahead.find(hash); r != read_ahead.end())
-                code = std::move(r->second);
-            else
-                code = common::ReadFile(prog.path);
-            t_read += tick() - t0;
-            if (code.empty())
-                continue;
-            t0 = tick();
-            PackPut(PackKind(PackProgram + prog.stage), hash, code); // folded in for the next launch
-            t_put += tick() - t0;
-        }
-        t0 = tick();
-        if (stage == shader::Stage::Compute) { // needs the launch options recorded next to it
-            std::vector<u8> o;
-            if (!PackGet(PackOpt, hash, o)) {
-                if (auto c = carried_opt_.find(hash); c != carried_opt_.end())
-                    o = std::move(c->second);
-                else if (opt_files.count(hash))
-                    o = common::ReadFile(dump_dir_ / fmt::format("{:016x}.cs.opt", hash));
-                if (o.size() >= 16)
-                    PackPut(PackOpt, hash, o);
-            }
-            if (o.size() < 16) {
-                t_opt += tick() - t0;
-                continue;
-            }
-            shader::TranslateOptions opt;
-            u32 shape[4];
-            std::memcpy(shape, o.data(), 16);
-            opt.block[0] = shape[0], opt.block[1] = shape[1], opt.block[2] = shape[2], opt.shared_bytes = shape[3];
-            opt.cbuf1 = o.size() > 16 ? o.data() + 16 : nullptr; // copied by Queue
-            opt.cbuf1_size = u32(o.size() - 16);
-            t_opt += tick() - t0;
-            t0 = tick();
-            Queue(shader::Stage::Compute, hash, code.data(), code.size(), &opt, true);
-            t_queue += tick() - t0;
-        } else {
-            // a vertex / pixel program with a BRX: its constant buffer 1, recorded at the draw that first used it
-            std::vector<u8> o;
-            if (!PackGet(PackOpt, hash, o)) {
-                if (auto c = carried_opt_.find(hash); c != carried_opt_.end())
-                    o = std::move(c->second);
-                else if (opt_files.count(hash))
-                    o = common::ReadFile(dump_dir_ / fmt::format("{:016x}.{}.opt", hash, prog.stage == 0 ? "vs" : "ps"));
-                if (o.size() > 16)
-                    PackPut(PackOpt, hash, o);
-            }
-            shader::TranslateOptions opt;
-            opt.cbuf1 = o.size() > 16 ? o.data() + 16 : nullptr; // copied by Queue
-            opt.cbuf1_size = o.size() > 16 ? u32(o.size() - 16) : 0;
-            t_opt += tick() - t0;
-            t0 = tick();
-            Queue(stage, hash, code.data(), code.size(), opt.cbuf1 ? &opt : nullptr, true);
-            t_queue += tick() - t0;
-        }
-        n++;
+    // On demand: nothing compiled ahead (programs carried from an older pack are still folded into this one). With stage
+    // lists: staged as below, but only what the pack already has (QueueKnown): boot's set now, each stage's on its
+    // loading screen, their driver objects made there too (objects ahead), so a Steam Deck's DXVK / ACO compile on the
+    // loading screen, not at first draw in play. Without lists: nothing ahead.
+    if (on_demand_ && (setup_ || std::getenv("MUA3_FULL_PREWARM") || stage_programs_.size() < 2)) {
+        staged_ = false;
+        u32 folded = 0;
+        for (const u64 hash : order)
+            folded += !carried_prog_.empty() && QueueKnown(hash, false, &read_ahead);
+        prewarm_variants_.clear();
+        deferred_variants_.clear();
+        prewarm_reported_ = false;
+        prewarm_total = 0;
+        carried_prog_ = {};
+        carried_opt_ = {};
+        LOG_INFO("Shader", "prewarm: none, shader compiling on demand ({} known programs compile at their first use{})",
+                 order.size(), folded ? fmt::format(", {} carried into the pack", folded) : std::string());
+        return;
     }
+    // Per stage: boot prepares the boot / title / menu programs ("" in stages.txt) and those at least half the stages
+    // use; each stage's own when it loads (Tick: PrepareStage); the rest at their first use.
+    staged_ = false;
+    auto& boot_set = boot_set_;
+    boot_set.clear();
+    if (!setup_ && !std::getenv("MUA3_FULL_PREWARM") && stage_programs_.size() >= 2) { // (the setup builds them all)
+        staged_ = true;
+        std::unordered_map<u64, u32> uses;
+        u32 stages = 0;
+        for (const auto& [name, set] : stage_programs_) {
+            if (name.empty())
+                continue;
+            stages++;
+            for (const u64 h : set)
+                uses[h]++;
+        }
+        if (auto it = stage_programs_.find(""); it != stage_programs_.end())
+            boot_set = it->second;
+        for (const auto& [h, k] : uses)
+            if (stages >= 3 && k * 2 >= stages)
+                boot_set.insert(h);
+    }
+    u32 folded = 0, background = 0;
+    std::vector<u64> later; // (by stage: not resident now)
+    for (const u64 hash : order) {
+        if (staged_ && !boot_set.count(hash)) {
+            later.push_back(hash);
+            continue;
+        }
+        const u64 t0 = tick();
+        if (QueueKnown(hash, true, &read_ahead))
+            n++;
+        t_queue += tick() - t0;
+    }
+    // By stage, every other program: already compiled (bytecode in the pack): nothing now, read back from the pack
+    // when its stage loads or it is first used. Not compiled yet (a cold cache): compiled now in the background, into
+    // the pack only, after the resident ones (its bytecode is not kept).
+    for (const u64 hash : later) {
+        auto f = known_files_.find(hash);
+        const shader::Stage st = f == known_files_.end() || f->second.stage == 0 ? shader::Stage::Vertex
+                                 : f->second.stage == 1                         ? shader::Stage::Fragment
+                                                                                : shader::Stage::Compute;
+        if (st != shader::Stage::Compute && !HasBytecodeFor(hash, st) && !on_demand_) { // (on demand: never compiled ahead)
+            background += QueueKnown(hash, true, &read_ahead, false);
+            continue;
+        }
+        folded += !carried_prog_.empty() && QueueKnown(hash, false, &read_ahead);
+    }
+    n += background;
+    if (staged_)
+        LOG_INFO("Shader", "prewarm by stage: {} programs resident now (boot, title, menus and shared), {} compiled into "
+                 "the pack in the background, {} others with their stage ({} stage lists){}", n - background, background,
+                 later.size() - background, stage_programs_.size() - (stage_programs_.count("") ? 1 : 0),
+                 folded ? fmt::format(", {} carried into the pack", folded) : std::string());
+    (void)t_check, (void)t_read, (void)t_put, (void)t_opt;
     // (motion-vector variants: their own list, only while DLSS is on)
     for (const char* list : {"variants.txt", "variants_vel.txt"}) {
         const bool vel = list[8] == '_';
@@ -2196,6 +2590,13 @@ void ShaderCache::Prewarm() {
                 prewarm_variants_.emplace_back(base, v);
         }
     }
+    if (staged_) // (a variant waits for its base's stage)
+        std::erase_if(prewarm_variants_, [&](const std::pair<u64, VariantKey>& pv) {
+            if (prepared_.count(pv.first))
+                return false;
+            deferred_variants_.push_back(pv);
+            return true;
+        });
     prewarm_reported_ = false;
     prewarm_total = u32(n + prewarm_variants_.size());
     carried_prog_ = {};
@@ -2206,7 +2607,131 @@ void ShaderCache::Prewarm() {
              t_read / 1e9, t_put / 1e9, t_opt / 1e9, t_queue / 1e9);
 }
 
+bool ShaderCache::QueueKnown(u64 hash, bool queue, std::unordered_map<u64, std::vector<u8>>* read_ahead, bool resident) {
+    auto f = known_files_.find(hash);
+    if (f == known_files_.end())
+        return false;
+    const KnownProg& prog = f->second;
+    const shader::Stage stage = prog.stage == 0   ? shader::Stage::Vertex
+                                : prog.stage == 1 ? shader::Stage::Fragment
+                                                  : shader::Stage::Compute;
+    if (queue && (shaders_.find(hash) != shaders_.end() || (HasFailed(hash) && FailureApplies(stage, hash))))
+        return false;
+    // on demand: only what the pack has (loaded, its driver object made ahead), nothing compiled (compute kernels: the
+    // direct backend, milliseconds, are built from their program)
+    if (queue && on_demand_ && stage != shader::Stage::Compute && !HasBytecodeFor(hash, stage))
+        return false;
+    std::vector<u8> code;
+    if (!PackGet(PackKind(PackProgram + prog.stage), hash, code)) {
+        if (auto c = carried_prog_.find(hash); c != carried_prog_.end())
+            code = std::move(c->second.second);
+        else if (read_ahead)
+            if (auto r = read_ahead->find(hash); r != read_ahead->end())
+                code = std::move(r->second);
+        if (code.empty() && !prog.path.empty())
+            code = common::ReadFile(prog.path);
+        if (code.empty())
+            return false;
+        PackPut(PackKind(PackProgram + prog.stage), hash, code); // folded in for the next launch
+    }
+    // launch options: compute shapes, and a vertex / pixel program's constant buffer 1 (BRX), recorded at first use
+    std::vector<u8> o;
+    if (!PackGet(PackOpt, hash, o)) {
+        if (auto c = carried_opt_.find(hash); c != carried_opt_.end())
+            o = std::move(c->second);
+        else if (known_opt_files_.count(hash))
+            o = common::ReadFile(dump_dir_ / fmt::format("{:016x}.{}.opt", hash, prog.stage == 0 ? "vs" : prog.stage == 1 ? "ps" : "cs"));
+        if (o.size() >= (stage == shader::Stage::Compute ? 16u : 17u))
+            PackPut(PackOpt, hash, o);
+    }
+    if (!queue)
+        return true;
+    if (stage == shader::Stage::Compute && o.size() < 16) // (needs the launch options recorded next to it)
+        return false;
+    if (resident)
+        prepared_.insert(hash);
+    queue_resident_ = resident;
+    shader::TranslateOptions opt;
+    if (stage == shader::Stage::Compute) {
+        u32 shape[4];
+        std::memcpy(shape, o.data(), 16);
+        opt.block[0] = shape[0], opt.block[1] = shape[1], opt.block[2] = shape[2], opt.shared_bytes = shape[3];
+        opt.cbuf1 = o.size() > 16 ? o.data() + 16 : nullptr; // copied by Queue
+        opt.cbuf1_size = u32(o.size() - 16);
+        Queue(shader::Stage::Compute, hash, code.data(), code.size(), &opt, true);
+    } else {
+        opt.cbuf1 = o.size() > 16 ? o.data() + 16 : nullptr; // copied by Queue
+        opt.cbuf1_size = o.size() > 16 ? u32(o.size() - 16) : 0;
+        Queue(stage, hash, code.data(), code.size(), opt.cbuf1 ? &opt : nullptr, true);
+    }
+    queue_resident_ = true;
+    return true;
+}
+
+// GPU thread (Tick), at a stage load: the stage's programs not prepared yet go to the compile workers (the loading
+// screen's "Compiling shaders" counter counts them), and their integer variants follow their bases.
+void ShaderCache::PrepareStage(const std::string& stage) {
+    auto it = stage_programs_.find(stage);
+    u32 n = 0;
+    if (it != stage_programs_.end())
+        for (const u64 hash : it->second) {
+            if (prepared_.count(hash))
+                continue;
+            if (shaders_.count(hash)) // (compiled in the background, not resident: its objects are made ahead below)
+                prepared_.insert(hash);
+            else if (QueueKnown(hash, true, nullptr))
+                n++;
+        }
+    // The previous stage's shaders (not boot / shared, not on this stage's list): driver objects released, bytecode
+    // dropped (it stays in the pack; a first use reads it back). Compute kernels stay (few, and their dispatches wait).
+    u32 evicted = 0;
+    auto kept = [&](u64 h) { return boot_set_.count(h) || (it != stage_programs_.end() && it->second.count(h)); };
+    for (auto& [hash, sp] : shaders_) {
+        HostShader& s = *sp;
+        const u64 base = s.is_variant && s.base ? s.base->hash : s.hash;
+        if (s.stage == shader::Stage::Compute || s.state != HostShader::Ready || !s.ok || s.no_cache || kept(base))
+            continue;
+        if (s.created.load(std::memory_order_acquire)) {
+            if (s.vs || s.ps)
+                live_objects--;
+            s.vs.Reset();
+            s.ps.Reset();
+            s.created.store(false, std::memory_order_release);
+        } else if (s.creating.exchange(true, std::memory_order_acq_rel)) {
+            continue; // (CreateObjectsAhead is making it right now)
+        }
+        prepared_.erase(hash);
+        if (!s.dxbc.empty() && HasBytecode(s)) {
+            s.dxbc.clear();
+            s.dxbc.shrink_to_fit();
+        }
+        s.resident = false;
+        s.creating.store(false, std::memory_order_release);
+        evicted++;
+    }
+    evicted_ += evicted;
+    for (const u64 hash : boot_set_)
+        prepared_.insert(hash);
+    u32 v = 0;
+    std::erase_if(deferred_variants_, [&](const std::pair<u64, VariantKey>& pv) {
+        if (!prepared_.count(pv.first))
+            return false;
+        prewarm_variants_.push_back(pv);
+        v++;
+        return true;
+    });
+    prewarm_total += n + v;
+    prewarm_reported_ = false; // (objects ahead for this stage)
+    LOG_INFO("Shader", "stage {}: {} programs and {} variants to prepare ({} on its list), {} shaders of other stages "
+             "released", stage.empty() ? "(none)" : stage, n, v, it == stage_programs_.end() ? 0 : it->second.size(), evicted);
+}
+
 void ShaderCache::Tick() {
+    if (staged_) // a stage loading: prepare its programs (on its loading screen)
+        if (const u32 seq = shader::StageSeq(); seq != prepared_seq_) {
+            prepared_seq_ = seq;
+            PrepareStage(shader::CurrentStage().second);
+        }
     if (rescan_.exchange(false)) // new programs in the manifest (first-launch harvest)
         Prewarm();
     const u32 now = ++frame;
@@ -2231,9 +2756,17 @@ void ShaderCache::Tick() {
         }
         released += n;
         live_objects -= n;
-        if (now % 6000 == 0 || n)
-            LOG_INFO("Shader", "shader objects: {} live, {} created by draws so far, {} ahead, {} released as unused",
-                     live_objects.load(), realized.load(), created_ahead.load(), released);
+        if (now % 6000 == 0 || n) {
+            size_t held = 0, resident = 0;
+            for (auto& [hash, sp] : shaders_) {
+                held += sp->dxbc.size();
+                resident += sp->resident.load(std::memory_order_relaxed);
+            }
+            LOG_INFO("Shader", "shader objects: {} live, {} created by draws so far, {} ahead, {} released as unused; "
+                     "{} shaders, {} resident, {:.1f} MB of bytecode held, {} released at stage changes",
+                     live_objects.load(), realized.load(), created_ahead.load(), released, shaders_.size(), resident,
+                     held / 1048576.0, evicted_);
+        }
     }
     if (prewarm_reported_)
         return;
@@ -2245,6 +2778,11 @@ void ShaderCache::Tick() {
         HostShader* base = it->second.get();
         if (base->state == HostShader::Pending)
             return false;
+        // on demand: a vertex / pixel variant only from the pack (no FXC ahead); compute variants are the direct
+        // backend's milliseconds, and making them here puts the driver's compile of them on the loading screen
+        if (on_demand_ && base->stage != shader::Stage::Compute &&
+            !HasBytecodeFor(VariantHash(pv.first, pv.second), base->stage))
+            return true;
         GetVariant(base, pv.second); // no-op for failed bases
         return true;
     });
@@ -2253,19 +2791,24 @@ void ShaderCache::Tick() {
         prewarm_reported_ = true;
         const double s = double(prewarm_end_ns.load() - prewarm_start_.time_since_epoch().count()) / 1e9;
         LOG_INFO("Shader", "prewarm complete: {} shaders ready after {:.1f} s ({} failed); {} from the bytecode cache, "
-                           "{} skipped translation; translation {:.1f} s, compilation {:.1f} s (driver shader creation "
+                           "{} by unchanged HLSL text, {} skipped translation; translation {:.1f} s, compilation {:.1f} s (driver shader creation "
                            "{:.1f} s) of worker time",
-                 shaders_.size(), s, failures.load(), cache_hits.load(), info_hits.load(), translate_ns / 1e9,
+                 shaders_.size(), s, failures.load(), cache_hits.load(), text_hits.load(), info_hits.load(), translate_ns / 1e9,
                  compile_ns / 1e9, create_ns / 1e9);
         // the shaders earlier sessions drew (order.txt, in first-use order) and their integer variants
         // (variants.txt): driver objects made now, off the GPU thread, at most kAheadObjects (~200 MB of driver
         // memory; older caches list every program in order.txt)
+        // (by stage: again after each stage's preparation, for its programs)
+        if (ahead_.joinable() && ahead_done_.load(std::memory_order_acquire))
+            ahead_.join();
         if (!setup_ && !ahead_.joinable() && !std::getenv("MUA3_NO_OBJECTS_AHEAD")) {
             constexpr size_t kAheadObjects = 1024;
             std::vector<HostShader*> list;
-            auto take = [&](HostShader& s) {
+            auto take = [&](HostShader& s) { // (by stage: only what boot and the stages so far prepared)
                 if (list.size() < kAheadObjects && s.stage != shader::Stage::Compute &&
-                    s.state == HostShader::Ready && s.ok && !s.created && !s.dxbc.empty())
+                    (!staged_ || prepared_.count(s.is_variant && s.base ? s.base->hash : s.hash)) &&
+                    s.state == HostShader::Ready && s.ok && !s.created &&
+                    (!s.dxbc.empty() || (staged_ && HasBytecode(s))))
                     list.push_back(&s);
             };
             for (auto& [hash, sp] : shaders_)
@@ -2274,8 +2817,16 @@ void ShaderCache::Tick() {
             for (const u64 hash : drawn_order_)
                 if (auto it = shaders_.find(hash); it != shaders_.end())
                     take(*it->second);
+            if (staged_)
+                for (const u64 hash : prepared_)
+                    if (auto it = shaders_.find(hash); it != shaders_.end())
+                        take(*it->second);
             drawn_order_ = {};
-            ahead_ = std::thread([this, list = std::move(list)]() mutable { CreateObjectsAhead(std::move(list)); });
+            ahead_done_ = false;
+            ahead_ = std::thread([this, list = std::move(list)]() mutable {
+                CreateObjectsAhead(std::move(list));
+                ahead_done_.store(true, std::memory_order_release);
+            });
         }
     }
 }
@@ -2286,9 +2837,13 @@ namespace gpu {
 
 int BuildShadersAhead(const fs::path& game_dir) {
     const auto t0 = std::chrono::steady_clock::now();
+    // A log file of its own (under Proton, stdout does not reach the caller through Steam's wrapper): the progress
+    // lines below and the shader cache's own lines (prewarm complete, direct-backend fallbacks, failures).
+    common::SetLogFile("build_shaders.log");
     auto say = [](const std::string& s) {
         std::fputs((s + "\n").c_str(), stdout);
         std::fflush(stdout);
+        LOG_INFO("Setup", "{}", s);
     };
     const fs::path dump = "shader_dump";
     std::error_code ec;
@@ -2424,10 +2979,26 @@ int BuildShadersAhead(const fs::path& game_dir) {
         unsigned cpus = GetProcessAffinityMask(GetCurrentProcess(), &mask, &sys) ? unsigned(std::popcount(u64(mask))) : 0;
         if (!cpus)
             cpus = std::max(2u, std::thread::hardware_concurrency());
-        ShaderCache& cache = *new ShaderCache(dev.Get(), cpus);
+        // Memory, not cores, limits it: each worker pair can have FXC on a loop shader at once (one compile server
+        // child each, ~1 GB at the worst). Under Wine (a Steam Deck: 8 threads, ~12 GB for everything) 8 pairs reached
+        // 11.7 GB: at most 3 there, and elsewhere at most one pair per 2 GB above the first 4. MUA3_SHADER_WORKERS
+        // overrides.
+        unsigned workers = cpus;
+        MEMORYSTATUSEX ms{sizeof(ms)};
+        if (GlobalMemoryStatusEx(&ms)) {
+            const u64 gb = ms.ullTotalPhys >> 30;
+            workers = std::min<unsigned>(workers, gb > 6 ? unsigned((gb - 4) / 2) : 1u);
+        }
+        if (UnderWine())
+            workers = std::min(workers, 3u);
+        if (const char* e = std::getenv("MUA3_SHADER_WORKERS"); e && std::atoi(e) > 0)
+            workers = unsigned(std::min(std::atoi(e), 32));
+        workers = std::max(workers, 1u);
+        ShaderCache& cache = *new ShaderCache(dev.Get(), workers);
         cache.Prewarm();
         total = cache.prewarm_total;
-        say(fmt::format("Compiling {} shaders on {} CPUs...", total, cpus));
+        say(fmt::format("Compiling {} shaders with {} workers ({} CPUs{})...", total, workers, cpus,
+                        UnderWine() ? ", Wine" : ""));
         auto last = std::chrono::steady_clock::now();
         while (!cache.PrewarmDone()) {
             cache.Tick();

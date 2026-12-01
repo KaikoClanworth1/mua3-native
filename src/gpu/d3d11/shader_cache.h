@@ -52,10 +52,15 @@ struct HostShader {
     // not tried yet, or it could not build this one and FXC does).
     bool direct_tried = false;
     std::vector<u8> direct_blob;
+    u32 translate_us = 0;     // MUA3_SHADER_TIMES: its translation
+    bool text_reused = false; // direct_blob is FXC's bytecode of the same HLSL text from the pack (PackText), not a direct build
     // Vertex / pixel program with a BRX, built without its constant buffer 1 (no jump table): failed for now, rebuilt
     // when a draw asks for it with the stage's constant buffer 1.
     bool needs_c1 = false;
     bool c1_differs = false; // a later lookup brought a different constant buffer 1 (warned once)
+    // By stage: false while the shader is outside boot / common / the current stage. Its bytecode then stays in the
+    // pack (dxbc empty) and its driver objects are released; first use reads it back (Realize).
+    std::atomic<bool> resident{true};
     shader::TranslateOptions opt; // compute: workgroup shape and shared memory from the launch
     std::vector<u8> cbuf1;        // compute: constant buffer 1 at first launch (opt.cbuf1 points here)
     std::vector<u8> code; // guest program (kept until compiled)
@@ -107,6 +112,7 @@ public:
         u32 gmem_windows = 0;
     };
     HostShader* GetVariant(HostShader* base, const VariantKey& v);
+    static u64 VariantHash(u64 base, const VariantKey& v); // a variant's cache key
     // Queues every vertex/pixel program seen in earlier runs (shader_dump/*.bin) and, once their bases are built,
     // the integer variants recorded in shader_dump/variants.txt, so gameplay finds them compiled. Call before the
     // GPU thread starts; Tick() (GPU thread, once per frame) creates the variants and reports completion.
@@ -123,7 +129,7 @@ public:
     std::atomic<u32> failures{0};
     std::atomic<u32> pending{0};
     std::atomic<u32> prewarm_total{0}; // shaders Prewarm queued this launch (progress UI: pending of these)
-    std::atomic<u64> translate_ns{0}, compile_ns{0}, create_ns{0}, cache_hits{0}, info_hits{0}; // where the time went
+    std::atomic<u64> translate_ns{0}, compile_ns{0}, create_ns{0}, cache_hits{0}, info_hits{0}, text_hits{0}; // where the time went
     std::atomic<u64> slow_ns{0}, slow_max_ns{0}; // out-of-process FXC builds (loop shaders): worker time, longest one
     std::atomic<u32> slow_built{0};
     // Waits up to `budget` for `s` to leave Pending. Shaders the game asks for go to the front of the queue and,
@@ -166,7 +172,11 @@ private:
     // fallback (and are folded into the pack when hit).
     // PackProgram + stage index: the guest program (what shader_dump/<hash>.<vs|ps|cs>.bin holds); PackOpt: a
     // compute program's launch options (.cs.opt).
-    enum PackKind : u8 { PackDxbc = 1, PackInfo = 2, PackFail = 3, PackProgram = 4, PackOpt = 7 };
+    // PackText: FXC bytecode by TextKey (HLSL text, target, compiler), the same in every translator version: carried
+    // over at an update, so only programs whose HLSL changed compile again.
+    // PackDxbcRef: a program's bytecode as the TextKey of its PackText entry (8 bytes; the bytecode is stored once).
+    enum PackKind : u8 { PackDxbc = 1, PackInfo = 2, PackFail = 3, PackProgram = 4, PackOpt = 7, PackText = 8, PackDxbcRef = 9 };
+    static u64 TextKey(u64 hlsl_hash, const char* target);
     static int StageIndex(shader::Stage s) { return s == shader::Stage::Vertex ? 0 : s == shader::Stage::Compute ? 2 : 1; }
     void OpenPack();
     // A new translator version starts with an empty pack: the guest programs and their options (the same in every
@@ -175,6 +185,7 @@ private:
     void CarryPrograms();
     std::unordered_map<u64, std::pair<int, std::vector<u8>>> carried_prog_; // hash -> stage index, program
     std::unordered_map<u64, std::vector<u8>> carried_opt_;
+    u32 carried_text_ = 0; // PackText entries copied from the old pack
     bool PackGet(PackKind kind, u64 hash, std::vector<u8>& out) const;
     void PackPut(PackKind kind, u64 hash, std::span<const u8> data);
     bool HasBytecode(const HostShader& s) const;
@@ -199,6 +210,14 @@ private:
     std::condition_variable cv_;
     std::unordered_set<u64> ordered_; // programs already listed in order.txt (first-use order for Prewarm)
     std::unordered_set<u64> session_seen_; // programs used this launch (session.txt; GPU thread)
+    // Programs each stage (STAGE/<folder>, "" = boot / title / menus before the first stage) has used, all launches
+    // merged (stages.txt: "<stage> <hash>" per line; GPU thread). The current stage, kept in step with
+    // gpu::shader::StageSeq().
+    std::unordered_map<std::string, std::unordered_set<u64>> stage_programs_;
+    u32 stage_seq_ = ~0u;
+    std::string stage_;
+    void LoadStagePrograms();
+    void NoteStageUse(u64 hash);
     std::vector<u64> drawn_order_;     // order.txt as read by Prewarm (CreateObjectsAhead's list)
     struct PackEntry {
         size_t offset = 0;
@@ -208,7 +227,8 @@ private:
     void* pack_map_ = nullptr;  // HANDLE
     const u8* pack_ = nullptr;
     size_t pack_size_ = 0;
-    std::unordered_map<u64, PackEntry> pack_dxbc_, pack_info_, pack_prog_[3], pack_opt_;
+    std::unordered_map<u64, PackEntry> pack_dxbc_, pack_info_, pack_prog_[3], pack_opt_, pack_text_;
+    std::pair<size_t, size_t> MapPack(); // maps the pack file, indexes its entries: {end of the last entry, entries}
     std::unordered_set<u64> pack_fail_;
     mutable std::mutex pack_mutex_; // appends (and the fail set, which grows at runtime)
     FILE* pack_out_ = nullptr;
@@ -225,6 +245,29 @@ private:
     HostShader* Queue(shader::Stage stage, u64 hash, const u8* code, size_t size, const shader::TranslateOptions* opt,
                       bool prewarm, bool persist = false);
     std::vector<std::pair<u64, VariantKey>> prewarm_variants_; // waiting for their base shader
+    // Per-stage preparation (stages.txt): boot prepares the boot / title / menu programs and those most stages share;
+    // each stage's own programs are prepared when it loads (its loading screen), the rest at their first use. Off
+    // (everything at boot, as before) while no stage lists exist yet, or with MUA3_FULL_PREWARM=1.
+    struct KnownProg {
+        int stage = 0; // StageIndex
+        fs::path path; // empty: in the pack
+    };
+    std::unordered_map<u64, KnownProg> known_files_; // every program the prewarm knows of
+    std::unordered_set<u64> known_opt_files_;        // <hash>.<vs|ps|cs>.opt in the dump folder
+    std::vector<std::pair<u64, VariantKey>> deferred_variants_; // integer variants of programs not prepared yet
+    bool staged_ = false;
+    u32 prepared_seq_ = ~0u; // gpu::shader::StageSeq() last prepared
+    std::unordered_set<u64> prepared_; // programs queued by the prewarm or a stage preparation
+    // Queues a known program (queue) or only folds it into the pack (programs and launch options carried over from
+    // an older version's pack); false when there is nothing to queue.
+    bool QueueKnown(u64 hash, bool queue, std::unordered_map<u64, std::vector<u8>>* read_ahead, bool resident = true);
+    void PrepareStage(const std::string& stage);
+    std::unordered_set<u64> boot_set_;  // boot / title / menus and what most stages share: always resident
+    bool on_demand_ = false;            // shader compiling on demand: no prewarm, no anticipation, no background workers
+    bool queue_resident_ = true;        // Queue: the new shader's `resident`
+    bool HasBytecodeFor(u64 hash, shader::Stage stage) const; // in the pack or its cache file
+    bool NarrowsGmem(); // the renderer narrows compute global memory helpers (AMD by default): base kernels wait (Compile)
+    u32 evicted_ = 0;                   // shaders made non-resident at stage changes (log)
     std::chrono::steady_clock::time_point prewarm_start_;
     std::atomic<bool> prewarm_reported_{true};
     std::atomic<s64> prewarm_end_ns{0}; // when the last queued shader finished (the report waits for a Present)
@@ -247,6 +290,7 @@ private:
     void CreateObjectsAhead(std::vector<HostShader*> list);
     std::thread ahead_;
     std::atomic<bool> ahead_stop_{false};
+    std::atomic<bool> ahead_done_{false}; // CreateObjectsAhead returned (Tick may start another, by stage)
     std::deque<u64> anticipate_pending_;           // program addresses not looked up yet
     std::unordered_map<u64, u64> anticipate_seen_; // address -> hash of the header last looked up there
     u64 anticipate_taken_ = 0, anticipate_lookups_ = 0, anticipate_new_ = 0, anticipate_logged_ = 0;
