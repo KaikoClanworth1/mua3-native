@@ -252,9 +252,8 @@ def import_stage(context, entry, romfs, settings):
     root = bpy.data.collections.new(entry.name.split('  (')[0] + ' (%s)' % st)
     context.scene.collection.children.link(root)
     root['mua3_stage'] = st
-    labels = {'terrain': 'Terrain', 'geometry': 'Geometry', 'collision': 'Collision', 'breakables': 'Breakables', 'gadgets': 'Gadgets',
-              'props': 'Other objects'}
-    groups = {k: _group_collection(root, st, k, l) for k, l in labels.items()}
+    labels = {'terrain': 'Terrain', 'geometry': 'Geometry', 'collision': 'Collision', 'breakables': 'Breakables',
+              'gadgets': 'Gadgets', 'props': 'Other objects'}
     want = {k: getattr(settings, 'map_' + k, True) for k in labels}
     count = 0
     lib_coll = bpy.data.collections.new('%s library' % st)     # mesh data holders (not in the scene)
@@ -276,10 +275,27 @@ def import_stage(context, entry, romfs, settings):
             with open(base + '.pld', 'rb') as f:
                 recs = stage.placements(f.read())
         assign = stage.assign_models(recs, names)
-        exact = True
         by_model = {}
         for rec, mi in assign:
             by_model.setdefault(mi, []).append(rec)
+        zone_names = _zone_names(st, [r for r, _ in assign])
+        area_coll = None
+        zone_colls = {}
+
+        def zone_coll(zone):
+            nonlocal area_coll
+            if area_coll is None:
+                area_coll = bpy.data.collections.new('%s area %02d' % (st, a))
+                area_coll['mua3_area'] = a
+                root.children.link(area_coll)
+            c = zone_colls.get(zone)
+            if c is None:
+                c = bpy.data.collections.new('%s area %02d %s' % (st, a, zone_names.get(zone, 'zone %d' % zone)))
+                c['mua3_area'] = a
+                c['mua3_zone'] = zone
+                area_coll.children.link(c)
+                zone_colls[zone] = c
+            return c
         for mi, e in enumerate(ents):
             if not e:
                 continue
@@ -295,34 +311,51 @@ def import_stage(context, entry, romfs, settings):
             protos = _build_model_objects('%s_%02d_%s' % (st, a, name), g, bank, bank_name, lib_coll, mat_cache)
             if not protos:
                 continue
-            area_coll = None
-            for c in groups[grp].children:
-                if c.get('mua3_area') == a:
-                    area_coll = c
-            if area_coll is None:
-                area_coll = bpy.data.collections.new('%s area %02d %s' % (st, a, labels[grp].lower()))
-                area_coll['mua3_area'] = a
-                groups[grp].children.link(area_coll)
-            insts = by_model.get(mi) or [None]
-            for rec in insts:
+            if not zone_colls:
+                for z in sorted(zone_names):        # zones in their game order
+                    zone_coll(z)
+            for rec in (by_model.get(mi) or [None]):
+                zone = stage.zone_of(rec) if rec is not None else 0
+                coll = zone_coll(zone)
                 for p in protos:
                     o = p.copy()          # linked duplicate: shares the mesh
                     o.matrix_world = _record_matrix(rec) if rec is not None else Matrix.Identity(4)
                     o['mua3_model'] = name
                     o['mua3_area'] = a
+                    o['mua3_zone'] = zone
+                    o['mua3_group'] = grp
                     if rec is not None:
                         o['mua3_instance'] = rec.id
-                    area_coll.objects.link(o)
+                    coll.objects.link(o)
                     count += 1
             for p in protos:
                 lib_coll.objects.unlink(p)
                 bpy.data.objects.remove(p)
     if want.get('terrain'):
-        count += _terrain_objects(sdir, st, groups['terrain'], settings.map_textures)
+        count += _terrain_objects(sdir, st, _group_collection(root, st, 'terrain', 'Terrain'), settings.map_textures)
     if want.get('collision'):
-        count += _collision_objects(sdir, st, groups['collision'])
-    for k, c in groups.items():
-        if not c.objects and not c.children:
+        count += _collision_objects(sdir, st, _group_collection(root, st, 'collision', 'Collision'))
+    for c in list(root.children):
+        if not c.all_objects:
             bpy.data.collections.remove(c)
     bpy.data.collections.remove(lib_coll)
     return count
+
+
+def _zone_names(st, recs):
+    """{zone: label} - each zone named after the room most of its objects belong to (from the model names, e.g.
+    st01-hangar-wall-01 -> hangar); zone 0 holds pieces shared by several rooms."""
+    import collections
+    words = collections.defaultdict(collections.Counter)
+    for r in recs:
+        parts = [p for p in r.name.split('-') if p]
+        if len(parts) >= 2:
+            words[stage.zone_of(r)][parts[1]] += 1
+    seen_in = collections.Counter(w for c in words.values() for w in c)     # how many zones use a word
+    out = {}
+    for z, c in words.items():
+        # the word most typical of this zone: frequent here, rare in the area's other zones
+        top = max(c, key=lambda w: c[w] / seen_in[w] ** 2) if c else ''
+        out[z] = ('zone %d (%s)' % (z, top)) if z else 'zone 0 (shared)'
+    out.setdefault(0, 'zone 0 (shared)')
+    return out

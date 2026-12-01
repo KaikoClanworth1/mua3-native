@@ -87,3 +87,9 @@ def assign_models(recs, names):
     """[(record, model index)] for the records whose model name is in the library ({index: name})."""
     by_name = {n: i for i, n in names.items()}
     return [(r, by_name[r.name]) for r in recs if r.name in by_name]
+
+
+def zone_of(rec):
+    """The zone (room) a placement belongs to: the game shows or hides a stage area's zones depending on where the
+    player is. High byte of the record's field 18; 0 = shared by several zones."""
+    return rec.raw[18] >> 24

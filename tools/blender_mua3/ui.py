@@ -153,7 +153,7 @@ class MUA3_PT_main(bpy.types.Panel):
         box.prop(s, 'map_areas')
         sel = wm.mua3_stages[wm.mua3_stages_index].name if 0 <= wm.mua3_stages_index < len(wm.mua3_stages) else '-'
         lay.operator('mua3.import_map', icon='IMPORT', text='Import  %s' % sel)
-        if any(c.get('mua3_group') for c in bpy.data.collections):
+        if any(c.get('mua3_stage') for c in bpy.data.collections):
             box = lay.box()
             box.label(text='Show / hide in the scene:')
             row = box.row(align=True)

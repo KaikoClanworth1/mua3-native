@@ -264,13 +264,19 @@ class MUA3_OT_toggle_group(bpy.types.Operator):
 
     def execute(self, context):
         hide = None
-        for c in bpy.data.collections:
+        for c in bpy.data.collections:          # terrain, collision: whole collections
             if c.get('mua3_group') == self.group:
                 lc = _layer_coll(context.view_layer.layer_collection, c)
                 if lc is not None:
                     if hide is None:
                         hide = not lc.hide_viewport
                     lc.hide_viewport = hide
+        for o in bpy.data.objects:              # map objects: their own flag (the collections are the zones)
+            if o.get('mua3_group') == self.group:
+                if hide is None:
+                    hide = not o.hide_viewport
+                o.hide_viewport = hide
+                o.hide_render = hide
         return {'FINISHED'}
 
 

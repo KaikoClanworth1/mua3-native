@@ -60,6 +60,10 @@ A map (stage) is split into areas `STnnn_00` ... `STnnn_20`. Each area has a lib
 Placement: each `.pld` record starts with the offset (from the record) to its model's name, the name the area's
 library knows the model by; the importer places that model with the record's position, rotation and scale.
 Library models that an area never places (spawned by events and gadgets) are skipped.
+Zones: the game shows and hides parts of a map depending on where the player is. Each placement carries its
+zone (room) number, so the importer files objects as **Map > Area NN > Zone K (room)**: hide a zone collection to
+see the map the way the game streams it. Zone 0 holds pieces shared by several zones. The Geometry / Gadgets /
+Breakables / Other objects buttons hide by object, so they work together with the zone collections.
 Use **Areas** (e.g. `3,5-7`) to load part of a map; empty loads all of it.
 
 ### Exporting a mod
