@@ -2019,6 +2019,7 @@ u32 ShaderCache::WarmDriverCache(u32* already_warm) {
         std::fputs(line.c_str(), stdout);
         std::fputc(10, stdout); // newline
         std::fflush(stdout);
+        LOG_INFO("Setup", "{}", line); // (build_shaders.log: under Proton the only place it is seen without the wizard)
         last_say = std::chrono::steady_clock::now();
     };
     for (auto& [hash, sp] : shaders_) {
