@@ -18,6 +18,8 @@ void Command(const std::string& line);
 // MUA3_DEBUG_HEROLEVEL=<level>[:xp|:set] (default set; debug mode only): a background thread waits until the save's
 // hero tables are in memory (the title screen) and runs `herolevel all <level> <mode>` once, so the next CONTINUE
 // loads the heroes at that level. For test runs that start through the title (the runner's chapter starts).
+// With it, MUA3_DEBUG_TEAM=<id>,<id>,<id>,<id> sets the party in the same bytes (save +0x4d9b0 of each copy: 4 hero
+// ids, then their count 4), only where those bytes look like a party and every id has a hero record.
 void StartAuto();
 
 } // namespace app::debug_hero

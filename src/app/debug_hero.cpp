@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <sstream>
 #include <thread>
@@ -193,6 +194,26 @@ void SaveReadHook(const fs::path& path, u64 off, u8* d, size_t n) {
             if (!g_auto_xp)
                 r[kOffLevel] = u8(g_auto_level - 1);
             set++;
+        }
+    }
+    // MUA3_DEBUG_TEAM=<id>,<id>,<id>,<id>: the party (4 hero ids, then their count 4, at +0x4d9b0 of each copy), set
+    // only where the bytes there look like a party
+    constexpr u64 kTeam = 0x4d9b0;
+    if (static const char* team = std::getenv("MUA3_DEBUG_TEAM"); team && *team && n >= kCopyStride + kTeam + 5) {
+        int ids[4], got = std::sscanf(team, "%d,%d,%d,%d", &ids[0], &ids[1], &ids[2], &ids[3]);
+        bool ids_ok = got == 4;
+        for (int k = 0; k < 4 && ids_ok; k++)
+            ids_ok = ids[k] >= 0 && ids[k] < int(kHeroes) &&
+                     (d[kTable + u64(ids[k]) * kRecord + kOffFlag] == 1 || d[kTable + u64(ids[k]) * kRecord + kOffFlag] == 0xcf);
+        for (u64 t : {kTeam, kCopyStride + kTeam}) {
+            u8* const p = d + t;
+            const bool looks = p[4] == 4 && p[0] < kHeroes && p[1] < kHeroes && p[2] < kHeroes && p[3] < kHeroes;
+            if (ids_ok && looks)
+                for (int k = 0; k < 4; k++)
+                    p[k] = u8(ids[k]);
+            if (!g_auto_logged)
+                LOG_INFO("Debug", "MUA3_DEBUG_TEAM={}: party at save +{:#x} {}", team, t,
+                         !ids_ok ? "not set (needs 4 hero ids of the table)" : looks ? "set" : "not set (not a party)");
         }
     }
     if (!g_auto_logged.exchange(true))
