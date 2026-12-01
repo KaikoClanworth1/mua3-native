@@ -625,13 +625,20 @@ void BuildModsRows() {
         if (int(i) == g_moving) {
             info = u"Moving: LEFT / RIGHT moves it up / down the load order. A or Y puts it down.";
         } else {
-            if (m.romfs.empty())
+            if (!m.HasFiles())
                 info = u"No game files found in this mod.";
             else {
                 auto it = std::find_if(loaded.begin(), loaded.end(), [&](const mods::Mod& l) { return l.name == m.name; });
-                info = it != loaded.end() && it->loaded
-                           ? U16(fmt::format("Replaces {} game files, adds {}.", it->overrides, it->addons))
-                           : std::u16string(u"Not loaded this launch.");
+                if (it == loaded.end() || !it->loaded) {
+                    info = u"Not loaded this launch.";
+                } else {
+                    std::string s;
+                    if (it->overrides || it->addons || it->patched == 0)
+                        s = fmt::format("Replaces {} game files, adds {}.", it->overrides, it->addons);
+                    if (it->patched > 0)
+                        s += fmt::format("{}Patches the game code ({} records).", s.empty() ? "" : " ", it->patched);
+                    info = U16(s);
+                }
             }
             if (!m.unsupported.empty()) {
                 std::string parts;
