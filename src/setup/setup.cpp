@@ -1279,6 +1279,7 @@ void BuildThread(Wizard& w, std::vector<fs::path> files, fs::path keys) {
     in.start_menu = w.want_start_menu;
     in.version = common::Version(); // (the launcher and the next setup compare with it: issue #8)
     in.runtime = runtime;
+    in.sdk_dir = fs::absolute(w.sdk_dir, ec).lexically_normal(); // (exefs mods: the game builds patch modules with it)
     const fs::path self = setup::SetupDir() / "MUA3Setup.exe";
     {
         // The install always gets "MUA3 Launcher.exe", also when setup runs from the install folder itself

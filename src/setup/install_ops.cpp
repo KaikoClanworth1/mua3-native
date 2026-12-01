@@ -513,6 +513,8 @@ bool SaveInstalled(const Installed& in) {
         f << "dev=1\n";
     if (!in.version.empty())
         f << "version=" << in.version << "\n";
+    if (!in.sdk_dir.empty())
+        f << "sdk_dir=" << U8(in.sdk_dir) << "\n";
     for (auto& r : in.runtime)
         f << "runtime=" << r << "\n";
     for (auto& p : in.files)
@@ -542,6 +544,7 @@ std::optional<Installed> LoadInstalled(const fs::path& dir) {
         else if (k == "dev") in.dev = v == "1";
         else if (k == "version") in.version = v;
         else if (k == "runtime") in.runtime.push_back(v);
+        else if (k == "sdk_dir") in.sdk_dir = fs::u8path(v);
         else if (k == "file") in.files.push_back(fs::u8path(v));
     }
     return in;

@@ -90,6 +90,7 @@ struct Installed {
     bool dev = false;
     std::string version; // the setup version that built mua3.exe (empty: built by a setup older than v0.4.3)
     std::vector<std::string> runtime; // files the setup put beside mua3.exe from the package's sdk\runtime (uninstall)
+    fs::path sdk_dir; // the package's sdk folder (absolute): mua3.exe builds exefs (IPS) mods' patch modules with it
 };
 // Copies the package's sdk\runtime\ (Microsoft's d3dcompiler_47.dll, FFmpeg's DLLs, their licences\) into the
 // install folder. Each file replaces its old copy in one step. Returns the names placed (relative paths), or empty
