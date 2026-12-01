@@ -56,10 +56,9 @@ A map (stage) is split into areas `STnnn_00` ... `STnnn_20`. Each area has a lib
 | Other objects | invisible helpers: camera boxes, invisible walls, dummies, `pln-` planes |
 | Collision | the areas' collision (`*-HIT`), as green wireframe boxes and meshes |
 
-Placement: the `.pld` records list the library's models in order, each model's instances as one run. The
-importer finds the runs from the records' instance numbers. For most areas this is exact; where the runs cannot be
-told apart for certain, the area's collection is named *(placement uncertain)*, and a few objects there can land in
-the wrong spot. Library models that an area never places (spawned by events and gadgets) are skipped.
+Placement: each `.pld` record starts with the offset (from the record) to its model's name, the name the area's
+library knows the model by; the importer places that model with the record's position, rotation and scale.
+Library models that an area never places (spawned by events and gadgets) are skipped.
 Use **Areas** (e.g. `3,5-7`) to load part of a map; empty loads all of it.
 
 ### Exporting a mod
@@ -89,7 +88,7 @@ Rules that keep a model loadable:
 | `ACTION\MOTION\*_mot.bin` | package of G2A 0050 animations, one per motion slot (same slot = same move for every character) |
 | G2A | per-bone cubic spline keys, quantised (20-bit, shared exponent); rotations are exponential maps |
 | `STAGE\STnnn\*.pg1m` / `.pg1co` | `MDLRESPK` / `COLRESPK` resource packs of named G1M / G1CO objects |
-| `STAGE\STnnn\*.pld` | `STPL` placement data; section 0 = the area's instances (96 bytes: id, position, quaternion xyzw, scale, type, gadget code, instance number) |
+| `STAGE\STnnn\*.pld` | `STPL` placement data; section 0 = the area's instances (96 bytes: offset to the model name, position, quaternion xyzw, scale, type, gadget code, instance number) |
 | G1CO | collision: boxes (stored Z up) and BVH triangle meshes (Y up); `*-HIT` area collision is in world space |
 
 The format layouts were worked out from the game's files, with public notes on the KT G1 family (Joschuka's

@@ -52,10 +52,11 @@ def pack_g1m(entry):
 
 
 class Placement:
-    __slots__ = ('id', 'pos', 'rot', 'scale', 'type', 'code', 'instance', 'raw')
+    __slots__ = ('id', 'name', 'pos', 'rot', 'scale', 'type', 'code', 'instance', 'raw')
 
-    def __init__(self, v):
+    def __init__(self, v, name=''):
         self.id = v[0]
+        self.name = name
         self.pos = v[1:4]
         self.rot = v[4:8]           # x, y, z, w
         self.scale = v[8:11]
@@ -66,85 +67,23 @@ class Placement:
 
 
 def placements(pld):
-    """Section 0 of an area's STPL: the area's model instances (96-byte records)."""
+    """Section 0 of an area's STPL: the area's model instances (96-byte records). The first u32 of a record is
+    the offset from the record to its model's name (a NUL-terminated string in the file): the name the area's
+    MDLRESPK library knows the model by (the game looks it up in the pack's name table)."""
     if pld[:4] != b'STPL':
         return []
     off, cnt = struct.unpack_from('<II', pld, 0x10)
-    return [Placement(struct.unpack_from('<I3f4f3f12I', pld, off + 96 * i)) for i in range(cnt)]
-
-
-def _perm_segment(vals, nseg):
-    """Split vals into exactly nseg runs, each a permutation of 0..len-1 (None when impossible)."""
-    n = len(vals)
-    valid = [[] for _ in range(n)]
-    for i in range(n):
-        seen = set()
-        mx = -1
-        for j in range(i, n):
-            v = vals[j]
-            if v in seen or v >= n:
-                break
-            seen.add(v)
-            mx = max(mx, v)
-            if mx == j - i:
-                valid[i].append(j + 1)
-    memo = {}
-
-    def can(i, k):
-        if i == n:
-            return k == 0
-        if k == 0:
-            return False
-        key = i * (nseg + 1) + k
-        r = memo.get(key)
-        if r is None:
-            r = any(can(j, k - 1) for j in valid[i])
-            memo[key] = r
-        return r
-    import sys
-    sys.setrecursionlimit(max(sys.getrecursionlimit(), 4 * n + 100))
-    if not can(0, nseg):
-        return None
     out = []
-    i, k = 0, nseg
-    while i < n:
-        for j in reversed(valid[i]):
-            if can(j, k - 1):
-                out.append(j - i)
-                i, k = j, k - 1
-                break
+    for i in range(cnt):
+        ra = off + 96 * i
+        v = struct.unpack_from('<I3f4f3f12I', pld, ra)
+        p = ra + v[0]
+        e = pld.find(b'\0', p) if 0 < v[0] and p < len(pld) else -1
+        out.append(Placement(v, pld[p:e].decode('ascii', 'replace') if e > p else ''))
     return out
 
 
-def assign_models(recs, lib_count):
-    """Map an area's placement records onto its model library.
-
-    The records list the library's models in order, each model's instances as one run whose instance numbers
-    are distinct. Returns ([(record, model index)], exact) where exact says the split was unambiguous
-    (every run a full permutation, one run per model)."""
-    recs = [r for r in recs if r.type in (0, 2)]
-    if not recs or not lib_count:
-        return [], True
-    vals = [r.instance for r in recs]
-    runs = _perm_segment(vals, lib_count) if len(recs) < 3000 else None
-    exact = runs is not None
-    if runs is None:
-        runs = []
-        seen = set()
-        prev = None
-        for r in recs:
-            if r.instance in seen or r.type != prev or not runs:
-                runs.append(0)
-                seen = set()
-            runs[-1] += 1
-            seen.add(r.instance)
-            prev = r.type
-        exact = len(runs) == lib_count and lib_count <= 3
-    out = []
-    i = 0
-    for m, n in enumerate(runs):
-        mi = min(m, lib_count - 1)
-        for r in recs[i:i + n]:
-            out.append((r, mi))
-        i += n
-    return out, exact
+def assign_models(recs, names):
+    """[(record, model index)] for the records whose model name is in the library ({index: name})."""
+    by_name = {n: i for i, n in names.items()}
+    return [(r, by_name[r.name]) for r in recs if r.name in by_name]

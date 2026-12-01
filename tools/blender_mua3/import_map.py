@@ -131,7 +131,6 @@ def import_stage(context, entry, romfs, settings):
     groups = {k: _group_collection(root, st, k, l) for k, l in labels.items()}
     want = {k: getattr(settings, 'map_' + k) for k in labels}
     count = 0
-    uncertain = []
     lib_coll = bpy.data.collections.new('%s library' % st)     # mesh data holders (not in the scene)
     mat_cache = {}
     for a in areas:
@@ -150,9 +149,8 @@ def import_stage(context, entry, romfs, settings):
         if os.path.isfile(base + '.pld'):
             with open(base + '.pld', 'rb') as f:
                 recs = stage.placements(f.read())
-        assign, exact = stage.assign_models(recs, len(ents))
-        if not exact and assign:
-            uncertain.append(a)
+        assign = stage.assign_models(recs, names)
+        exact = True
         by_model = {}
         for rec, mi in assign:
             by_model.setdefault(mi, []).append(rec)
@@ -176,8 +174,7 @@ def import_stage(context, entry, romfs, settings):
                 if c.get('mua3_area') == a:
                     area_coll = c
             if area_coll is None:
-                area_coll = bpy.data.collections.new('%s area %02d %s%s' % (st, a, labels[grp].lower(),
-                                                                            '' if exact else ' (placement uncertain)'))
+                area_coll = bpy.data.collections.new('%s area %02d %s' % (st, a, labels[grp].lower()))
                 area_coll['mua3_area'] = a
                 groups[grp].children.link(area_coll)
             insts = by_model.get(mi) or [None]
@@ -200,5 +197,4 @@ def import_stage(context, entry, romfs, settings):
         if not c.objects and not c.children:
             bpy.data.collections.remove(c)
     bpy.data.collections.remove(lib_coll)
-    root['mua3_uncertain_areas'] = uncertain
     return count

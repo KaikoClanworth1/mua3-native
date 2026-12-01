@@ -22,7 +22,7 @@ def build(out):
                 p = os.path.join(dp, f)
                 z.write(p, os.path.join('blender_mua3', os.path.relpath(p, HERE)))
         for f in sorted(os.listdir(SHARED)):
-            if f.endswith('.py') and f not in ('__init__.py', 'selftest.py'):
+            if f.endswith('.py') and f != '__init__.py' and not f.startswith('selftest'):
                 z.write(os.path.join(SHARED, f), os.path.join('blender_mua3', 'formats', f))
     return out
 
