@@ -144,6 +144,7 @@ def _terrain_material(mat, terr, stage_dir, st):
     gain.inputs['B'].default_value = (2.5, 2.5, 2.5, 1.0)
     nt.links.new(colour, gain.inputs['A'])
     nt.links.new(gain.outputs['Result'], bsdf.inputs['Base Color'])
+    nt.nodes.active = base_c             # what Solid view's Texture colour mode shows
     nm = nt.nodes.new('ShaderNodeNormalMap')
     nm.location = (-150, -300)
     nt.links.new(normal, nm.inputs['Color'])

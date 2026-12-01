@@ -105,6 +105,7 @@ def build_material(name, mat, bank, bank_name, shader_params=None):
         bsdf.inputs['Specular IOR Level'].default_value = 0.3
     y = 300
     used_diffuse = used_normal = False
+    diffuse_node = None
     for k, t in enumerate(mat.textures):
         cs = 'sRGB' if t.kind == g1m.TEX_DIFFUSE else 'Non-Color'
         img = bank_image(bank, bank_name, t.index, cs)
@@ -117,6 +118,7 @@ def build_material(name, mat, bank, bank_name, shader_params=None):
         node['mua3_tex'] = t.index
         if t.kind == g1m.TEX_DIFFUSE and not used_diffuse and t.layer == 0:
             nt.links.new(node.outputs['Color'], bsdf.inputs['Base Color'])
+            diffuse_node = node
             used_diffuse = True
         elif t.kind == g1m.TEX_NORMAL and not used_normal and t.layer == 0:
             nm = nt.nodes.new('ShaderNodeNormalMap')
@@ -124,6 +126,8 @@ def build_material(name, mat, bank, bank_name, shader_params=None):
             nt.links.new(node.outputs['Color'], nm.inputs['Color'])
             nt.links.new(nm.outputs['Normal'], bsdf.inputs['Normal'])
             used_normal = True
+    if diffuse_node is not None:
+        nt.nodes.active = diffuse_node      # what Solid view's Texture colour mode shows
     m['mua3_textures'] = [[t.index, t.layer, t.kind, t.subkind, t.tile_u, t.tile_v] for t in mat.textures]
     m['mua3_mat'] = [mat.unk0, mat.unk1, mat.unk2]
     return m
