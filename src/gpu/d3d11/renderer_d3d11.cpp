@@ -4366,6 +4366,7 @@ void D3D11Renderer::Present(const PresentInfo& p) {
     std::lock_guard ctx_lock(ContextMutex());
     EvictCullLists();
     frame_counter_++;
+    G().Mem().FrameTick();
     if (!device_removed_.load(std::memory_order_relaxed) && dev_->GetDeviceRemovedReason() != S_OK)
         device_removed_ = true; // (the UI thread recreates the device: platform::Display::RecoverDevice)
     shaders_->Tick();

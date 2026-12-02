@@ -408,6 +408,7 @@ bool Gpu::WriteGpu(u64 gpu_va, const void* src, size_t size) {
         if (!cpu || !n || !mem_.IsValid(cpu, n))
             return false;
         mem_.WriteBlock(cpu, s, n);
+        mem_.NoteHostWrite(cpu, n);
         s += n, gpu_va += n, size -= n;
     }
     return true;
@@ -673,6 +674,8 @@ void Gpu::RunDma(const u32* r, u32 launch) {
         }
         if (!surf_copy.empty())
             WriteGpu(dst, surf_copy.data(), surf_copy.size());
+        else if (const u64 cpu = as_.Translate(dst))
+            mem_.NoteHostWrite(cpu, surf_size); // (written in place: hot pages there are dirty now)
         if (renderer_)
             renderer_->InvalidateRegion(dst, surf_size);
         return;

@@ -1,6 +1,10 @@
 #include "core/memory.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <iterator>
 #include <string>
 #include <windows.h>
 
@@ -30,6 +34,14 @@ Memory::Memory() {
         d = std::vector<std::atomic<u64>>(page_bits_.size());
     g_tracking_memory = this;
     AddVectoredExceptionHandler(1, WriteTrackingHandler);
+    if (std::getenv("MUA3_FAULT_STATS")) {
+        fault_stats_ = true;
+        owner_.assign(size_t(layout::kSpaceEnd >> 12), 0);
+    }
+    if (const char* e = std::getenv("MUA3_HOT_PAGES"); !e || *e != '0') { // on unless MUA3_HOT_PAGES=0
+        hot_mode_ = true;
+        hot_bits_ = std::vector<std::atomic<u64>>(page_bits_.size());
+    }
     LOG_INFO("Memory", "Guest address space reserved at host {:p}", (void*)base_);
 }
 
@@ -59,6 +71,22 @@ bool Memory::HandleWriteFault(uintptr_t host_addr) {
     }
     for (auto& d : dirty_bits_)
         d[size_t(page >> 6)].fetch_or(bit);
+    if (fault_stats_ || hot_mode_) {
+        if (fault_stats_)
+            faults_by_owner_[owner_[size_t(page)] & 7]++;
+        FaultPage& f = fault_pages_[page];
+        const u32 now = frame_.load(std::memory_order_relaxed);
+        if (f.last_frame != now)
+            f.streak = now - f.last_frame <= kHotGap ? f.streak + 1 : 1;
+        f.last_frame = now;
+        f.count++;
+        // kHotStreak faults, each at most kHotGap frames after the last: hot. It stays writable (TrackWrites skips it)
+        // and CompareHot marks it dirty when its bytes changed. (No copy yet: dirty when first compared.)
+        if (hot_mode_ && f.streak >= kHotStreak && !(hot_bits_[size_t(page >> 6)].fetch_or(bit) & bit)) {
+            hot_[page] = {};
+            hot_promoted_++;
+        }
+    }
     DWORD old;
     VirtualProtect(base_ + (page << 12), 0x1000, PAGE_READWRITE, &old);
     tw.fetch_and(~bit);
@@ -77,7 +105,12 @@ void Memory::TrackWrites(u64 addr, u64 size, u32 channel) {
         if (p <= last) {
             const u64 bit = 1ull << (p & 63);
             dirty_bits_[channel][size_t(p >> 6)].fetch_and(~bit);
-            need = !(tracked_bits_[size_t(p >> 6)].fetch_or(bit) & bit);
+            if (hot_mode_ && (hot_bits_[size_t(p >> 6)].load(std::memory_order_relaxed) & bit))
+                need = false; // hot: left writable, SubmitTick compares it
+            else
+                need = !(tracked_bits_[size_t(p >> 6)].fetch_or(bit) & bit);
+            if (fault_stats_)
+                owner_[size_t(p)] |= u8(1u << channel);
         }
         if (need && !in_run) {
             run_start = p;
@@ -101,10 +134,134 @@ bool Memory::ConsumeDirty(u64 addr, u64 size, u32 channel) {
             mask &= ~0ull << (first & 63);
         if (w == last >> 6)
             mask &= ~0ull >> (63 - (last & 63));
+        if (hot_mode_ && (hot_bits_[size_t(w)].load(std::memory_order_relaxed) & mask))
+            CompareHot(std::max(first, w << 6), std::min(last, (w << 6) + 63));
         if (dirty_bits_[channel][size_t(w)].load(std::memory_order_relaxed) & mask)
             return true;
     }
     return false;
+}
+
+// Compares a hot page with its copy and refreshes the copy: true if the bytes changed. Under SEH: the guest may have
+// unmapped the page (then: unchanged, and the copy is dropped).
+static bool __declspec(noinline) HotPageChanged(const u8* page, u8* copy, bool have_copy, bool& unmapped) {
+    __try {
+        if (have_copy && std::memcmp(page, copy, 0x1000) == 0)
+            return false;
+        std::memcpy(copy, page, 0x1000);
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                 : EXCEPTION_CONTINUE_SEARCH) {
+        unmapped = true;
+        return false;
+    }
+}
+
+void Memory::SubmitTick() {
+    if (hot_mode_)
+        submit_epoch_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Memory::CompareHot(u64 first, u64 last) {
+    const u64 epoch = submit_epoch_.load(std::memory_order_relaxed);
+    std::lock_guard lk(track_mutex_);
+    for (u64 p = first; p <= last; p++) {
+        const u64 bit = 1ull << (p & 63);
+        if (!(hot_bits_[size_t(p >> 6)].load(std::memory_order_relaxed) & bit))
+            continue;
+        auto it = hot_.find(p);
+        if (it == hot_.end() || it->second.epoch == epoch)
+            continue;
+        HotPage& h = it->second;
+        h.epoch = epoch;
+        const bool have = !h.copy.empty();
+        if (!have)
+            h.copy.resize(0x1000);
+        bool unmapped = false;
+        if (!HotPageChanged(base_ + (p << 12), h.copy.data(), have, unmapped)) {
+            if (unmapped)
+                h.copy.clear();
+            else
+                hot_same_++;
+            continue;
+        }
+        hot_changed_++;
+        for (auto& d : dirty_bits_)
+            d[size_t(p >> 6)].fetch_or(bit);
+    }
+}
+
+void Memory::NoteHostWrite(u64 addr, u64 size) {
+    if (!hot_mode_ || !size)
+        return;
+    for (u64 p = addr >> 12, e = (addr + size - 1) >> 12; p <= e; p++) {
+        const u64 bit = 1ull << (p & 63);
+        if (hot_bits_[size_t(p >> 6)].load(std::memory_order_relaxed) & bit)
+            for (auto& d : dirty_bits_)
+                d[size_t(p >> 6)].fetch_or(bit);
+    }
+}
+
+void Memory::FrameTick() {
+    const u32 frame = frame_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (hot_mode_ && frame % kHotProbeFrames == 0) {
+        // Back to plain tracking, all of them: dirty now, so their consumers track them again; a page still written
+        // every frame faults once more and is hot again (its streak is kept one short of kHotStreak).
+        std::lock_guard lk(track_mutex_);
+        for (const auto& [page, h] : hot_) {
+            const u64 w = page >> 6, bit = 1ull << (page & 63);
+            hot_bits_[size_t(w)].fetch_and(~bit);
+            for (auto& d : dirty_bits_)
+                d[size_t(w)].fetch_or(bit);
+            FaultPage& f = fault_pages_[page];
+            f.last_frame = frame, f.streak = kHotStreak - 1;
+        }
+        hot_demoted_ += hot_.size();
+        hot_.clear();
+    }
+    if (frame % 300)
+        return;
+    std::lock_guard lk(track_mutex_);
+    if (hot_mode_)
+        LOG_INFO("Memory", "hot pages: {} now; a frame: {:.1f} changed, {:.1f} unchanged when compared, {:.2f} "
+                           "made hot, {:.2f} probed", hot_.size(), hot_changed_ / 300.0, hot_same_ / 300.0,
+                 hot_promoted_ / 300.0,
+                 hot_demoted_ / 300.0);
+    hot_changed_ = hot_same_ = hot_promoted_ = hot_demoted_ = 0;
+    if (!fault_stats_) {
+        for (auto it = fault_pages_.begin(); it != fault_pages_.end();)
+            it = frame - it->second.last_frame > kHotGap ? fault_pages_.erase(it) : std::next(it);
+        return;
+    }
+    u64 faults = 0, hot = 0, hot_faults = 0;
+    std::vector<std::pair<u32, u64>> top; // faults, page
+    for (auto& [page, f] : fault_pages_) {
+        faults += f.count;
+        if (f.streak >= kHotStreak && frame - f.last_frame <= kHotGap)
+            hot++, hot_faults += f.count;
+        top.push_back({f.count, page});
+    }
+    std::sort(top.rbegin(), top.rend());
+    std::string tops;
+    for (size_t i = 0; i < top.size() && i < 10; i++)
+        tops += fmt::format(" {:#x}:{}({})", top[i].second << 12, top[i].first, owner_[size_t(top[i].second)] & 7);
+    // owner mask: 1 textures, 2 compute buffers, 4 index/vertex buffers
+    std::string owners;
+    for (int m = 0; m < 8; m++)
+        if (faults_by_owner_[m])
+            owners += fmt::format(" {}:{:.1f}", m, faults_by_owner_[m] / 300.0);
+    LOG_INFO("Memory", "write faults: {:.1f} a frame on {} pages; by owner mask (1 tex, 2 compute, 4 geometry), a "
+                       "frame:{}; pages hot by the rule (6+ faults at most 4 frames apart): {} ({:.1f} faults a "
+                       "frame); top (faults, owner):{}",
+             faults / 300.0, fault_pages_.size(), owners, hot, hot_faults / 300.0, tops);
+    // keep the streaks of pages still faulting; the window's counts start again
+    for (auto it = fault_pages_.begin(); it != fault_pages_.end();)
+        if (frame - it->second.last_frame > kHotGap)
+            it = fault_pages_.erase(it);
+        else
+            it->second.count = 0, ++it;
+    for (auto& n : faults_by_owner_)
+        n = 0;
 }
 
 void Memory::MarkPages(u64 addr, u64 size, bool committed) {

@@ -2,6 +2,8 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <unordered_map>
+#include <vector>
 #include "common/common.h"
 
 namespace core {
@@ -110,6 +112,18 @@ public:
     // True if any page in the range was written since it was last tracked on this channel.
     bool ConsumeDirty(u64 addr, u64 size, u32 channel = 0);
     bool HandleWriteFault(uintptr_t host_addr);
+    // Once per presented frame (GPU thread): MUA3_FAULT_STATS=1 logs the write faults every 300 frames.
+    void FrameTick();
+    // Hot pages (on; MUA3_HOT_PAGES=0 turns them off): a tracked page the guest keeps writing (kHotStreak faults,
+    // each at most kHotGap frames apart) stops being write-protected (each write was a fault, and tracking it again
+    // a VirtualProtect). The first ConsumeDirty that covers a hot page after a GPU submit compares the page with a
+    // copy, and a page whose bytes changed is dirty on all channels: consumers see a dirty page only when its bytes
+    // changed. Every kHotProbeFrames frames they all go back to plain tracking. SubmitTick: at each GPU submit (guest
+    // writes made before it are compared for).
+    void SubmitTick();
+    // Host code on the GPU thread wrote guest memory (DMA, copy-backs): hot pages in the range are dirty at once,
+    // as a fault would have made them.
+    void NoteHostWrite(u64 addr, u64 size);
     // For a crash at host address `host`: the guest address, its region and the recent unmaps near it (empty when
     // `host` is outside the guest space). Takes no locks: it runs in the crash handler.
     std::string DescribeHost(uintptr_t host) const;
@@ -130,6 +144,29 @@ private:
     std::vector<std::atomic<u64>> page_bits_; // 1 bit per committed 4 KiB page
     std::vector<std::atomic<u64>> tracked_bits_, dirty_bits_[kDirtyChannels];
     std::mutex track_mutex_;
+    // Write-fault statistics (MUA3_FAULT_STATS=1, under track_mutex_): which channels tracked each page (bit per
+    // channel), and per faulting page its last fault frame, consecutive-frame streak and faults in the window.
+    struct FaultPage {
+        u32 last_frame = 0, streak = 0, count = 0;
+    };
+    bool fault_stats_ = false;
+    std::vector<u8> owner_;
+    std::unordered_map<u64, FaultPage> fault_pages_;
+    u64 faults_by_owner_[8]{};
+    std::atomic<u32> frame_{1};
+    // hot: kHotStreak faults in a row, each at most kHotGap frames after the last (the game rewrites some textures
+    // every 3rd frame: three buffers in turn)
+    static constexpr u32 kHotStreak = 6, kHotGap = 4, kHotProbeFrames = 256;
+    struct HotPage {
+        std::vector<u8> copy; // its bytes when last compared (empty: none yet)
+        u64 epoch = 0;        // the submit it was last compared in
+    };
+    bool hot_mode_ = false;
+    std::vector<std::atomic<u64>> hot_bits_;
+    std::unordered_map<u64, HotPage> hot_; // by page
+    std::atomic<u64> submit_epoch_{1};
+    void CompareHot(u64 first, u64 last); // the hot pages in [first, last] not yet compared in this submit
+    u64 hot_changed_ = 0, hot_same_ = 0, hot_promoted_ = 0, hot_demoted_ = 0;
     std::map<u64, Vma> vmas_; // non-free regions only
     u64 heap_size_ = 0;
     u64 used_ = 0;
