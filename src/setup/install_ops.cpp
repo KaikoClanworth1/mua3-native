@@ -1,6 +1,7 @@
 #include "setup/install_ops.h"
 
 #include <algorithm>
+#include <cstring>
 #include <fstream>
 #include <regex>
 
@@ -225,13 +226,16 @@ std::vector<fs::path> CandidateFolders() {
     for (const char* sub : {"Isos", "isos", "Games", "games"})
         out.push_back(here / sub);
     out.push_back(here);
-    out.push_back(here.parent_path() / "Isos");
-    out.push_back(fs::current_path() / "Isos");
-    out.push_back(KnownFolder(FOLDERID_Downloads));
-    out.push_back(KnownFolder(FOLDERID_Desktop));
-    out.push_back(KnownFolder(FOLDERID_Documents));
+    // (RecompLauncher: only its own folder; the player picks their files in the launcher)
+    const DWORD drives = RecompLauncher() ? 0 : GetLogicalDrives();
+    if (!RecompLauncher()) {
+        out.push_back(here.parent_path() / "Isos");
+        out.push_back(fs::current_path() / "Isos");
+        out.push_back(KnownFolder(FOLDERID_Downloads));
+        out.push_back(KnownFolder(FOLDERID_Desktop));
+        out.push_back(KnownFolder(FOLDERID_Documents));
+    }
     // Folders named like a game library at the top of each fixed drive.
-    const DWORD drives = GetLogicalDrives();
     for (int d = 2; d < 26; d++) { // C: onwards
         if (!(drives & (1u << d)))
             continue;
@@ -293,12 +297,16 @@ std::vector<fs::path> FindGameFiles(const std::vector<fs::path>& folders, std::a
 }
 
 std::vector<fs::path> FindKeys() {
-    std::vector<fs::path> dirs = {SetupDir() / "keys", SetupDir().parent_path() / "keys", fs::current_path() / "keys"};
-    const fs::path appdata = Env(L"APPDATA");
-    for (const char* emu : {"yuzu", "suyu", "sudachi", "eden", "citron", "torzu"})
-        dirs.push_back(appdata / emu / "keys");
-    dirs.push_back(appdata / "Ryujinx" / "system");
-    dirs.push_back(KnownFolder(FOLDERID_Profile) / ".switch");
+    std::vector<fs::path> dirs = {SetupDir() / "keys"};
+    if (!RecompLauncher()) { // (RecompLauncher passes the keys the player picked: nothing outside its folder is read)
+        dirs.push_back(SetupDir().parent_path() / "keys");
+        dirs.push_back(fs::current_path() / "keys");
+        const fs::path appdata = Env(L"APPDATA");
+        for (const char* emu : {"yuzu", "suyu", "sudachi", "eden", "citron", "torzu"})
+            dirs.push_back(appdata / emu / "keys");
+        dirs.push_back(appdata / "Ryujinx" / "system");
+        dirs.push_back(KnownFolder(FOLDERID_Profile) / ".switch");
+    }
     std::vector<fs::path> out;
     std::error_code ec;
     for (auto& d : dirs)
@@ -375,7 +383,17 @@ fs::path SetupDir() {
     return fs::path(exe).parent_path();
 }
 
+bool RecompLauncher() {
+    const char* s = std::getenv("RECOMPLAUNCHER");
+    return s && std::strcmp(s, "1") == 0;
+}
+
 fs::path LocalDataDir() {
+    if (RecompLauncher()) { // {data}: the launcher makes it and passes it (recompdata in the install folder)
+        if (const fs::path d = Env(L"RECOMPLAUNCHER_DATA"); !d.empty())
+            return d;
+        return SetupDir() / "recompdata";
+    }
     if (const char* s = Sandbox())
         return fs::u8path(s) / "LocalAppData";
     return KnownFolder(FOLDERID_LocalAppData) / "MUA3Native";
@@ -400,6 +418,49 @@ fs::path DefaultInstallDir() {
 }
 
 fs::path DefaultBuildDir() { return LocalDataDir() / "build"; }
+
+std::string BuildVersion(const fs::path& sdk_dir, const std::vector<fs::path>& files, const std::vector<std::string>& options) {
+    std::string s = "# Written by MUA3Setup --prepare once the build had finished: what this mua3.exe was built from.\n";
+    s += fmt::format("version={}\n", common::Version());
+    // the sdk folder: every file's name and size, and the contents of the recompiler and its function lists
+    // (sdk\tools, sdk\recomp: what they make changes with them), in one FNV-1a hash
+    u64 h = 0xcbf29ce484222325ull;
+    auto mix = [&h](const void* p, size_t n) {
+        for (size_t i = 0; i < n; i++)
+            h = (h ^ static_cast<const u8*>(p)[i]) * 0x100000001b3ull;
+    };
+    std::vector<fs::path> sdk;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(sdk_dir, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
+        if (it->is_regular_file(ec))
+            sdk.push_back(it->path());
+    std::sort(sdk.begin(), sdk.end());
+    for (const fs::path& f : sdk) {
+        const std::string rel = Lower(U8(f.lexically_relative(sdk_dir)));
+        const u64 size = fs::file_size(f, ec);
+        mix(rel.data(), rel.size() + 1);
+        mix(&size, sizeof(size));
+        if (rel.rfind("recomp\\", 0) == 0 || rel.rfind("tools\\", 0) == 0) {
+            std::ifstream in(f, std::ios::binary);
+            char buf[1 << 16];
+            while (in.read(buf, sizeof(buf)) || in.gcount() > 0)
+                mix(buf, size_t(in.gcount()));
+        }
+    }
+    s += fmt::format("sdk={} files, {:016x}\n", sdk.size(), h);
+    // the player's files (the same path, size and time: the same copy)
+    std::vector<std::string> copy;
+    for (const fs::path& f : files) {
+        const fs::path a = fs::absolute(f, ec).lexically_normal();
+        copy.push_back(fmt::format("file={}|{}|{}", U8(a), fs::file_size(a, ec), fs::last_write_time(a, ec).time_since_epoch().count()));
+    }
+    std::sort(copy.begin(), copy.end());
+    for (const std::string& c : copy)
+        s += c + "\n";
+    for (const std::string& o : options)
+        s += "option=" + o + "\n";
+    return s;
+}
 
 bool MakeIco(const fs::path& jpeg, const fs::path& ico) {
     IWICImagingFactory* wic = nullptr;
@@ -660,18 +721,23 @@ std::vector<std::string> Uninstall(const Installed& in, bool keep_saves) {
             left.push_back(p.string() + ": " + ec.message());
         ec.clear();
     };
-    // Shortcuts (only ours: they point at this install's mua3.exe) and the Apps entry.
-    for (const fs::path& lnk : {DesktopShortcut(), StartMenuShortcut()})
-        remove_all(lnk);
-    UnregisterUninstall();
+    // Shortcuts (only ours: they point at this install's mua3.exe) and the Apps entry. (RecompLauncher installs have
+    // neither: the ones there belong to another install.)
+    if (!RecompLauncher()) {
+        for (const fs::path& lnk : {DesktopShortcut(), StartMenuShortcut()})
+            remove_all(lnk);
+        UnregisterUninstall();
+    }
     // The build files (always setup's own folder: it is made for the build).
-    if (!in.build_dir.empty())
+    if (RecompLauncher()) // (its build folder is always {data}\build; one named elsewhere is not in its folders)
+        remove_all(DefaultBuildDir());
+    else if (!in.build_dir.empty())
         remove_all(in.build_dir);
     remove_all(LocalDataDir() / "icon.jpg"); // the game's icon, cached for setup's window
     // What setup and the game wrote in the install folder. Anything else the player put there stays.
     if (!in.dir.empty() && (fs::exists(in.dir / "mua3.exe", ec) || fs::exists(in.dir / kSetupIni, ec))) {
         for (const char* p : {"mua3.exe", "mua3.exe.new", "mua3.ini", "mua3.ico", "mua3.log", "mua3.pdb", "setup.ini", "game",
-                              "shader_cache", "shader_dump", "logs", "crash", "romfs_index.bin", "launcher.log", ".mod_install"})
+                              "shader_cache", "shader_dump", "logs", "crash", "romfs_index.bin", "launcher.log", ".mod_install", kBuildVersionFile})
             remove_all(in.dir / p);
         // the runtime the setup placed (sdk\runtime: DLLs and their licences), also by name for older setup.ini files
         for (auto& r : in.runtime)
