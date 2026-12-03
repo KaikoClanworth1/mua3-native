@@ -35,7 +35,7 @@
     "args": ["--prepare", "--game={input:game}", "--update={input:update}", "--dlc={input:dlc}", "--keys={input:keys}", "--install={install}"],
     "label": "Installing the game data and building the game on your PC (needs Microsoft's free Build Tools for Visual Studio 2026)",
     "timeout": 21600,
-    "done": ["{install}/mua3.exe"]
+    "done": ["{install}/mua3.exe", "{install}/mua3.build"]
   },
   "start": {
     "program": ["mua3.exe"]
@@ -56,8 +56,8 @@
   },
   "exit_codes": {
     "2": "The setup didn't get your game file or prod.keys. Pick them again on the game's page.",
-    "3": "The game is built on your PC with Microsoft's free Build Tools for Visual Studio 2026 (Desktop development with C++), and the setup could not install or update them. Allow Windows' admin prompt and Microsoft's installer window when the setup opens them, or install them from visualstudio.microsoft.com (or press Update in the Visual Studio Installer), then run the setup again. setup.log in your AppData\\Local\\MUA3Native folder says why.",
-    "4": "Installing or building the game failed. The details are in setup.log in your AppData\\Local\\MUA3Native folder."
+    "3": "The game is built on your PC with Microsoft's free Build Tools for Visual Studio 2026 (Desktop development with C++), and the setup could not install or update them. Allow Windows' admin prompt and Microsoft's installer window when the setup opens them, or install them from visualstudio.microsoft.com (or press Update in the Visual Studio Installer), then run the setup again. setup.log in the recompdata folder inside the game's folder says why.",
+    "4": "Installing or building the game failed. The details are in setup.log in the recompdata folder inside the game's folder."
   },
   "looks": {
     "graphics": "d3d11"
