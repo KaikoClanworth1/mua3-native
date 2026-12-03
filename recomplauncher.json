@@ -27,7 +27,7 @@
       "id": "keys",
       "label": "Your Switch's prod.keys.",
       "role": "key",
-      "shared": "switch.prod-keys"
+      "formats": [{ "type": "file", "extensions": ["keys"] }]
     }
   ],
   "prepare": {
