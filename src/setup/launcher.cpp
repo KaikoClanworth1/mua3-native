@@ -769,9 +769,11 @@ void PlaySection(ImDrawList* dl, const Layout& L, bool activate) {
         Font f(g_body, 14);
         dl->AddText(ImVec2(x0, y), exe && g.game_older && !g.game ? col::amber : col::dim,
                     g.game ? "The launcher waits here until the game closes."
-                    : exe && g.game_older ? "Built by an older version: SETTINGS > UPDATE OR REPAIR."
+                    : exe && g.game_older ? (setup::RecompLauncher() ? "Built by an older version: set it up again in RecompLauncher."
+                                                                     : "Built by an older version: SETTINGS > UPDATE OR REPAIR.")
                     : exe  ? "The game is built and installed."
                     : g.host->installed.dev ? "mua3.exe is missing from this developer folder."
+                    : setup::RecompLauncher() ? "mua3.exe is missing: set the game up again in RecompLauncher."
                            : "mua3.exe is missing: SETTINGS > SYSTEM > UPDATE OR REPAIR builds it again.");
     }
     y += U(30);
@@ -1448,11 +1450,12 @@ Action SettingsSection(ImDrawList* dl, const Layout& L) {
         {"RUN DIAGNOSTICS", "A 6-minute test run with a report to attach to a bug report.", Action::None},
         {"UNINSTALL", "Remove the game from this PC. You can keep your saves.", Action::Uninstall},
     };
-    // a developer's folder (dev=1 in setup.ini) is never rebuilt or removed from here
+    // a developer's folder (dev=1 in setup.ini) is never rebuilt or removed from here, nor one RecompLauncher started
+    // (it updates and removes the game itself)
     Entry entries[4];
     int kEntries = 0;
     for (const Entry& e : all)
-        if (!g.host->installed.dev || (e.action != Action::UpdateRepair && e.action != Action::Uninstall))
+        if (!(g.host->installed.dev || setup::RecompLauncher()) || (e.action != Action::UpdateRepair && e.action != Action::Uninstall))
             entries[kEntries++] = e;
     g.settings_sel = std::min(g.settings_sel, kEntries - 1);
     g.settings_rows = kEntries;
@@ -1546,7 +1549,9 @@ void Open(Host& host) {
     g.game_older = fs::exists(g.dir / "mua3.exe") && setup::GameOlder(host.installed, host.version);
     LOG_INFO("Launcher", "game built by {}{}", g.game_built.empty() ? "an unknown version" : g.game_built,
              g.game_older ? fmt::format(", older than this launcher ({})", host.version) : std::string());
-    if (host.installed.dev) // (no UPDATE NOW: an update rebuilds the folder)
+    if (setup::RecompLauncher()) // (RecompLauncher installs every release itself: no update check here)
+        LOG_INFO("Launcher", "{}: started by RecompLauncher, no update check", g.dir.string());
+    else if (host.installed.dev) // (no UPDATE NOW: an update rebuilds the folder)
         LOG_INFO("Launcher", "{}: developer folder (dev=1), no update check", g.dir.string());
     else
         g.update.Check(host.version);
