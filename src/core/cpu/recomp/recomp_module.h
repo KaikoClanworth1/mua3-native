@@ -58,12 +58,16 @@
     X(V128, AESEncryptSingleRound, (V128 a), (a))                                                                     \
     X(V128, AESDecryptSingleRound, (V128 a), (a))                                                                     \
     X(V128, AESMixColumns, (V128 a), (a))                                                                             \
-    X(V128, AESInverseMixColumns, (V128 a), (a))
+    X(V128, AESInverseMixColumns, (V128 a), (a))                                                                     \
+    X(void, Undefined, (State & s), (s))
+// (Undefined: the game's own udf #0 padding after calls that never return, a few hundred spots, which a patched
+// function can contain. It never runs; if it did, mua3.exe's Undefined stops and logs the game exactly as an
+// undefined instruction in the main build does, not silently.)
 
 namespace recomp {
 
 // Bump when the list or State changes: an older module is refused (and rebuilt) instead of running with a wrong ABI.
-constexpr u32 kModuleApiVersion = 1;
+constexpr u32 kModuleApiVersion = 2; // 2: Undefined
 
 struct ModuleApi {
     u32 version;

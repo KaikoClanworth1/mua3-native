@@ -59,6 +59,9 @@ does not have. The common ones:
 `.ZL_` files are zlib-compressed. The game reads the name it knows: a retexture saved as `X.g1t` where the game has
 `X.g1t.ZL_` is never read. The log warns about such a pair (`the game reads X.g1t.ZL_: compressed`).
 
+Added files and folders are part of the RomFS the game sees, so a mod that finds its files by listing a folder (the
+game's own directory listing of `rom:/SLOTS`, say, for character-slot mods) lists them along with the game's files.
+
 ## Code patches (exefs `.ips`)
 
 Mods that change the game's code ship an IPS patch of the game's main program: `exefs\<build id>.ips` next to their
@@ -124,7 +127,9 @@ come, and turn on and off with `order.txt` like any mod.
   recompiler), `recomp.exe --ips <file>... --module <name>` (analyses the patched program with the full build's lists
   and writes only the functions whose words changed, the new code the patch added, and the functions it jumps back
   into, as one file; calls out of the module go through `Dispatch`, every block is a resume point),
-  `src/core/cpu/recomp/recomp_module.h` (the module's exports and the table of runtime helpers mua3.exe hands it), and
+  `src/core/cpu/recomp/recomp_module.h` (the module's exports and the table of runtime helpers mua3.exe hands it;
+  `Undefined` is among them, for the game's `udf #0` padding after calls that never return that a patched function can
+  hold: it never runs, and if it did the game stops with a log line as in the main build; API version 2), and
   `CoreFactory::AddPatchModule` (cpu_dynarmic.cpp: each module function is checked against guest memory, takes over
   its entry and resume points, and the game's own turned-off copy gets a jump to it so direct calls stay direct;
   `MUA3_MODS_HOTPATCH=0` turns that off). `MUA3_SDK` names the sdk folder, `MUA3_MODS_DIR` another mods folder
