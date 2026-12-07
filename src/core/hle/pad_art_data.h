@@ -6,6 +6,7 @@ namespace hle::pad_art::data {
 
 struct Entry {
     u8 set;              // 0 Xbox, 1 PlayStation
+    u8 layout;           // BUTTONS layout: 2 both; 0 (by letter) / 1 that one only, applied onto the entry for both
     const char* file;    // the .kslt's file name
     const char* texture; // the texture it makes
     const char* base;    // the game texture (of the same file) it is applied onto; "" = none, every block is given

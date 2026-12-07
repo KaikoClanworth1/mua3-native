@@ -77,7 +77,7 @@ const std::vector<u8>& Raw() {
 const data::Entry* Find(int set, std::string_view file, std::string_view texture) {
     for (u32 i = 0; i < data::kEntryCount; i++) {
         const data::Entry& e = data::kEntries[i];
-        if (e.set == set && file == e.file && texture == e.texture)
+        if (e.set == set && e.layout == 2 && file == e.file && texture == e.texture)
             return &e;
     }
     return nullptr;
@@ -231,7 +231,7 @@ struct Patch {
     std::vector<u8> bytes;
 };
 std::mutex g_mutex;
-std::map<std::pair<std::string, int>, std::vector<Patch>> g_patches; // (file, set) -> its textures' new pixels
+std::map<std::pair<std::string, int>, std::vector<Patch>> g_patches; // (file, set and layout) -> its textures' new pixels
 
 struct Tex {
     std::string name;
@@ -265,8 +265,9 @@ std::vector<Tex> ParseKslt(const std::vector<u8>& d) {
     return out;
 }
 
-std::vector<Patch> BuildPatches(const std::filesystem::path& host, const std::string& file, int set) {
+std::vector<Patch> BuildPatches(const std::filesystem::path& host, const std::string& file, int set, int layout) {
     std::vector<Patch> out;
+    std::map<std::string, size_t> made; // texture -> its patch (an entry for one layout goes onto the entry for both)
     std::vector<u8> d;
     {
         std::ifstream f(host, std::ios::binary);
@@ -283,7 +284,7 @@ std::vector<Patch> BuildPatches(const std::filesystem::path& host, const std::st
     };
     for (u32 i = 0; i < data::kEntryCount; i++) {
         const data::Entry& e = data::kEntries[i];
-        if (e.set != set || file != e.file)
+        if (e.set != set || (e.layout != 2 && e.layout != layout) || file != e.file)
             continue;
         const Tex* t = find(e.texture);
         const Tex* base = e.base[0] ? find(e.base) : t;
@@ -293,9 +294,15 @@ std::vector<Patch> BuildPatches(const std::filesystem::path& host, const std::st
         auto fits = [&](const Tex* x) { return x && x->w == e.w && x->h == e.h && x->size == want && x->fmt == (e.kind == 0 ? 3u : 0u); };
         if (!fits(t) || !fits(base))
             continue;
-        Patch p;
-        p.off = t->at + 0x48;
-        p.bytes.assign(d.begin() + base->at + 0x48, d.begin() + base->at + 0x48 + want);
+        const auto prev = made.find(e.texture);
+        if (prev == made.end()) {
+            Patch fresh;
+            fresh.off = t->at + 0x48;
+            fresh.bytes.assign(d.begin() + base->at + 0x48, d.begin() + base->at + 0x48 + want);
+            made[e.texture] = out.size();
+            out.push_back(std::move(fresh));
+        }
+        Patch& p = out[made[e.texture]];
         const bool ok = EachChanged(e, [&](size_t b, const u8* px) {
             if (e.kind == 0) {
                 const std::vector<u8> blk = EncodeBlock(px);
@@ -311,8 +318,8 @@ std::vector<Patch> BuildPatches(const std::filesystem::path& host, const std::st
                     o[0] = s[2], o[1] = s[1], o[2] = s[0], o[3] = s[3]; // the game's order: B G R A
                 }
         });
-        if (ok)
-            out.push_back(std::move(p));
+        if (!ok)
+            LOG_WARN("Prompts", "pad art: {} of {} is damaged", e.texture, file);
     }
     LOG_INFO("Prompts", "pad art: {} texture(s) of {} for the {} pad", out.size(), file, set ? "PlayStation" : "Xbox");
     return out;
@@ -343,9 +350,10 @@ void PatchRomfsRead(const std::filesystem::path& host, u64 off, u8* dst, size_t 
         return;
     std::lock_guard lk(g_mutex);
     const std::string key = host.string(); // (the file as served: the game's, or a mod's)
-    auto it = g_patches.find({key, set});
+    const int layout = prompts::CurrentLayout() == 1 ? 1 : 0; // (the diagram's face buttons follow BUTTONS)
+    auto it = g_patches.find({key, set * 2 + layout});
     if (it == g_patches.end())
-        it = g_patches.emplace(std::make_pair(key, set), BuildPatches(host, file, set)).first;
+        it = g_patches.emplace(std::make_pair(key, set * 2 + layout), BuildPatches(host, file, set, layout)).first;
     for (const Patch& p : it->second) {
         if (off >= p.off + p.bytes.size() || p.off >= off + n)
             continue;
