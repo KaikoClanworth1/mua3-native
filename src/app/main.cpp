@@ -1046,13 +1046,15 @@ int main(int argc, char** argv) {
         }).detach();
     // MUA3_HEADLESS=1 (automated test runs): hidden window, physical controllers ignored (only mua3_cmd.txt drives).
     const bool test_instance = std::getenv("MUA3_HEADLESS") != nullptr;
+    // MUA3_TEST_PADS=1 (test aid): a test instance reads the physical controllers after all (controller tests).
+    const bool read_pads = !test_instance || std::getenv("MUA3_TEST_PADS") != nullptr;
     u32 settings_generation = sys.ConfigGeneration();
     while (display.PumpEvents() && !sys.ExitRequested()) {
         if (const u32 g = sys.ConfigGeneration(); g != settings_generation) {
             settings_generation = g;
             ApplyGameSettings(sys.CfgSnapshot(), cfg, display, input, test_instance);
         }
-        if (autopress_after == 0 && !g_script_active && !test_instance) // the test aids drive player 1 themselves
+        if (autopress_after == 0 && !g_script_active && read_pads) // the test aids drive player 1 themselves
             input.Update(display.Focused());
         input.MouseCamera(display.Window(), display.Focused());
         PollCommandFile(&input);

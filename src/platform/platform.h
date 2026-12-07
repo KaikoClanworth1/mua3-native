@@ -111,7 +111,8 @@ private:
     bool frame_dirty_ = false;
 };
 
-// Polls the selected backend and feeds HID.
+// Polls the controllers and feeds HID. core::InputBackend::XInput (AUTO, the default): Xbox pads through XInput and every
+// other SDL gamepad (PlayStation, Switch Pro, generic) through SDL; SDL: every pad through SDL.
 class Input {
 public:
     bool Init(core::InputBackend backend, int camera_speed = 100, int button_layout = 0);
@@ -139,15 +140,24 @@ private:
     int button_layout_ = 0;
     int left_dz_ = 10, right_dz_ = 10;
     std::string device_name_ = "Keyboard";
-    struct SDL_Gamepad* pad_ = nullptr;
+    // The SDL gamepads being read (by joystick id), opened as they appear and closed when they go (SyncSdlPads).
+    struct SdlPad {
+        u32 id;
+        struct SDL_Gamepad* pad;
+        bool fresh; // opened this poll: sets the prompts' device at once
+    };
+    std::vector<SdlPad> pads_;
     // The game button each face button (south, east, west, north) went down as, kept until it's released; 0 = up.
-    u64 face_[4] = {};
+    // face_: the XInput pad; sdl_face_: the SDL pads together.
+    u64 face_[4] = {}, sdl_face_[4] = {};
     bool mouse_camera_ = true, mouse_captured_ = false;
     bool active_[4] = {}; // by hle::prompts::Device: in use last poll
     std::chrono::steady_clock::time_point device_changed_{}; // the prompts' last device change
     bool pad_seen_ = false; // a pad was connected last poll (a pad that appears sets the prompts' device at once)
     void MapXInput(const ::_XINPUT_GAMEPAD& g, hle::hid::PadInput& p);
-    u64 Face(int i, bool down, u64 by_layout, u64 by_pos, bool wheel);
+    u64 Face(int i, bool down, u64 by_layout, u64 by_pos, bool wheel, u64* state = nullptr);
+    void SyncSdlPads(bool skip_xbox);
+    bool ReadSdlPads(hle::hid::PadInput& p, bool* act);
     bool KeyboardAndMouse(const bool* keys, u32 mouse, hle::hid::PadInput& p);
 };
 

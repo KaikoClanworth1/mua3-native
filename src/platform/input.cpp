@@ -56,12 +56,153 @@ void AddStickDirections(PadInput& p) {
 // face button goes down as the Switch button in its position, whatever the layout (#14: by letter, Xbox X fired the
 // top choice instead of the left one). The choice holds until the button is released, so letting go of the trigger
 // mid-press changes nothing.
-u64 Input::Face(int i, bool down, u64 by_layout, u64 by_pos, bool wheel) {
+u64 Input::Face(int i, bool down, u64 by_layout, u64 by_pos, bool wheel, u64* state) {
+    u64* f = state ? state : face_;
     if (!down)
-        return face_[i] = 0;
-    if (!face_[i])
-        face_[i] = wheel ? by_pos : by_layout;
-    return face_[i];
+        return f[i] = 0;
+    if (!f[i])
+        f[i] = wheel ? by_pos : by_layout;
+    return f[i];
+}
+
+namespace {
+
+bool IsXboxType(SDL_GamepadType t) { return t == SDL_GAMEPAD_TYPE_XBOX360 || t == SDL_GAMEPAD_TYPE_XBOXONE; }
+
+const char* TypeName(SDL_GamepadType t) {
+    switch (t) {
+    case SDL_GAMEPAD_TYPE_XBOX360: return "Xbox 360";
+    case SDL_GAMEPAD_TYPE_XBOXONE: return "Xbox One";
+    case SDL_GAMEPAD_TYPE_PS3: return "PS3";
+    case SDL_GAMEPAD_TYPE_PS4: return "PS4";
+    case SDL_GAMEPAD_TYPE_PS5: return "PS5";
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: return "Switch Pro";
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT: return "Joy-Con (L)";
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT: return "Joy-Con (R)";
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return "Joy-Con pair";
+    default: return "generic";
+    }
+}
+
+hle::prompts::Device PromptDevice(SDL_GamepadType t) {
+    switch (t) {
+    case SDL_GAMEPAD_TYPE_PS3: case SDL_GAMEPAD_TYPE_PS4: case SDL_GAMEPAD_TYPE_PS5:
+        return hle::prompts::Device::PlayStation;
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT: case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+        return hle::prompts::Device::Switch;
+    default:
+        return hle::prompts::Device::Xbox;
+    }
+}
+
+} // namespace
+
+// Opens every gamepad SDL lists that isn't open yet and closes the ones that went, each poll, so a pad plugged in (or
+// turned on) mid-game works at once. skip_xbox (AUTO): Xbox pads are XInput's. (#36: only XInput was read by default,
+// so a DualSense or Switch Pro never reached the game; the SDL choice read only the first pad SDL listed.)
+void Input::SyncSdlPads(bool skip_xbox) {
+    int n = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&n);
+    std::vector<SdlPad> next;
+    for (int i = 0; i < n; i++) {
+        if (skip_xbox && IsXboxType(SDL_GetGamepadTypeForID(ids[i])))
+            continue;
+        auto it = std::find_if(pads_.begin(), pads_.end(), [&](const SdlPad& s) { return s.id == ids[i]; });
+        if (it != pads_.end()) {
+            next.push_back({it->id, it->pad, false});
+            it->pad = nullptr;
+            continue;
+        }
+        if (SDL_Gamepad* g = SDL_OpenGamepad(ids[i])) {
+            const char* name = SDL_GetGamepadName(g);
+            LOG_INFO("Input", "Controller connected: {} ({}, SDL)", name ? name : "?", TypeName(SDL_GetGamepadType(g)));
+            next.push_back({u32(ids[i]), g, true});
+        } else {
+            LOG_WARN("Input", "Controller {} could not be opened: {}", u32(ids[i]), SDL_GetError());
+        }
+    }
+    SDL_free(ids);
+    for (auto& s : pads_)
+        if (s.pad) {
+            LOG_INFO("Input", "Controller disconnected: {}", SDL_GetGamepadName(s.pad) ? SDL_GetGamepadName(s.pad) : "?");
+            SDL_CloseGamepad(s.pad);
+        }
+    pads_ = std::move(next);
+}
+
+// The SDL pads' buttons and sticks on top of `p` (the larger deflection of each stick wins); act[] marks the prompt
+// device of each pad in use. False if there are none.
+bool Input::ReadSdlPads(PadInput& p, bool* act) {
+    if (pads_.empty()) {
+        std::fill(std::begin(sdl_face_), std::end(sdl_face_), 0);
+        return false;
+    }
+    // SDL reports buttons by position. By position: the Switch layout. By letter (default): each face button's
+    // printed label (a Switch Pro pad ends up the same; PlayStation: cross = A, circle = B, square = X,
+    // triangle = Y; unknown labels count as an Xbox pad).
+    const SDL_GamepadButton fs[4] = {SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST,
+                                     SDL_GAMEPAD_BUTTON_NORTH};
+    const u64 by_pos[4] = {B, A, Y, X}, xbox[4] = {A, B, X, Y};
+    bool down[4] = {}, wheel = false;
+    u64 letter[4] = {xbox[0], xbox[1], xbox[2], xbox[3]};
+    for (auto& s : pads_) {
+        SDL_Gamepad* g = s.pad;
+        auto label = [&](SDL_GamepadButton b, u64 fallback) -> u64 {
+            switch (SDL_GetGamepadButtonLabel(g, b)) {
+            case SDL_GAMEPAD_BUTTON_LABEL_A: case SDL_GAMEPAD_BUTTON_LABEL_CROSS: return A;
+            case SDL_GAMEPAD_BUTTON_LABEL_B: case SDL_GAMEPAD_BUTTON_LABEL_CIRCLE: return B;
+            case SDL_GAMEPAD_BUTTON_LABEL_X: case SDL_GAMEPAD_BUTTON_LABEL_SQUARE: return X;
+            case SDL_GAMEPAD_BUTTON_LABEL_Y: case SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE: return Y;
+            default: return fallback;
+            }
+        };
+        PadInput r;
+        bool face = false;
+        for (int f = 0; f < 4; f++)
+            if (SDL_GetGamepadButton(g, fs[f])) {
+                if (!down[f])
+                    letter[f] = button_layout_ == 1 ? by_pos[f] : label(fs[f], xbox[f]);
+                down[f] = face = true;
+            }
+        wheel |= SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) ||
+                 SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 8000 ||
+                 SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 8000;
+        struct {
+            SDL_GamepadButton s;
+            u64 b;
+        } map[] = {
+            {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, L},
+            {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, R}, {SDL_GAMEPAD_BUTTON_START, Plus},
+            {SDL_GAMEPAD_BUTTON_BACK, Minus}, {SDL_GAMEPAD_BUTTON_LEFT_STICK, LStick},
+            {SDL_GAMEPAD_BUTTON_RIGHT_STICK, RStick}, {SDL_GAMEPAD_BUTTON_DPAD_UP, Up},
+            {SDL_GAMEPAD_BUTTON_DPAD_DOWN, Down}, {SDL_GAMEPAD_BUTTON_DPAD_LEFT, Left},
+            {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, Right},
+        };
+        for (auto& m : map)
+            if (SDL_GetGamepadButton(g, m.s))
+                r.buttons |= m.b;
+        if (SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 8000) r.buttons |= ZL;
+        if (SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 8000) r.buttons |= ZR;
+        Stick(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTX), -SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY),
+              left_dz_ * 32767 / 100, 1.0, r.lx, r.ly);
+        Stick(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTX), -SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY),
+              right_dz_ * 32767 / 100, 1.0, r.rx, r.ry);
+        p.buttons |= r.buttons;
+        auto mag = [](s32 x, s32 y) { return double(x) * x + double(y) * y; };
+        if (mag(r.lx, r.ly) > mag(p.lx, p.ly)) p.lx = r.lx, p.ly = r.ly;
+        if (mag(r.rx, r.ry) > mag(p.rx, p.ry)) p.rx = r.rx, p.ry = r.ry;
+        const bool moved = std::abs(r.lx) > 8000 || std::abs(r.ly) > 8000 || std::abs(r.rx) > 8000 || std::abs(r.ry) > 8000;
+        if (r.buttons || face || moved || s.fresh) {
+            act[int(PromptDevice(SDL_GetGamepadType(g)))] = true;
+            const char* name = SDL_GetGamepadName(g);
+            device_name_ = name ? name : "SDL gamepad";
+        }
+        s.fresh = false;
+    }
+    for (int f = 0; f < 4; f++)
+        p.buttons |= Face(f, down[f], letter[f], by_pos[f], wheel, sdl_face_);
+    return true;
 }
 
 // An Xbox pad's state as the game's buttons and sticks.
@@ -141,82 +282,10 @@ void Input::Update(bool focused) {
             device_name_ = fmt::format("XInput controller {}", i + 1);
             break;
         }
-    } else {
-        if (!pad_) {
-            int n = 0;
-            SDL_JoystickID* ids = SDL_GetGamepads(&n);
-            if (n > 0) {
-                pad_ = SDL_OpenGamepad(ids[0]);
-                if (pad_)
-                    device_name_ = SDL_GetGamepadName(pad_) ? SDL_GetGamepadName(pad_) : "SDL gamepad";
-            }
-            SDL_free(ids);
-        }
-        if (pad_ && !SDL_GamepadConnected(pad_)) {
-            SDL_CloseGamepad(pad_);
-            pad_ = nullptr;
-            device_name_ = "Keyboard";
-        }
-        if (pad_) {
-            // SDL reports buttons by position. By position: the Switch layout. By letter (default): each face button's
-            // printed label (a Switch Pro pad ends up the same; PlayStation: cross = A, circle = B, square = X,
-            // triangle = Y; unknown labels count as an Xbox pad).
-            auto face = [&](SDL_GamepadButton s, u64 by_pos, u64 xbox) -> u64 {
-                if (button_layout_ == 1)
-                    return by_pos;
-                switch (SDL_GetGamepadButtonLabel(pad_, s)) {
-                case SDL_GAMEPAD_BUTTON_LABEL_A: case SDL_GAMEPAD_BUTTON_LABEL_CROSS: return A;
-                case SDL_GAMEPAD_BUTTON_LABEL_B: case SDL_GAMEPAD_BUTTON_LABEL_CIRCLE: return B;
-                case SDL_GAMEPAD_BUTTON_LABEL_X: case SDL_GAMEPAD_BUTTON_LABEL_SQUARE: return X;
-                case SDL_GAMEPAD_BUTTON_LABEL_Y: case SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE: return Y;
-                default: return xbox;
-                }
-            };
-            const bool wheel = SDL_GetGamepadButton(pad_, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) ||
-                               SDL_GetGamepadAxis(pad_, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 8000 ||
-                               SDL_GetGamepadAxis(pad_, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 8000;
-            const SDL_GamepadButton fs[4] = {SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST,
-                                             SDL_GAMEPAD_BUTTON_NORTH};
-            const u64 by_pos[4] = {B, A, Y, X}, xbox[4] = {A, B, X, Y};
-            for (int f = 0; f < 4; f++)
-                p.buttons |= Face(f, SDL_GetGamepadButton(pad_, fs[f]), face(fs[f], by_pos[f], xbox[f]), by_pos[f], wheel);
-            pad = true;
-            struct {
-                SDL_GamepadButton s;
-                u64 b;
-            } map[] = {
-                {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, L},
-                {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, R}, {SDL_GAMEPAD_BUTTON_START, Plus},
-                {SDL_GAMEPAD_BUTTON_BACK, Minus}, {SDL_GAMEPAD_BUTTON_LEFT_STICK, LStick},
-                {SDL_GAMEPAD_BUTTON_RIGHT_STICK, RStick}, {SDL_GAMEPAD_BUTTON_DPAD_UP, Up},
-                {SDL_GAMEPAD_BUTTON_DPAD_DOWN, Down}, {SDL_GAMEPAD_BUTTON_DPAD_LEFT, Left},
-                {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, Right},
-            };
-            for (auto& m : map)
-                if (SDL_GetGamepadButton(pad_, m.s))
-                    p.buttons |= m.b;
-            if (SDL_GetGamepadAxis(pad_, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 8000) p.buttons |= ZL;
-            if (SDL_GetGamepadAxis(pad_, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 8000) p.buttons |= ZR;
-            Stick(SDL_GetGamepadAxis(pad_, SDL_GAMEPAD_AXIS_LEFTX), -SDL_GetGamepadAxis(pad_, SDL_GAMEPAD_AXIS_LEFTY), left_dz_ * 32767 / 100,
-                  1.0, p.lx, p.ly);
-            Stick(SDL_GetGamepadAxis(pad_, SDL_GAMEPAD_AXIS_RIGHTX), -SDL_GetGamepadAxis(pad_, SDL_GAMEPAD_AXIS_RIGHTY), right_dz_ * 32767 / 100,
-                  1.0, p.rx, p.ry);
-            const bool moved = std::abs(p.lx) > 8000 || std::abs(p.ly) > 8000 || std::abs(p.rx) > 8000 || std::abs(p.ry) > 8000;
-            if (p.buttons || moved || !pad_seen_) {
-                switch (SDL_GetGamepadType(pad_)) {
-                case SDL_GAMEPAD_TYPE_PS3: case SDL_GAMEPAD_TYPE_PS4: case SDL_GAMEPAD_TYPE_PS5:
-                    act[int(hle::prompts::Device::PlayStation)] = true;
-                    break;
-                case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
-                case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT: case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
-                    act[int(hle::prompts::Device::Switch)] = true;
-                    break;
-                default:
-                    act[int(hle::prompts::Device::Xbox)] = true;
-                }
-            }
-        }
     }
+    SyncSdlPads(backend_ == core::InputBackend::XInput);
+    if (ReadSdlPads(p, act))
+        pad = true;
     if (!pad)
         std::fill(std::begin(face_), std::end(face_), 0);
     pad_seen_ = pad;

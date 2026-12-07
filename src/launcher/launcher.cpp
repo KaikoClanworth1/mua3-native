@@ -968,7 +968,7 @@ void SettingsTab(LauncherState& st) {
     }
     if (ImGui::CollapsingHeader("Controls", ImGuiTreeNodeFlags_DefaultOpen)) {
         int i = int(c.input);
-        const char* names[] = {"XInput (Xbox controllers)", "SDL3 (PlayStation, Switch Pro, generic)"};
+        const char* names[] = {"Auto (Xbox, PlayStation, Switch Pro, generic)", "SDL3 only (every controller through SDL)"};
         if (ImGui::Combo("Controller", &i, names, 2))
             c.input = core::InputBackend(i);
         ImGui::SliderInt("Camera speed", &c.camera_speed, 10, 200, "%d%%");

@@ -303,7 +303,9 @@ The title screen's SYSTEM submenu (SAVE, LOAD, OPTIONS, TIPS, GALLERY; title men
   moving a mod) sets only the cursor's index (its vfunc +0x60, main+0x6bad00): the row highlight and info line stay
   on row 0 (kCursorShow main+0x7cc0d0 called from a hook crashes in the row layout, main+0x7cd420; vfunc +0x1d8 does
   not move them).
-- **CONTROLS**: CONTROLLER TYPE (XInput / SDL, after a restart), BUTTONS (`[input] button_layout`: XBOX LETTERS = 0,
+- **CONTROLS**: CONTROLLER TYPE (`[input] input_backend`: AUTO = 0, Xbox pads through XInput and every other SDL gamepad,
+  PlayStation / Switch Pro / generic, through SDL; SDL ONLY = 1, every pad through SDL; pads are opened as they connect,
+  each logged as "Controller connected: <name> (<type>, SDL)"; after a restart), BUTTONS (`[input] button_layout`: XBOX LETTERS = 0,
   the button the game shows; SWITCH POSITIONS = 1, the Switch's layout; live; with R, ZR or ZL held (the skill,
   team-up and emote wheels) the face buttons go by position in both, since those wheels show their choices by
   position without letters) and CAMERA SPEED (10-200%, 100% =
