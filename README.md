@@ -69,6 +69,11 @@ If you enjoy the port: [Patreon](https://www.patreon.com/c/KaikoClanworth) ·
 [Ko-fi](https://ko-fi.com/kaikoclanworth) ·
 [PayPal](https://www.paypal.com/donate/?hosted_button_id=MS4C2WC38N3W2)
 
+## Credits
+
+- **PlayStation and Xbox button prompts and controller screens:** based on CREDIT_NAME's hand-made controller icon
+  set for the game, used with permission. The controller drawings and the keyboard and mouse icons are our own.
+
 ## Legal
 
 *Marvel Ultimate Alliance 3: The Black Order* is © MARVEL, © Nintendo, developed by KOEI TECMO GAMES. This is an

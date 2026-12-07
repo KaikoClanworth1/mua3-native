@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include "core/hle/menu_mods.h"
+#include "core/hle/pad_art.h"
 #include "core/hle/mods.h"
 #include "core/hle/service.h"
 #include "core/hle/video_output.h"
@@ -651,6 +652,7 @@ public:
             const size_t n = size_t(std::min<u64>(size, e.off + e.size - rel));
             HostRead(e.host, rel - e.off, dst, n);
             hle::menu::PatchRomfsRead(e.host, rel - e.off, dst, n);
+            hle::pad_art::PatchRomfsRead(e.host, rel - e.off, dst, n);
             dst += n, off += n, size -= n;
         }
     }

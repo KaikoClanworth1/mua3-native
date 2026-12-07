@@ -117,6 +117,7 @@ void Input::SyncSdlPads(bool skip_xbox) {
         if (SDL_Gamepad* g = SDL_OpenGamepad(ids[i])) {
             const char* name = SDL_GetGamepadName(g);
             LOG_INFO("Input", "Controller connected: {} ({}, SDL)", name ? name : "?", TypeName(SDL_GetGamepadType(g)));
+            hle::prompts::SetConnectedPad(PromptDevice(SDL_GetGamepadType(g)));
             next.push_back({u32(ids[i]), g, true});
         } else {
             LOG_WARN("Input", "Controller {} could not be opened: {}", u32(ids[i]), SDL_GetError());
@@ -279,6 +280,8 @@ void Input::Update(bool focused) {
                                std::abs(g.sThumbRX) > 12000 || std::abs(g.sThumbRY) > 12000;
             if (g.wButtons || g.bLeftTrigger > 64 || g.bRightTrigger > 64 || moved || !pad_seen_)
                 act[int(hle::prompts::Device::Xbox)] = true;
+            if (!pad_seen_)
+                hle::prompts::SetConnectedPad(hle::prompts::Device::Xbox);
             device_name_ = fmt::format("XInput controller {}", i + 1);
             break;
         }

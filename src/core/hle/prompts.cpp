@@ -16,6 +16,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -25,6 +26,7 @@
 #include "common/common.h"
 #include "core/hle/keybinds.h"
 #include "core/hle/menu_label.h"
+#include "core/hle/pad_art.h"
 #include "core/hle/prompt_art.h"
 #include "core/hle/mods.h"
 #include "gpu/formats.h"
@@ -426,6 +428,7 @@ std::vector<Location> g_locations;
 std::map<u32, std::vector<u32>> g_swizzle; // block height log2 -> guest offset of each linear block (64 x 64)
 std::atomic<bool> g_ready{false};
 Device g_device = Device::Switch;
+std::atomic<Device> g_connected_pad{Device::Switch};
 int g_layout = 0;
 
 int WantedSet() {
@@ -604,18 +607,32 @@ void Build() {
         {"btn_Minus_icon", OnButton(ViewSymbol(kCx, kCy, 1))}, {"btn_Plus_JOY_icon", Alone(MenuSymbol(32, 32, 1.1f))},
         {"btn_Minus_JOY_icon", Alone(ViewSymbol(32, 32, 1.1f))}, {"btn_dir_all_ABXY_icon", Diamond()},
     };
-    // prompt_art's Xbox and PlayStation icons first (ours above stay the Xbox fallback)
+    // pad_art (the hand-made pad set applied onto the game's own icons) first, then prompt_art's Xbox and PlayStation
+    // icons (ours above stay the Xbox fallback)
     std::vector<std::string> names;
+    std::map<std::string, Blocks, std::less<>> own; // the game's own blocks, copied so pad_art reads them without the lock
     {
         std::lock_guard lk(g_mutex);
-        for (const Icon& ic : g_icons)
+        for (const Icon& ic : g_icons) {
             names.push_back(ic.name);
+            own[ic.name] = ic.blocks[kSwitch];
+        }
     }
+    const auto game_blocks = [&](std::string_view name) -> const u8* {
+        const auto it = own.find(name);
+        return it == own.end() || it->second.size() != size_t(kBytes) ? nullptr : it->second.data();
+    };
+    const auto pad_icon = [&](bool ps, const std::string& n, int lay) {
+        Blocks b = FromArt(pad_art::Icon(ps ? pad_art::Pad::PlayStation : pad_art::Pad::Xbox, n, lay, game_blocks));
+        if (b.empty())
+            b = FromArt(prompt_art::PadIcon(ps ? prompt_art::Pad::PlayStation : prompt_art::Pad::Xbox, n, lay));
+        return b;
+    };
     std::map<std::string, Blocks> art[kSets];
     for (const std::string& n : names)
         for (int lay = 0; lay < 2; lay++) {
-            art[lay ? kXboxPositions : kXboxLetters][n] = FromArt(prompt_art::PadIcon(prompt_art::Pad::Xbox, n, lay));
-            art[lay ? kPsPositions : kPsLetters][n] = FromArt(prompt_art::PadIcon(prompt_art::Pad::PlayStation, n, lay));
+            art[lay ? kXboxPositions : kXboxLetters][n] = pad_icon(false, n, lay);
+            art[lay ? kPsPositions : kPsLetters][n] = pad_icon(true, n, lay);
         }
     std::lock_guard lk(g_mutex);
     for (Icon& ic : g_icons) {
@@ -734,6 +751,9 @@ void SetLayout(int layout) {
     }
     Apply();
 }
+
+void SetConnectedPad(Device d) { g_connected_pad = d; }
+Device ConnectedPad() { return g_connected_pad; }
 
 Device CurrentDevice() {
     std::lock_guard lk(g_mutex);
