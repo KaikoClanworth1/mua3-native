@@ -3693,8 +3693,13 @@ int BuildShadersAhead(const fs::path& game_dir) {
         }
         say("Finding the game's shader programs...");
         const size_t n = shader::HarvestPrograms(shaders, dump);
-        std::ofstream(marker) << n << "\n";
         say(fmt::format("{} vertex/pixel programs found in the game data", n));
+        // A good copy of 4.0.1 has 3751; a copy decrypted with a wrong key gave 22 (#29). The setup stops on code 5.
+        if (n < 1000) {
+            say("Too few: the game's shader files look damaged (a good copy has 3751).");
+            return 5;
+        }
+        std::ofstream(marker) << n << "\n";
     }
     // 2. programs the harvest cannot find (all compute programs, a few vertex/pixel ones): at the locations
     // learned from play, read from this install

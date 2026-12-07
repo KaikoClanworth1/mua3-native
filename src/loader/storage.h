@@ -95,6 +95,8 @@ public:
                 std::vector<Subsection> subs, u64 subs_end);
     u64 Size() const override { return virt_size_; }
     void Read(u64 offset, u8* dst, size_t size) const override;
+    // Where bytes [offset, offset + size) come from: 1 = the base game, 2 = the update, 3 = both (dump checks).
+    int Sources(u64 offset, u64 size) const;
 
 private:
     void ReadPatch(u64 offset, u8* dst, size_t size) const;

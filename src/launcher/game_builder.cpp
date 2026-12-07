@@ -13,6 +13,7 @@
 #include <shellapi.h>
 
 #include "loader/formats.h"
+#include "loader/verify.h"
 
 namespace builder {
 
@@ -780,7 +781,10 @@ bool BuildGame(const Paths& p, int jobs, Progress& prog) {
     stage("Preparing the game's shaders (up to half an hour on a hard disk)");
     if (const int rc = Run(W(Q(p.out_exe) + " --build-shaders " + Q(fs::absolute(p.game_dir))), nullptr, log,
                            BELOW_NORMAL_PRIORITY_CLASS, &prog.cancel);
-        rc != 0)
+        rc == 5) // (the harvest found almost none of the game's shader programs: damaged game files)
+        return fail(std::string("Your game files look damaged: the game's shader programs could not be read (see "
+                                "build_shaders.log). ") + loader::kRedumpAdvice);
+    else if (rc != 0)
         note(prog.cancel ? "Shader preparation cancelled: the game prepares them as it runs."
                          : fmt::format("Shader preparation failed (code {}): the game prepares them as it runs.", rc));
     const double mins = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / 60.0;

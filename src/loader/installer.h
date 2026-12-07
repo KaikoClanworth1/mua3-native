@@ -30,6 +30,9 @@ struct InstallOptions {
     bool extract_romfs = true;
     std::vector<fs::path> files; // the dumps to install, picked one by one (base game, update, DLC)
     fs::path keys_file;          // prod.keys picked directly (title.keys is looked for next to it)
+    // Developers (nxextract --origin-list): writes "path<TAB>size<TAB>sources" for every RomFS file, sources 1 = base
+    // game, 2 = update, 3 = both; the dump checks' table (loader/verify_table.inc) is made from it.
+    fs::path origin_list;
 };
 
 // Scans the dumps, decrypts and extracts ExeFS, RomFS (with the update applied), control data and DLC.

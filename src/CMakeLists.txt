@@ -6,6 +6,7 @@ add_library(nxloader STATIC
     loader/storage.cpp
     loader/formats.cpp
     loader/installer.cpp
+    loader/verify.cpp
 )
 target_include_directories(nxloader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # Version shown in the launcher, logs, crash files and problem reports: git describe at configure time.

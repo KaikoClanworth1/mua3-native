@@ -127,6 +127,17 @@ void BktrStorage::ReadPatch(u64 offset, u8* dst, size_t size) const {
     }
 }
 
+int BktrStorage::Sources(u64 offset, u64 size) const {
+    int mask = 0;
+    auto it = std::upper_bound(relocs_.begin(), relocs_.end(), offset,
+                               [](u64 o, const Relocation& r) { return o < r.virt; });
+    if (it != relocs_.begin())
+        --it;
+    for (; it != relocs_.end() && it->virt < offset + size; ++it)
+        mask |= it->index == 0 ? 1 : 2;
+    return mask;
+}
+
 void BktrStorage::Read(u64 offset, u8* dst, size_t size) const {
     while (size) {
         if (offset >= virt_size_) {

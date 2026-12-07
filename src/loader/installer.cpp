@@ -357,6 +357,19 @@ bool InstallGame(const InstallOptions& opts, InstallProgress& prog, std::string&
     StoragePtr romfs;
     if (const int si = program->FindSection(0); si >= 0)
         romfs = program->RomfsStorage(si);
+    if (romfs && !opts.origin_list.empty()) {
+        const int si = program->FindSection(0);
+        auto bktr = std::dynamic_pointer_cast<const BktrStorage>(program->SectionStorage(si));
+        const auto& hdr = program->GetSection(si).header;
+        u32 levels = 0;
+        u64 level_off = 0;
+        std::memcpy(&levels, &hdr[0x14], 4);
+        std::memcpy(&level_off, &hdr[0x18 + (levels - 2) * 0x18], 8);
+        std::ofstream list(opts.origin_list);
+        if (auto files = ParseRomfs(*romfs))
+            for (auto& f : *files)
+                list << f.path << '\t' << f.size << '\t' << (bktr ? bktr->Sources(level_off + f.offset, f.size) : 1) << '\n';
+    }
     StoragePtr control_romfs;
     if (control)
         if (const int si = control->nca->FindSection(0); si >= 0)

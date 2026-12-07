@@ -26,6 +26,7 @@
 #include "launcher/game_builder.h"
 #include "launcher/report.h"
 #include "loader/installer.h"
+#include "loader/verify.h"
 #include "platform/platform.h"
 #include "core/hle/mods.h"
 #include "setup/install_ops.h"
@@ -1117,6 +1118,22 @@ void BuildThread(Wizard& w, std::vector<fs::path> files, fs::path keys) {
             return fail(w.install.cancel ? "Cancelled." : "Installing the game data failed: " + err);
     }
     SetStep(w, Step::Translate);
+    // the dump checks (#29, #32, #35): a copy decrypted with a wrong key has the right files and sizes but garbage
+    // inside, and the game crashed at boot. Known hashes of a few files say so before the build.
+    {
+        w.build.Stage("Checking your game files");
+        const loader::DataCheck chk = loader::CheckGameData(game, false);
+        for (auto& l : chk.lines) {
+            Log(w, "Check failed: " + l);
+            LOG_WARN("Setup", "game data check failed: {}", l);
+        }
+        LOG_INFO("Setup", "game data check: {} of {} checks failed", chk.failed, chk.checks);
+        if (!chk.Ok()) {
+            fs::remove(game / "install.json", ec); // (the next run extracts again, also from the same files)
+            return fail(chk.Message());
+        }
+        Log(w, fmt::format("Game files checked: all {} checks passed", chk.checks));
+    }
 
     // the game's settings: first install gets PC-friendly defaults; the language follows the choice here
     {

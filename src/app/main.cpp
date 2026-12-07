@@ -19,6 +19,7 @@
 #include "common/crash.h"
 #include "common/profiler.h"
 #include "core/config.h"
+#include "loader/verify.h"
 #include "core/kernel/kernel.h"
 #include "core/system.h"
 #include "core/hle/audio_output.h"
@@ -907,6 +908,22 @@ int main(int argc, char** argv) {
     // Proton / Wine: an install copied from a PC gets the graphics driver's shader step once, before the game boots
     if (!headless)
         gpu::PrepareDriverOnFirstStart(cfg.game_dir);
+
+    // The dump checks (#29, #32, #35): the first files the game reads, against known hashes (about 150 KB). A copy
+    // decrypted with a wrong key crashed 1.6 s in, on SHADERLIB/2DShader.spkg; now it stops with what to re-dump.
+    // MUA3_SKIP_DATA_CHECK=1 skips it (developers with edited game files).
+    if (!std::getenv("MUA3_SKIP_DATA_CHECK")) {
+        const loader::DataCheck chk = loader::CheckGameData(cfg.game_dir, true);
+        if (!chk.Ok()) {
+            for (auto& l : chk.lines)
+                LOG_ERROR("Main", "game data check failed: {}", l);
+            LOG_ERROR("Main", "{}", chk.Message());
+            if (!headless && !std::getenv("MUA3_HEADLESS")) // (test runs: the log only)
+                MessageBoxA(nullptr, chk.Message().c_str(), "MUA3 Native", MB_ICONERROR);
+            return 3;
+        }
+        LOG_INFO("Main", "game data check: {} checks passed", chk.checks);
+    }
 
     core::System sys(cfg);
     std::string error;

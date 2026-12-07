@@ -22,6 +22,8 @@ int main(int argc, char** argv) {
             common::SetLogLevel(common::LogLevel::Debug);
         else if (a == "--file" && i + 1 < argc) // install exactly these dumps (repeat it) instead of isos_dir
             o.files.push_back(fs::u8path(argv[++i]));
+        else if (a == "--origin-list" && i + 1 < argc) // developers: base / update origin of each RomFS file
+            o.origin_list = fs::u8path(argv[++i]);
         else if (a == "--keys-file" && i + 1 < argc)
             o.keys_file = fs::u8path(argv[++i]);
         else if (pos == 0)

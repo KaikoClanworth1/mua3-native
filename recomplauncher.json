@@ -8,13 +8,15 @@
       "id": "game",
       "label": "Your Marvel Ultimate Alliance 3: The Black Order base game for Switch (.nsp or .xci).",
       "role": "game",
-      "formats": [{ "type": "file", "extensions": ["nsp", "xci"], "requires": ["keys"] }]
+      "formats": [{ "type": "file", "extensions": ["nsp", "xci"], "requires": ["keys"] }],
+      "check": { "ids": ["010060700AC50000"] }
     },
     {
       "id": "update",
       "label": "The game's 4.0.1 update (.nsp).",
       "role": "update",
-      "formats": [{ "type": "file", "extensions": ["nsp"], "requires": ["keys"] }]
+      "formats": [{ "type": "file", "extensions": ["nsp"], "requires": ["keys"] }],
+      "check": { "ids": ["010060700AC50800"] }
     },
     {
       "id": "dlc",
