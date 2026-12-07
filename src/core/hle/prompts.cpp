@@ -755,6 +755,11 @@ void SetLayout(int layout) {
 void SetConnectedPad(Device d) { g_connected_pad = d; }
 Device ConnectedPad() { return g_connected_pad; }
 
+int CurrentLayout() {
+    std::lock_guard lk(g_mutex);
+    return g_layout;
+}
+
 Device CurrentDevice() {
     std::lock_guard lk(g_mutex);
     return g_device;
