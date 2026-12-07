@@ -71,7 +71,7 @@ If you enjoy the port: [Patreon](https://www.patreon.com/c/KaikoClanworth) ·
 
 ## Credits
 
-- **PlayStation and Xbox button prompts and controller screens:** based on CREDIT_NAME's hand-made controller icon
+- **PlayStation and Xbox button prompts and controller screens:** based on ak2yny's hand-made controller icon
   set for the game, used with permission. The controller drawings and the keyboard and mouse icons are our own.
 
 ## Legal

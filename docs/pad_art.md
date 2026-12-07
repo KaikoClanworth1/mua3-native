@@ -1,6 +1,6 @@
 # Pad art: PlayStation and Xbox prompts and controller screens
 
-Based on CREDIT_NAME's hand-made controller icon set for the game (PlayStation and Xbox One versions of the button
+Based on ak2yny's hand-made controller icon set for the game (PlayStation and Xbox One versions of the button
 icons and of the screens that picture a controller), used with permission. The controller drawings are our own.
 
 ## What the player sees
