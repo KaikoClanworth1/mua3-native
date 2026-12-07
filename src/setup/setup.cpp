@@ -1120,15 +1120,23 @@ void BuildThread(Wizard& w, std::vector<fs::path> files, fs::path keys) {
     SetStep(w, Step::Translate);
     // the dump checks (#29, #32, #35): a copy decrypted with a wrong key has the right files and sizes but garbage
     // inside, and the game crashed at boot. Known hashes of a few files say so before the build.
-    {
+    if (std::getenv("MUA3_SKIP_DATA_CHECK")) {
+        Log(w, "Game files not checked (MUA3_SKIP_DATA_CHECK)");
+        LOG_WARN("Setup", "game data check skipped: MUA3_SKIP_DATA_CHECK is set");
+    } else {
         w.build.Stage("Checking your game files");
         const loader::DataCheck chk = loader::CheckGameData(game, false);
+        if (!chk.skipped.empty()) { // (never "damaged" because of it: Proton players are not locked out)
+            Log(w, "Game file contents not checked: " + chk.skipped);
+            LOG_WARN("Setup", "game data check skipped: {}", chk.skipped);
+        }
         for (auto& l : chk.lines) {
             Log(w, "Check failed: " + l);
             LOG_WARN("Setup", "game data check failed: {}", l);
         }
         LOG_INFO("Setup", "game data check: {} of {} checks failed", chk.failed, chk.checks);
         if (!chk.Ok()) {
+            LOG_WARN("Setup", "{}", loader::kSkipHint);
             fs::remove(game / "install.json", ec); // (the next run extracts again, also from the same files)
             return fail(chk.Message());
         }

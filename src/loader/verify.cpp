@@ -29,33 +29,43 @@ std::string Hex(const u8* p, size_t n) {
 
 const char* const kRedumpAdvice =
     "Re-dump the base game and the 4.0.1 update, and make sure prod.keys matches your console.";
+const char* const kSkipHint =
+    "If you are sure your copy is fine, set the environment variable MUA3_SKIP_DATA_CHECK=1 to start without this check.";
 
-bool Sha256File(const fs::path& path, u8 out[32], u64* size) {
+HashResult Sha256File(const fs::path& path, u8 out[32], std::string* why) {
     std::ifstream f(path, std::ios::binary);
     if (!f)
-        return false;
+        return HashResult::Unreadable;
+    auto api = [&](const char* step, long status) {
+        if (why)
+            *why = fmt::format("{} failed (NTSTATUS {:#010x})", step, u32(status));
+        return HashResult::ApiError;
+    };
+    // (tests: a name BCrypt does not know, so the real error path runs)
+    const wchar_t* alg_name = std::getenv("MUA3_TEST_HASH_FAIL") ? L"MUA3_NO_SUCH_HASH" : BCRYPT_SHA256_ALGORITHM;
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_HASH_HANDLE h = nullptr;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0)
-        return false;
-    bool ok = BCryptCreateHash(alg, &h, nullptr, 0, nullptr, 0, 0) == 0;
+    if (const NTSTATUS st = BCryptOpenAlgorithmProvider(&alg, alg_name, nullptr, 0); st != 0)
+        return api("BCryptOpenAlgorithmProvider(SHA256)", st);
+    HashResult r = HashResult::Ok;
+    if (const NTSTATUS st = BCryptCreateHash(alg, &h, nullptr, 0, nullptr, 0, 0); st != 0)
+        r = api("BCryptCreateHash", st);
     std::vector<char> buf(1 << 20);
-    u64 total = 0;
-    while (ok && f) {
+    while (r == HashResult::Ok && f) {
         f.read(buf.data(), std::streamsize(buf.size()));
-        const auto n = f.gcount();
-        if (n > 0) {
-            ok = BCryptHashData(h, reinterpret_cast<PUCHAR>(buf.data()), ULONG(n), 0) == 0;
-            total += u64(n);
-        }
+        if (const auto n = f.gcount(); n > 0)
+            if (const NTSTATUS st = BCryptHashData(h, reinterpret_cast<PUCHAR>(buf.data()), ULONG(n), 0); st != 0)
+                r = api("BCryptHashData", st);
     }
-    ok = ok && f.eof() && BCryptFinishHash(h, out, 32, 0) == 0;
+    if (r == HashResult::Ok && !f.eof())
+        r = HashResult::Unreadable;
+    if (r == HashResult::Ok)
+        if (const NTSTATUS st = BCryptFinishHash(h, out, 32, 0); st != 0)
+            r = api("BCryptFinishHash", st);
     if (h)
         BCryptDestroyHash(h);
     BCryptCloseAlgorithmProvider(alg, 0);
-    if (size)
-        *size = total;
-    return ok;
+    return r;
 }
 
 std::string DataCheck::Message() const {
@@ -108,15 +118,26 @@ DataCheck CheckGameData(const fs::path& game_dir, bool launch) {
             p /= std::string(rest.substr(0, s));
             rest = s == std::string_view::npos ? std::string_view() : rest.substr(s + 1);
         }
-        u8 h[32];
-        u64 size = 0;
+        // the size first (no hashing needed), then the contents unless Windows' hashing failed earlier
+        std::error_code fec;
+        const u64 size = fs::file_size(p, fec);
         std::string why;
-        if (!Sha256File(p, h, &size))
+        if (fec)
             why = "missing or unreadable";
         else if (size != c.size)
             why = fmt::format("{} bytes, expected {}", size, c.size);
-        else if (Hex(h, 32) != c.sha256)
-            why = "contents differ from the game's";
+        else if (r.skipped.empty()) {
+            u8 h[32];
+            std::string api_error;
+            switch (Sha256File(p, h, &api_error)) {
+            case HashResult::Ok:
+                if (Hex(h, 32) != c.sha256)
+                    why = "contents differ from the game's";
+                break;
+            case HashResult::Unreadable: why = "missing or unreadable"; break;
+            case HashResult::ApiError: r.skipped = "Windows' SHA-256 hashing is not available: " + api_error; break;
+            }
+        }
         if (why.empty())
             continue;
         fail(fmt::format("romfs/{} ({}): {}", c.path, c.part == 'b' ? "base game" : c.part == 'u' ? "update" : "base game + update", why));

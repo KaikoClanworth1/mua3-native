@@ -914,10 +914,13 @@ int main(int argc, char** argv) {
     // MUA3_SKIP_DATA_CHECK=1 skips it (developers with edited game files).
     if (!std::getenv("MUA3_SKIP_DATA_CHECK")) {
         const loader::DataCheck chk = loader::CheckGameData(cfg.game_dir, true);
+        if (!chk.skipped.empty()) // (never "damaged" because of it: Proton players are not locked out)
+            LOG_WARN("Main", "game data check skipped: {}", chk.skipped);
         if (!chk.Ok()) {
             for (auto& l : chk.lines)
                 LOG_ERROR("Main", "game data check failed: {}", l);
             LOG_ERROR("Main", "{}", chk.Message());
+            LOG_ERROR("Main", "{}", loader::kSkipHint);
             if (!headless && !std::getenv("MUA3_HEADLESS")) // (test runs: the log only)
                 MessageBoxA(nullptr, chk.Message().c_str(), "MUA3 Native", MB_ICONERROR);
             return 3;
