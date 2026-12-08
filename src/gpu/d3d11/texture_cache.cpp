@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <map>
 #include <set>
+#include <unordered_map>
 
 #include "core/memory.h"
 #include "core/system.h"
@@ -298,6 +299,152 @@ static u64 ChangedPages(CachedTexture& t, std::vector<std::pair<u64, u64>>& out)
     return tracked;
 }
 
+// (#23) Texel buffers up to 1 MB are kept current by content, not by write tracking: once a frame their guest bytes are
+// compared with the copy uploaded (`shadow`), and the 256-byte chunks that differ are uploaded. The decal pass's
+// per-decal data (7 float4 rows a decal, ~230 KB in ST010) and its tile bounds missed the game's writes: no write was
+// seen on those pages (MUA3_TB_VERIFY showed six such buffers stale), so newly spawned decals stayed zero on the GPU, every
+// pixel of their tiles counted as inside the box, and the normals there came out NaN: the #23 squares. A memcmp of a few
+// hundred KB a frame. MUA3_TB_BY_CONTENT=0: write tracking only, as before. Returns true when it served the buffer.
+static bool TexelBufferByContent(ID3D11DeviceContext* ctx, CachedTexture& t, u64 addr, u64 frame) {
+    static const bool on = [] {
+        const char* e = std::getenv("MUA3_TB_BY_CONTENT");
+        return !(e && *e == '0');
+    }();
+    if (!on || !t.res)
+        return false;
+    D3D11_RESOURCE_DIMENSION dim{};
+    t.res->GetType(&dim);
+    if (dim != D3D11_RESOURCE_DIMENSION_BUFFER)
+        return false;
+    if (t.shadow_frame == frame)
+        return true;
+    t.shadow_frame = frame;
+    // (cost, logged every 600 frames: buffers compared, bytes, uploads, time on the GPU thread)
+    static u64 st_frame = frame, st_buffers = 0, st_bytes = 0, st_runs = 0, st_ns = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    struct Tally {
+        std::chrono::steady_clock::time_point t0;
+        u64 &ns;
+        ~Tally() { ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()); }
+    } tally{t0, st_ns};
+    if (frame - st_frame >= 600) {
+        LOG_INFO("Texture", "texel buffers by content, last {} frames: {:.1f} buffers / {:.0f} KB compared and {:.1f} "
+                 "uploads a frame, {:.3f} ms a frame", frame - st_frame, double(st_buffers) / (frame - st_frame),
+                 double(st_bytes) / 1024 / (frame - st_frame), double(st_runs) / (frame - st_frame),
+                 double(st_ns) / 1e6 / (frame - st_frame));
+        st_frame = frame, st_buffers = st_bytes = st_runs = st_ns = 0;
+    }
+    st_buffers++;
+    D3D11_BUFFER_DESC bd;
+    static_cast<ID3D11Buffer*>(t.res.Get())->GetDesc(&bd);
+    const u32 n = bd.ByteWidth;
+    if (n == 0 || n > (1u << 20))
+        return false;
+    if (t.shadow.size() != n) { // first time: the whole buffer, as guest memory has it now
+        t.shadow.assign(n, 0);
+        G().ReadGpuPartial(addr, t.shadow.data(), n);
+        CountUpload(kUpTextureWhole, n);
+        ctx->UpdateSubresource(t.res.Get(), 0, nullptr, t.shadow.data(), 0, 0);
+        return true;
+    }
+    // Compared in place, range by range (the backing guest ranges in buffer order); a run of differing 256-byte chunks
+    // is copied into the shadow first and uploaded from there, so the GPU gets exactly what the shadow says it has
+    // (a write landing meanwhile shows up next frame).
+    constexpr u32 kChunk = 256;
+    u64 uploaded = 0, off = 0;
+    for (const auto& [a, size] : t.cpu_ranges) {
+        if (off >= n)
+            break;
+        const u32 seg = u32(std::min<u64>(size, n - off));
+        st_bytes += seg;
+        const u8* g = G().Mem().Ptr(a);
+        u8* sh = &t.shadow[size_t(off)];
+        for (u32 o = 0; o < seg;) {
+            const u32 len = std::min(kChunk, seg - o);
+            if (std::memcmp(g + o, sh + o, len) == 0) {
+                o += len;
+                continue;
+            }
+            u32 e = o + len; // a run of differing chunks: one update
+            while (e < seg && std::memcmp(g + e, sh + e, std::min(kChunk, seg - e)) != 0)
+                e += std::min(kChunk, seg - e);
+            std::memcpy(sh + o, g + o, e - o);
+            const D3D11_BOX box{u32(off) + o, 0, 0, u32(off) + e, 1, 1};
+            ctx->UpdateSubresource(t.res.Get(), 0, &box, sh + o, 0, 0);
+            CountUpload(kUpTexturePartial, e - o);
+            st_runs++;
+            uploaded += e - o;
+            o = e;
+        }
+        off += seg;
+    }
+    if (uploaded) {
+        g_texture_stats.partial.fetch_add(1, std::memory_order_relaxed);
+        g_texture_stats.reupload_bytes.fetch_add(uploaded, std::memory_order_relaxed);
+    }
+    return true;
+}
+
+// Debug switch MUA3_TB_VERIFY (#23: the decal pass read zeros for newly spawned decals from a texel buffer whose
+// cached copy had missed the game's writes): a texel buffer served unchanged (no write seen since its upload) is read
+// back from the GPU, at most every 30 frames per buffer, and compared with guest memory; a mismatch is logged with the
+// differing byte ranges (the first 40 buffers). =2 also has the stale copy refreshed (returns true).
+static bool VerifyTexelBuffer(ID3D11Device* dev, ID3D11DeviceContext* ctx, CachedTexture& t, u64 addr, u64 frame) {
+    static const int mode = [] {
+        const char* e = std::getenv("MUA3_TB_VERIFY");
+        return e ? std::atoi(e) : 0;
+    }();
+    if (!mode || !t.res)
+        return false;
+    D3D11_RESOURCE_DIMENSION dim{};
+    t.res->GetType(&dim);
+    if (dim != D3D11_RESOURCE_DIMENSION_BUFFER)
+        return false;
+    static std::unordered_map<const CachedTexture*, u64> last;
+    u64& l = last[&t];
+    if (l && frame - l < 30)
+        return false;
+    l = frame;
+    D3D11_BUFFER_DESC bd;
+    static_cast<ID3D11Buffer*>(t.res.Get())->GetDesc(&bd);
+    D3D11_BUFFER_DESC sd{bd.ByteWidth, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    Microsoft::WRL::ComPtr<ID3D11Buffer> staging;
+    if (FAILED(dev->CreateBuffer(&sd, nullptr, &staging)))
+        return false;
+    ctx->CopyResource(staging.Get(), t.res.Get());
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m)))
+        return false;
+    std::vector<u8> guest(bd.ByteWidth, 0);
+    G().ReadGpuPartial(addr, guest.data(), guest.size());
+    const u8* gpu = static_cast<const u8*>(m.pData);
+    std::string ranges;
+    u64 bad = 0;
+    int shown = 0;
+    for (u32 o = 0; o < bd.ByteWidth;) {
+        if (gpu[o] == guest[o]) {
+            o++;
+            continue;
+        }
+        u32 e = o;
+        while (e < bd.ByteWidth && gpu[e] != guest[e])
+            e++;
+        bad += e - o;
+        if (shown++ < 4)
+            ranges += fmt::format(" {:#x}+{:#x}", o, e - o);
+        o = e;
+    }
+    ctx->Unmap(staging.Get(), 0);
+    if (!bad)
+        return false;
+    static int logged = 0;
+    if (logged++ < 40)
+        LOG_WARN("Texture", "texel buffer {:#x} ({} bytes) stale on the GPU: {} bytes differ from guest memory ({} ranges:{})"
+                 " though no write was seen since its upload{}", addr, bd.ByteWidth, bad, shown, ranges,
+                 mode >= 2 ? "; refreshed" : "");
+    return mode >= 2;
+}
+
 ID3D11ShaderResourceView* TextureCache::Get(const TicEntry& tic, const shader::TextureUse& use, u32& swizzle) {
     if (has_done_.load(std::memory_order_acquire))
         InstallAsync();
@@ -413,9 +560,16 @@ ID3D11ShaderResourceView* TextureCache::Get(const TicEntry& tic, const shader::T
     }
     if (it != textures_.end()) {
         // Re-decode if the CPU wrote to the guest copy since we uploaded it (e.g. glyph caches).
+        if (use.dim == shader::TexDim::Buffer && TexelBufferByContent(ctx_, *it->second, addr, frame_)) {
+            VerifyTexelBuffer(dev_, ctx_, *it->second, addr, frame_); // (MUA3_TB_VERIFY: still stale?)
+            it->second->last_use = frame_;
+            return it->second->srv.Get();
+        }
         bool dirty = false;
         for (auto& [a, s] : it->second->cpu_ranges)
             dirty |= G().Mem().ConsumeDirty(a, s);
+        if (!dirty && VerifyTexelBuffer(dev_, ctx_, *it->second, addr, frame_))
+            dirty = true; // (MUA3_TB_VERIFY=2: a stale copy found is refreshed below)
         if (!dirty) {
             it->second->last_use = frame_;
             return it->second->srv.Get();
@@ -427,7 +581,10 @@ ID3D11ShaderResourceView* TextureCache::Get(const TicEntry& tic, const shader::T
         changed.clear();
         if (!no_hash && !t.page_hash.empty()) {
             tracked_bytes += ChangedPages(t, changed);
-            if (changed.empty()) {
+            if (changed.empty() && VerifyTexelBuffer(dev_, ctx_, t, addr, frame_)) {
+                // (MUA3_TB_VERIFY=2) the hashes say unchanged, the GPU copy differs: all of it again
+                t.page_hash.clear();
+            } else if (changed.empty()) {
                 t.last_use = frame_;
                 unchanged_rewrites++;
                 g_texture_stats.unchanged.fetch_add(1, std::memory_order_relaxed);

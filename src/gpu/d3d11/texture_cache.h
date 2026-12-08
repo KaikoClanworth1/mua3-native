@@ -50,6 +50,9 @@ struct CachedTexture {
     bool updatable = false; // DEFAULT usage: rewrites are decoded into it in place
     bool dma_dirty = false; // (updatable) guest memory under it was rewritten by the GPU or DMA: decode again on use
     std::vector<u64> page_hash; // per backing 4 KiB page, as decoded (rewrites that change nothing are skipped)
+    // (texel buffers, #23) the bytes the GPU copy holds, compared with guest memory once a frame (TexelBufferByContent)
+    std::vector<u8> shadow;
+    u64 shadow_frame = ~0ull;
 };
 
 class TextureCache {
