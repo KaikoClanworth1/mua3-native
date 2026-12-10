@@ -383,7 +383,12 @@ private:
             return fmt::format("InterlockedAdd({}, {}, {});", dst, v, orig);
         }
     }
-    u32 SmemWords() const { return std::max<u32>(opt_.shared_bytes / 4, 1); }
+    // Shared memory words. Graphics stages have none on the Switch, yet a few of the game's vertex shaders carry
+    // LDS/STS (RecompLauncher report: vs 141a406a2c4c5b79, "undeclared identifier 'smem'", effects invisible): they
+    // get a small array of their own per invocation (declared with the other statics), so they compile.
+    u32 SmemWords() const {
+        return stage_ == Stage::Compute ? std::max<u32>(opt_.shared_bytes / 4, 1) : 256u;
+    }
     bool uses_vertex_id_ = false, uses_instance_id_ = false;
 };
 
@@ -2043,7 +2048,20 @@ void Translator::EmitInstruction(u32 pc, u64 insn, Op op) {
         const u32 off = u32(Bits(insn, 30, 22)) << 2;
         Line(fmt::format("tmpu.w = (({} + {}) >> 2u) % {}u;", R(a), Hex(off), SmemWords()));
         Line(fmt::format("tmpu.z = {};", R(u32(Bits(insn, 20, 8)))));
-        Line(AtomicOp(aop, "smem[tmpu.w]", "tmpu.z", "tmpu.y"));
+        if (stage_ == Stage::Compute) {
+            Line(AtomicOp(aop, "smem[tmpu.w]", "tmpu.z", "tmpu.y"));
+        } else { // one invocation's own array (see SmemWords): a plain read-modify-write
+            static const char* const kOps[9] = {"tmpu.y + tmpu.z", "min(tmpu.y, tmpu.z)", "max(tmpu.y, tmpu.z)",
+                                                nullptr, nullptr, "tmpu.y & tmpu.z", "tmpu.y | tmpu.z",
+                                                "tmpu.y ^ tmpu.z", "tmpu.z"};
+            const char* e = aop < 9 ? kOps[aop] : nullptr;
+            if (!e) {
+                res_.unimplemented.insert(fmt::format("ATOM_op{}", aop));
+                e = "tmpu.y + tmpu.z";
+            }
+            Line("tmpu.y = smem[tmpu.w];");
+            Line(fmt::format("smem[tmpu.w] = {};", e));
+        }
         SetR(d, "tmpu.y");
         return;
     }
@@ -2952,6 +2970,8 @@ bool Translator::Run() {
         decls += "static bool cc_z = false, cc_s = false, cc_c = false, cc_o = false;\n";
     if (uses_lmem_)
         decls += "static uint lmem[1024];\n";
+    if (uses_smem_ && stage_ != Stage::Compute)
+        decls += fmt::format("static uint smem[{}];\n", SmemWords());
     for (u32 t : fwd_used_)
         decls += fmt::format("static bool fwd{} = false;\n", t);
     decls += "static uint3 local_id = uint3(0u, 0u, 0u);\nstatic uint3 group_id = uint3(0u, 0u, 0u);\n";
