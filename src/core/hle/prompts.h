@@ -3,6 +3,8 @@
 // replaced with icons drawn here in the same style (Xbox letters by default), and rewritten in place when the player
 // switches devices or BUTTONS layouts.
 #pragma once
+#include <filesystem>
+
 #include "common/common.h"
 
 namespace hle::prompts {
@@ -25,5 +27,12 @@ int CurrentLayout();
 void SetConnectedPad(Device d);
 Device ConnectedPad();
 const char* DeviceName(Device d);
+
+// A read of `n` bytes at `off` of the RomFS file `host`, already in `dst`. In the game's text (UI/string/mes_*.bin),
+// with BUTTONS by letter on an Xbox or PlayStation pad, a face button written right after R, ZR or ZL ("R + Y
+// ability") becomes the button in that position (#14): while one of those is held the face buttons go by position
+// (platform Input::Face), so the left button, Xbox X / square, is the game's Y. Not live: a change shows the next time
+// the game reads that text.
+void PatchTextRead(const std::filesystem::path& host, u64 off, u8* dst, size_t n);
 
 } // namespace hle::prompts

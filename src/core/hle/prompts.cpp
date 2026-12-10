@@ -765,6 +765,57 @@ Device CurrentDevice() {
     return g_device;
 }
 
+void PatchTextRead(const std::filesystem::path& host, u64 off, u8* dst, size_t n) {
+    const std::string file = host.filename().string();
+    if (file.rfind("mes_", 0) != 0 || CurrentLayout() != 0)
+        return;
+    Device dev = CurrentDevice();
+    if (dev == Device::Switch)
+        dev = ConnectedPad(); // (the title screen before any touch: the pad plugged in)
+    if (dev != Device::Xbox && dev != Device::PlayStation)
+        return;
+    // UTF-16LE characters from an even file offset. The strings write a button as ^08~NAME~.
+    const size_t first = size_t(off & 1);
+    const size_t count = n > first ? (n - first) / 2 : 0;
+    auto ch = [&](size_t i) -> char16_t {
+        char16_t c;
+        std::memcpy(&c, dst + first + i * 2, 2);
+        return c;
+    };
+    auto tag = [&](size_t i, std::u16string_view name) { // ^08~name~ at i: the index after it, or 0
+        const std::u16string t = u"^08~" + std::u16string(name) + u"~";
+        if (i + t.size() > count)
+            return size_t(0);
+        for (size_t k = 0; k < t.size(); k++)
+            if (ch(i + k) != t[k])
+                return size_t(0);
+        return i + t.size();
+    };
+    int swapped = 0;
+    for (size_t i = 0; i + 4 < count; i++) {
+        if (ch(i) != u'^')
+            continue;
+        size_t j = 0;
+        for (std::u16string_view w : {u"R", u"ZR", u"ZL"})
+            if ((j = tag(i, w)))
+                break;
+        if (!j)
+            continue;
+        for (int k = 0; k < 3 && j < count && (ch(j) == u' ' || ch(j) == u'+' || ch(j) == u'＋'); k++)
+            j++;
+        for (char16_t f : {u'A', u'B', u'X', u'Y'}) {
+            if (!tag(j, std::u16string(1, f) + u"_BTN"))
+                continue;
+            const char16_t to = f == u'A' ? u'B' : f == u'B' ? u'A' : f == u'X' ? u'Y' : u'X';
+            std::memcpy(dst + first + (j + 4) * 2, &to, 2);
+            swapped++;
+            break;
+        }
+    }
+    if (swapped)
+        LOG_INFO("Prompts", "{}: {} face button(s) after R / ZR / ZL shown by position", file, swapped);
+}
+
 const char* DeviceName(Device d) {
     switch (d) {
     case Device::Xbox: return "Xbox";
