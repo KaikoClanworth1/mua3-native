@@ -37,7 +37,8 @@ constexpr u64 kSelectVtable = 0x2113d60;
 constexpr u64 kPlaySound = 0x563690;     // (sound player, id)
 constexpr u64 kSoundVar = 0x2188cc0;     // GOT entry: the sound player is at *this + 0x168
 constexpr u32 kSoundNo = 0x8de37b5e;     // the game's "not available" sound
-constexpr u32 kItemOnline = 1;
+constexpr u64 kLocalFlag = 0x3ee540;     // (0) -> the save flag LOCAL needs (bits 0-1 set: open)
+constexpr u32 kItemOnline = 1, kItemLocal = 2;
 
 core::Memory* g_mem = nullptr;
 u64 g_main = 0;
@@ -55,6 +56,19 @@ void SelectA(State& s) {
             LOG_INFO("Coop", "ONLINE is not available: A refused");
             menu::GuestCall(s, g_main + kPlaySound, {R64(g_main + kSoundVar) + 0x168, kSoundNo});
             menu::GuestReturn(s, 0);
+            return;
+        }
+        if (item == kItemLocal) {
+            // LOCAL (LAN) is open only with a story flag set; LAN play needs no unlock: the flag is set while the
+            // game decides, then put back, so the save is not changed
+            const u64 flag = menu::GuestCall(s, g_main + kLocalFlag, {0});
+            const u8 old = g_mem->Read<u8>(flag);
+            if (!(old & 3))
+                g_mem->Write<u8>(flag, u8(old | 1));
+            menu::RunOriginal(s, g_hook);
+            if (!(old & 3))
+                g_mem->Write<u8>(flag, old);
+            LOG_INFO("Coop", "LAN chosen (story flag {:#x})", old);
             return;
         }
     }
@@ -252,6 +266,138 @@ std::vector<Patch> IconPatches(const std::filesystem::path& host) {
     return out;
 }
 
+// ---------------------------------------------------------------- the room screens' "LOCAL" title
+// Gtext_local (800 x 136, italic white capitals with a glow) is redrawn as "LAN" from the game's own letters: L and
+// A of its LOCAL, N of Gtext_Internet's ONLINE (same file and font). The letters lean: they are cut apart along the
+// slant (the one that leaves the most gaps between LOCAL's letters), set side by side and centred where LOCAL was.
+struct Tex {
+    std::string name;
+    size_t at;
+    u32 fmt, w, h, size;
+};
+std::vector<Tex> ParseKslt(const std::vector<u8>& d) {
+    std::vector<Tex> out;
+    auto u32at = [&](size_t o) { u32 v = 0; if (o + 4 <= d.size()) std::memcpy(&v, &d[o], 4); return v; };
+    if (d.size() < 0x40 || std::memcmp(d.data(), "TLSK3100", 8) != 0)
+        return out;
+    const u32 n = u32at(8);
+    const size_t table = 0x40 + size_t(u32at(0x10));
+    size_t p = table + 0x14 * size_t(n);
+    for (u32 i = 0; i < n && p < d.size(); i++) {
+        const size_t e = std::find(d.begin() + p, d.end(), u8(0)) - d.begin();
+        Tex t;
+        t.name.assign(d.begin() + p, d.begin() + e);
+        p = e + 1;
+        t.at = u32at(table + 0x14 * i);
+        if (t.at + 0x48 > d.size())
+            continue;
+        u16 w, h;
+        std::memcpy(&w, &d[t.at + 4], 2);
+        std::memcpy(&h, &d[t.at + 6], 2);
+        t.fmt = u32at(t.at), t.w = w, t.h = h, t.size = u32at(t.at + 0x1c);
+        if (t.at + 0x48 + t.size <= d.size())
+            out.push_back(std::move(t));
+    }
+    return out;
+}
+
+struct Glyphs {
+    int w, h, yc;
+    float slant;
+    std::vector<std::pair<int, int>> spans; // letters, left to right, in slanted columns
+};
+// The letters' column spans with the columns slanted by `s` (x + s * (y - yc)).
+std::vector<std::pair<int, int>> Spans(const Rgba& a, int w, int h, int yc, float s) {
+    std::vector<u8> occ(size_t(w) + 400, 0);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            const u8* p = &a[(size_t(y) * w + x) * 4];
+            if (p[3] > 200 && std::min({p[0], p[1], p[2]}) > 200)
+                occ[size_t(std::lround(x + s * (y - yc)) + 200)] = 1;
+        }
+    std::vector<std::pair<int, int>> out;
+    int start = -1;
+    for (int x = 0; x < int(occ.size()); x++) {
+        if (occ[size_t(x)] && start < 0)
+            start = x;
+        if (!occ[size_t(x)] && start >= 0)
+            out.push_back({start - 200, x - 200}), start = -1;
+    }
+    return out;
+}
+
+Rgba ComposeLan(const Rgba& local, const Rgba& online, int w, int h) {
+    const int yc = h * 75 / 136;
+    float slant = 0;
+    std::vector<std::pair<int, int>> lspans;
+    for (int k = 0; k < 50; k++) {
+        auto sp = Spans(local, w, h, yc, k * 0.01f);
+        if (sp.size() > lspans.size())
+            lspans = std::move(sp), slant = k * 0.01f;
+    }
+    const auto ospans = Spans(online, w, h, yc, slant);
+    if (lspans.size() != 5 || ospans.size() != 6) // LOCAL and ONLINE as expected, or leave the title alone
+        return {};
+    struct Piece {
+        const Rgba* img;
+        int x0, x1; // slanted columns, gap middle to gap middle
+    };
+    auto piece = [&](const Rgba& img, const std::vector<std::pair<int, int>>& sp, size_t i) {
+        const int left = i ? (sp[i - 1].second + sp[i].first) / 2 : sp[i].first - 12;
+        const int right = i + 1 < sp.size() ? (sp[i].second + sp[i + 1].first + 1) / 2 : sp[i].second + 12;
+        return Piece{&img, left, right};
+    };
+    const Piece pieces[3] = {piece(local, lspans, 0), piece(local, lspans, 3), piece(online, ospans, 1)};
+    int total = 0;
+    for (const Piece& p : pieces)
+        total += p.x1 - p.x0;
+    Rgba out(size_t(w) * h * 4, 0);
+    int x = (lspans.front().first + lspans.back().second) / 2 - total / 2;
+    for (const Piece& p : pieces) {
+        for (int y = 0; y < h; y++) {
+            const int off = int(std::lround(slant * (y - yc)));
+            for (int i = 0; i < p.x1 - p.x0; i++) {
+                const int sx = p.x0 + i - off, dx = x + i - off;
+                if (sx < 0 || sx >= w || dx < 0 || dx >= w)
+                    continue;
+                const u8* src = &(*p.img)[(size_t(y) * w + sx) * 4];
+                u8* dst = &out[(size_t(y) * w + dx) * 4];
+                if (src[3] > dst[3])
+                    std::memcpy(dst, src, 4);
+            }
+        }
+        x += p.x1 - p.x0;
+    }
+    return out;
+}
+
+std::vector<Patch> TitlePatches(const std::filesystem::path& host) {
+    std::vector<Patch> out;
+    const std::vector<u8> d = ReadAll(host);
+    const std::vector<Tex> texs = ParseKslt(d);
+    const Tex *local = nullptr, *online = nullptr;
+    for (const Tex& t : texs) {
+        if (t.name == "Gtext_local") local = &t;
+        if (t.name == "Gtext_Internet") online = &t;
+    }
+    if (!local || !online || local->fmt != 3 || online->fmt != 3 || local->w != online->w || local->h != online->h ||
+        local->w % 4 || local->h % 4 || local->size != local->w * local->h || online->size != local->size)
+        return out;
+    Rgba l, o;
+    DecodeBC3(&d[local->at + 0x48], int(local->w), int(local->h), l);
+    DecodeBC3(&d[online->at + 0x48], int(online->w), int(online->h), o);
+    const Rgba lan = ComposeLan(l, o, int(local->w), int(local->h));
+    if (lan.empty()) {
+        LOG_WARN("Coop", "the LOCAL title's letters were not found: it stays");
+        return out;
+    }
+    std::vector<u8> blocks = menu::EncodeBC3Rgba(std::vector<float>(lan.begin(), lan.end()), int(local->w), int(local->h));
+    if (blocks.size() == local->size)
+        out.push_back({local->at + 0x48, std::move(blocks)});
+    LOG_INFO("Coop", "LOCAL title redrawn as LAN in {}", host.filename().string());
+    return out;
+}
+
 // ---------------------------------------------------------------- text
 // The game's text (`from`, then a null) and ours (`to`, padded with nulls to the same length; never longer). The
 // strings may hold nulls (a run of strings), hence views.
@@ -312,14 +458,14 @@ void Install(core::Memory& mem, kernel::Kernel& kernel, u64 main_base) {
 void PatchRomfsRead(const std::filesystem::path& host, u64 off, u8* dst, size_t n) {
     const std::string file = host.filename().string();
     const bool icons = file == "30_online_parts.ext.kslt", system = file == "mes_system_eng.bin",
-               tips = file == "mes_Tips_eng.bin";
-    if (!icons && !system && !tips)
+               tips = file == "mes_Tips_eng.bin", title = file == "30_online_select_eng.kslt";
+    if (!icons && !system && !tips && !title)
         return;
     std::lock_guard lk(g_mutex);
     const std::string key = host.string();
     auto it = g_patches.find(key);
     if (it == g_patches.end())
-        it = g_patches.emplace(key, icons ? IconPatches(host) : system ? TextPatches(host, kSystemLines, std::size(kSystemLines))
+        it = g_patches.emplace(key, icons ? IconPatches(host) : title ? TitlePatches(host) : system ? TextPatches(host, kSystemLines, std::size(kSystemLines))
                                                                        : TextPatches(host, kTipsLines, std::size(kTipsLines)))
                  .first;
     for (const Patch& p : it->second) {
