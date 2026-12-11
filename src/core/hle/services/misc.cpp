@@ -527,6 +527,29 @@ public:
     }
 };
 
+// ---------------------------------------------------------------- bsd (sockets: always offline)
+// The game starts nn::socket when online play is opened (#38). The stub's empty replies failed the SDK's checks
+// (an assertion: svcBreak). Starting up succeeds; every socket call fails with ENETDOWN, as on a console without a
+// network, and nifm reports no connection, so the game shows its own offline message.
+class BsdService final : public Service {
+public:
+    explicit BsdService(std::string n) : Service(std::move(n)) {
+        Reg(0, "RegisterClient", [](Request& r) { r.Push<s32>(0); });
+        Ok(1, "StartMonitoring");
+        auto fail = [](Request& r) {
+            r.Push<s32>(-1);
+            r.Push<s32>(50); // ENETDOWN
+        };
+        for (u32 id : {2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u,
+                       22u, 23u, 24u, 25u, 27u, 28u, 29u, 30u, 31u, 32u})
+            Reg(id, "socket call (offline)", fail);
+        Reg(26, "Close", [](Request& r) {
+            r.Push<s32>(0);
+            r.Push<s32>(0);
+        });
+    }
+};
+
 class PrepoService final : public Service {
 public:
     explicit PrepoService(std::string n) : Service(std::move(n)) {
@@ -561,6 +584,8 @@ void RegisterMisc(ServiceManager& sm) {
     sm.RegisterService("csrng", [] { return Make<CsrngService>(); });
     sm.RegisterService("fatal:u", [] { return Make<FatalService>(); });
     sm.RegisterService("ssl", [] { return Make<SslService>(); });
+    for (const char* n : {"bsd:u", "bsd:s", "bsd:a"})
+        sm.RegisterService(n, [n] { return Make<BsdService>(n); });
 }
 
 } // namespace hle
