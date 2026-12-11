@@ -272,6 +272,10 @@ Result ServiceManager::HandleSyncRequest(kernel::Thread* t, Handle h, u64 msg, u
             payload = raw_addr + 16;
             for (u32 i = 0; i < nobj; i++)
                 r.in_objects.push_back(m.Read<u32>(payload + payload_size + i * 4));
+            for (u32 id : r.in_objects) {
+                auto in = session->domain->objects.find(id);
+                r.in_services.push_back(in == session->domain->objects.end() ? nullptr : in->second);
+            }
             auto it = session->domain->objects.find(r.object_id);
             if (it == session->domain->objects.end()) {
                 LOG_ERROR("IPC", "Domain object {} not found in {}", r.object_id, session->name);

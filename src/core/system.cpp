@@ -11,6 +11,7 @@
 #include "core/hle/menu_repeat.h"
 #include "core/hle/camera_speed.h"
 #include "core/hle/menu_mods.h"
+#include "core/hle/coop_menu.h"
 #include "core/hle/mods_exefs.h"
 #include "core/hle/native_trace.h"
 #include "core/hle/service.h"
@@ -181,6 +182,7 @@ bool System::Load(std::string& error) {
     for (auto& mod : modules_)
         if (mod.name == "main") {
             hle::menu::Install(*memory_, *kernel_, mod.base);
+            hle::coop_menu::Install(*memory_, *kernel_, mod.base);
             hle::camera::Install(*memory_, *kernel_, mod.base, cfg_);
             hle::menu::repeat::Install(*memory_, *kernel_, mod.base, cfg_);
             hle::camera_speed::Install(*memory_, *kernel_, mod.base, cfg_.camera_speed);

@@ -1,7 +1,9 @@
 // appletOE: application proxy and its sub-interfaces.
+#include <algorithm>
 #include <array>
 #include <deque>
 
+#include "core/hle/hid.h"
 #include "core/hle/service.h"
 #include "core/system.h"
 
@@ -78,6 +80,7 @@ public:
     explicit IStorage(std::vector<u8> d) : Service("am:IStorage"), data_(std::make_shared<std::vector<u8>>(std::move(d))) {
         Reg(0, "Open", [this](Request& r) { r.PushInterface(Make<IStorageAccessor>(data_)); });
     }
+    const std::vector<u8>& Data() const { return *data_; }
 
 private:
     std::shared_ptr<std::vector<u8>> data_;
@@ -277,7 +280,11 @@ public:
         Reg(25, "Terminate", [this](Request&) {});
         Reg(30, "GetResult", [](Request&) {});
         Reg(50, "SetOutOfFocusApplicationSuspendingEnabled", [](Request&) {});
-        Reg(100, "PushInData", [this](Request&) {});
+        Reg(100, "PushInData", [this](Request& r) {
+            if (!r.in_services.empty())
+                if (auto st = std::dynamic_pointer_cast<IStorage>(r.in_services[0]))
+                    in_.push_back(st->Data());
+        });
         Reg(101, "PopOutData", [this](Request& r) {
             if (out_.empty()) {
                 r.SetError(kNoDataInChannel);
@@ -294,9 +301,21 @@ public:
 private:
     void Complete() {
         LOG_INFO("am", "Library applet {:#x} started; completing immediately", id_);
-        if (id_ == 0xC) { // Controller: one player on Npad No1
+        if (id_ == 0xC) { // Controller: the players connected now (couch co-op), player 1 on Npad No1
+            // In data: CommonArguments, ControllerSupportArgPrivate (+0x8 mode), ControllerSupportArg (+0 min players,
+            // +1 max players). Mode 0 is "show controller support": the connected pads are the answer (there is no
+            // system UI to add more; a pad plugged in later joins through the game's own drop-in).
+            int min_players = 1, max_players = 4, mode = 0;
+            if (in_.size() >= 2 && in_[1].size() >= 0xC)
+                mode = in_[1][0xA];
+            if (in_.size() >= 3 && in_[2].size() >= 2)
+                min_players = s8(in_[2][0]), max_players = s8(in_[2][1]);
+            const int connected = int(hid::ConnectedPlayers());
+            const int players = std::clamp(connected, 1, std::max(1, max_players > 0 ? max_players : 4));
+            LOG_INFO("am", "Controller applet: mode {}, players {}..{}, {} connected: reporting {}", mode, min_players,
+                     max_players, connected, players);
             std::vector<u8> res(0xC);
-            res[0] = 1;
+            res[0] = u8(players);
             out_.push_back(std::move(res));
         } else if (id_ == 0x11) { // Software keyboard: cancelled
             std::vector<u8> res(0x7D8);
@@ -307,7 +326,7 @@ private:
     }
     u32 id_;
     bool completed_ = false;
-    std::vector<std::vector<u8>> out_;
+    std::vector<std::vector<u8>> out_, in_;
     std::shared_ptr<kernel::Event> state_event_ = MakeEvent("am:appletstate");
     std::shared_ptr<kernel::Event> pop_event_ = MakeEvent("am:popout");
 };

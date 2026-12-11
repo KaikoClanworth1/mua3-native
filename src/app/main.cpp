@@ -78,6 +78,7 @@ void ApplyGameSettings(const core::Config& n, core::Config& cfg, platform::Displ
     input.SetButtonLayout(n.button_layout);
     cfg.button_layout = n.button_layout;
     input.SetDeadzones(n.left_deadzone, n.right_deadzone);
+    input.SetKeyboardOwnPlayer(n.keyboard_own_player);
     cfg.left_deadzone = n.left_deadzone;
     cfg.right_deadzone = n.right_deadzone;
     input.SetMouseCamera(n.mouse_camera, n.mouse_sensitivity);
@@ -256,6 +257,9 @@ u64 ParseButtons(const std::string& btns);
 
 // Test aid: external control channel. Each line of mua3_cmd.txt is executed then the file is deleted:
 //   press <BUTTON>[+BUTTON...] [hold_ms]     tap buttons on player 1
+//   connect <player 2-4> <0|1>               a test pad for that player plugged in (1) or out (0)
+//   ppress <player 2-4> <BUTTON>[+...] [hold_ms]  tap buttons on that player's test pad (connects it)
+//   pstick <player 2-4> <lx> <ly> [hold_ms]  tilt that player's left stick
 //   xpad <XBOX>[+XBOX...][/...] [hold_ms]    the same through the Xbox pad mapping (A B X Y LB RB LT RT START BACK, D-pad);
 //                                            stages split by / are held hold_ms each
 //   key <KEY>[+KEY...][/...] [hold_ms]       keys and mouse buttons through the KEY BINDINGS (names as in mua3.ini's
@@ -286,7 +290,35 @@ void PollCommandFile(platform::Input* input) {
             ss >> cmd >> arg >> hold;
             if (!hold)
                 hold = 150;
-            if (cmd == "press") {
+            if (cmd == "connect" || cmd == "ppress" || cmd == "pstick") { // couch co-op test pads (players 2-4)
+                std::string c, btn;
+                int player = 0, ms = 150;
+                std::istringstream ls(line);
+                ls >> c >> player;
+                if (player < 2 || player > 4)
+                    continue;
+                if (cmd == "connect") {
+                    int on = 1;
+                    ls >> on;
+                    hle::hid::SetPad(player - 1, hle::hid::PadInput{on != 0});
+                    LOG_INFO("Main", "test pad: player {} {}", player, on ? "connected" : "disconnected");
+                    continue;
+                }
+                if (cmd == "pstick") {
+                    hle::hid::PadInput in{true};
+                    ms = 1000;
+                    ls >> in.lx >> in.ly >> ms;
+                    hle::hid::SetPad(player - 1, in);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(ms > 0 ? ms : 1000));
+                    hle::hid::SetPad(player - 1, hle::hid::PadInput{true});
+                    continue;
+                }
+                ls >> btn >> ms;
+                hle::hid::SetPad(player - 1, hle::hid::PadInput{true, ParseButtons(btn)});
+                std::this_thread::sleep_for(std::chrono::milliseconds(ms > 0 ? ms : 150));
+                hle::hid::SetPad(player - 1, hle::hid::PadInput{true});
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            } else if (cmd == "press") {
                 g_script_active = true;
                 hle::hid::SetPad(0, hle::hid::PadInput{true, ParseButtons(arg)});
                 std::this_thread::sleep_for(std::chrono::milliseconds(hold));
@@ -981,6 +1013,7 @@ int main(int argc, char** argv) {
     input.Init(cfg.input, cfg.camera_speed, cfg.button_layout);
     input.SetMouseCamera(cfg.mouse_camera, cfg.mouse_sensitivity);
     input.SetDeadzones(cfg.left_deadzone, cfg.right_deadzone);
+    input.SetKeyboardOwnPlayer(cfg.keyboard_own_player);
     platform::Audio().Init(cfg.audio, cfg.mute ? 0 : cfg.volume);
     hle::SetAudioOutput([](const s16* pcm, size_t frames) { platform::Audio().Push(pcm, frames); },
                         [] { return platform::Audio().Queued(); });

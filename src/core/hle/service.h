@@ -31,6 +31,7 @@ public:
     bool is_domain = false;
     u32 domain_cmd = 0, object_id = 0;
     std::vector<u32> in_objects;
+    std::vector<ServicePtr> in_services; // in_objects resolved in the session's domain (null: not found)
     std::vector<IpcBuffer> x, a, b, w, c;
     std::vector<Handle> copy_handles, move_handles;
     u64 pid = 0;

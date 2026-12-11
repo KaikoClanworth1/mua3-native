@@ -9,14 +9,12 @@ struct ID3D11ShaderResourceView;
 
 #include "common/common.h"
 #include "core/config.h"
+#include "core/hle/hid.h"
 
 struct SDL_Window;
 struct ID3D11Device;
 struct ID3D11DeviceContext;
 struct _XINPUT_GAMEPAD;
-namespace hle::hid {
-struct PadInput;
-}
 
 namespace platform {
 
@@ -101,6 +99,8 @@ private:
     u32 frame_w_ = 0, frame_h_ = 0;
     const core::Config* live_cfg_ = nullptr; // the caller's config (outlives the display): vsync read per present
     void* frame_wait_ = nullptr;             // the swap chain's frame latency waitable object
+    u32 frame_latency_ = 0;                  // the presents it may queue now (2 with vsync, 1 without; see BeginFrame)
+    void SetFrameLatency(u32 n);
     bool tearing_ = false, focused_ = true, fullscreen_ = false;
     u64 mouse_moved_ms_ = 0; // last mouse movement/click: the cursor hides 2 s after it (#15)
     bool cursor_hidden_ = false;
@@ -121,6 +121,8 @@ public:
     void SetButtonLayout(int layout); // core::Config::button_layout
     // Stick deadzones in percent (core::Config::left_deadzone / right_deadzone).
     void SetDeadzones(int left, int right) { left_dz_ = left; right_dz_ = right; }
+    // core::Config::keyboard_own_player: the keyboard and mouse are player 1 on their own (pads are players 2-4).
+    void SetKeyboardOwnPlayer(bool own) { keyboard_own_player_ = own; }
     std::string DeviceName() const { return device_name_; }
     // Test aid: an Xbox pad holding these XINPUT_GAMEPAD_* buttons (and kSim*Trigger), through the same mapping; returns
     // the game's buttons.
@@ -141,23 +143,33 @@ private:
     int left_dz_ = 10, right_dz_ = 10;
     std::string device_name_ = "Keyboard";
     // The SDL gamepads being read (by joystick id), opened as they appear and closed when they go (SyncSdlPads).
+    // The game button each face button (south, east, west, north) went down as, kept until it's released; 0 = up.
     struct SdlPad {
         u32 id;
         struct SDL_Gamepad* pad;
         bool fresh; // opened this poll: sets the prompts' device at once
+        u64 face[4];
     };
     std::vector<SdlPad> pads_;
-    // The game button each face button (south, east, west, north) went down as, kept until it's released; 0 = up.
-    // face_: the XInput pad; sdl_face_: the SDL pads together.
-    u64 face_[4] = {}, sdl_face_[4] = {};
+    u64 face_[4] = {};      // Face()'s default state (unused)
+    u64 xface_[4][4] = {};  // by XInput user index
+    bool xseen_[4] = {};    // XInput user index connected last poll
+    // Couch co-op: the device seated as each player (kXInputKey | index, kSdlKey | joystick id; 0 = none).
+    static constexpr int kPlayers = 4;
+    static constexpr u64 kXInputKey = 1ull << 32, kSdlKey = 2ull << 32;
+    struct Device {
+        u64 key;
+        hle::hid::PadInput in;
+    };
+    u64 slot_key_[kPlayers] = {};
+    bool keyboard_own_player_ = false;
     bool mouse_camera_ = true, mouse_captured_ = false;
     bool active_[4] = {}; // by hle::prompts::Device: in use last poll
     std::chrono::steady_clock::time_point device_changed_{}; // the prompts' last device change
-    bool pad_seen_ = false; // a pad was connected last poll (a pad that appears sets the prompts' device at once)
-    void MapXInput(const ::_XINPUT_GAMEPAD& g, hle::hid::PadInput& p);
+    void MapXInput(const ::_XINPUT_GAMEPAD& g, hle::hid::PadInput& p, u64* face);
     u64 Face(int i, bool down, u64 by_layout, u64 by_pos, bool wheel, u64* state = nullptr);
     void SyncSdlPads(bool skip_xbox);
-    bool ReadSdlPads(hle::hid::PadInput& p, bool* act);
+    void ReadSdlPads(std::vector<Device>& devs, bool* act);
     bool KeyboardAndMouse(const bool* keys, u32 mouse, hle::hid::PadInput& p);
 };
 

@@ -110,7 +110,9 @@ void Input::SyncSdlPads(bool skip_xbox) {
             continue;
         auto it = std::find_if(pads_.begin(), pads_.end(), [&](const SdlPad& s) { return s.id == ids[i]; });
         if (it != pads_.end()) {
-            next.push_back({it->id, it->pad, false});
+            SdlPad keep = *it;
+            keep.fresh = false;
+            next.push_back(keep);
             it->pad = nullptr;
             continue;
         }
@@ -118,7 +120,7 @@ void Input::SyncSdlPads(bool skip_xbox) {
             const char* name = SDL_GetGamepadName(g);
             LOG_INFO("Input", "Controller connected: {} ({}, SDL)", name ? name : "?", TypeName(SDL_GetGamepadType(g)));
             hle::prompts::SetConnectedPad(PromptDevice(SDL_GetGamepadType(g)));
-            next.push_back({u32(ids[i]), g, true});
+            next.push_back({u32(ids[i]), g, true, {}});
         } else {
             LOG_WARN("Input", "Controller {} could not be opened: {}", u32(ids[i]), SDL_GetError());
         }
@@ -132,22 +134,18 @@ void Input::SyncSdlPads(bool skip_xbox) {
     pads_ = std::move(next);
 }
 
-// The SDL pads' buttons and sticks on top of `p` (the larger deflection of each stick wins); act[] marks the prompt
-// device of each pad in use. False if there are none.
-bool Input::ReadSdlPads(PadInput& p, bool* act) {
-    if (pads_.empty()) {
-        std::fill(std::begin(sdl_face_), std::end(sdl_face_), 0);
-        return false;
-    }
+// Each SDL pad's buttons and sticks as a device of its own (key kSdlKey | joystick id); act[] marks the prompt device
+// of each pad in use.
+void Input::ReadSdlPads(std::vector<Device>& devs, bool* act) {
     // SDL reports buttons by position. By position: the Switch layout. By letter (default): each face button's
     // printed label (a Switch Pro pad ends up the same; PlayStation: cross = A, circle = B, square = X,
     // triangle = Y; unknown labels count as an Xbox pad).
     const SDL_GamepadButton fs[4] = {SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST,
                                      SDL_GAMEPAD_BUTTON_NORTH};
     const u64 by_pos[4] = {B, A, Y, X}, xbox[4] = {A, B, X, Y};
-    bool down[4] = {}, wheel = false;
-    u64 letter[4] = {xbox[0], xbox[1], xbox[2], xbox[3]};
     for (auto& s : pads_) {
+        bool down[4] = {}, wheel = false;
+        u64 letter[4] = {xbox[0], xbox[1], xbox[2], xbox[3]};
         SDL_Gamepad* g = s.pad;
         auto label = [&](SDL_GamepadButton b, u64 fallback) -> u64 {
             switch (SDL_GetGamepadButtonLabel(g, b)) {
@@ -159,6 +157,7 @@ bool Input::ReadSdlPads(PadInput& p, bool* act) {
             }
         };
         PadInput r;
+        r.connected = true;
         bool face = false;
         for (int f = 0; f < 4; f++)
             if (SDL_GetGamepadButton(g, fs[f])) {
@@ -189,10 +188,6 @@ bool Input::ReadSdlPads(PadInput& p, bool* act) {
               left_dz_ * 32767 / 100, 1.0, r.lx, r.ly);
         Stick(SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTX), -SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY),
               right_dz_ * 32767 / 100, 1.0, r.rx, r.ry);
-        p.buttons |= r.buttons;
-        auto mag = [](s32 x, s32 y) { return double(x) * x + double(y) * y; };
-        if (mag(r.lx, r.ly) > mag(p.lx, p.ly)) p.lx = r.lx, p.ly = r.ly;
-        if (mag(r.rx, r.ry) > mag(p.rx, p.ry)) p.rx = r.rx, p.ry = r.ry;
         const bool moved = std::abs(r.lx) > 8000 || std::abs(r.ly) > 8000 || std::abs(r.rx) > 8000 || std::abs(r.ry) > 8000;
         if (r.buttons || face || moved || s.fresh) {
             act[int(PromptDevice(SDL_GetGamepadType(g)))] = true;
@@ -200,14 +195,14 @@ bool Input::ReadSdlPads(PadInput& p, bool* act) {
             device_name_ = name ? name : "SDL gamepad";
         }
         s.fresh = false;
+        for (int f = 0; f < 4; f++)
+            r.buttons |= Face(f, down[f], letter[f], by_pos[f], wheel, s.face);
+        devs.push_back({kSdlKey | s.id, r});
     }
-    for (int f = 0; f < 4; f++)
-        p.buttons |= Face(f, down[f], letter[f], by_pos[f], wheel, sdl_face_);
-    return true;
 }
 
 // An Xbox pad's state as the game's buttons and sticks.
-void Input::MapXInput(const XINPUT_GAMEPAD& g, PadInput& p) {
+void Input::MapXInput(const XINPUT_GAMEPAD& g, PadInput& p, u64* face) {
     // By letter (default): Xbox A/B/X/Y = the game's A/B/X/Y prompts. By position: the Switch layout (Xbox A
     // is the bottom button = Switch B, and so on).
     const bool pos = button_layout_ == 1;
@@ -215,7 +210,7 @@ void Input::MapXInput(const XINPUT_GAMEPAD& g, PadInput& p) {
     const WORD fx[4] = {XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y};
     const u64 letter[4] = {A, B, X, Y}, by_pos[4] = {B, A, Y, X};
     for (int f = 0; f < 4; f++)
-        p.buttons |= Face(f, (g.wButtons & fx[f]) != 0, pos ? by_pos[f] : letter[f], by_pos[f], wheel);
+        p.buttons |= Face(f, (g.wButtons & fx[f]) != 0, pos ? by_pos[f] : letter[f], by_pos[f], wheel, face);
     struct {
         WORD x;
         u64 b;
@@ -243,7 +238,7 @@ u64 Input::SimulateXInput(u32 buttons) {
     g.bRightTrigger = buttons & kSimRightTrigger ? 255 : 0;
     PadInput p;
     p.connected = true;
-    MapXInput(g, p);
+    MapXInput(g, p, xface_[0]);
     SetPad(0, p);
     hle::prompts::SetDevice(hle::prompts::Device::Xbox);
     return p.buttons;
@@ -263,35 +258,72 @@ bool Input::Init(core::InputBackend backend, int camera_speed, int button_layout
     return true;
 }
 
+// Couch co-op: every pad is a player of its own. A pad keeps its player while it stays connected; a new one takes the
+// lowest free player (1-4). The keyboard and mouse play as player 1 together with player 1's pad, or as player 1 on
+// their own with keyboard_own_player (the pads are then players 2-4). Pads past the fourth player share player 1.
 void Input::Update(bool focused) {
-    PadInput p;
-    p.connected = true;
-    bool pad = false;
+    std::vector<Device> devs;
     bool act[4] = {}; // by hle::prompts::Device: the player is using it this poll
     if (backend_ == core::InputBackend::XInput) {
         for (DWORD i = 0; i < XUSER_MAX_COUNT; i++) {
             XINPUT_STATE st{};
-            if (XInputGetState(i, &st) != ERROR_SUCCESS)
+            if (XInputGetState(i, &st) != ERROR_SUCCESS) {
+                std::fill(std::begin(xface_[i]), std::end(xface_[i]), 0);
+                xseen_[i] = false;
                 continue;
-            MapXInput(st.Gamepad, p);
-            pad = true;
+            }
+            PadInput p;
+            p.connected = true;
+            MapXInput(st.Gamepad, p, xface_[i]);
             const auto& g = st.Gamepad;
             const bool moved = std::abs(g.sThumbLX) > 12000 || std::abs(g.sThumbLY) > 12000 ||
                                std::abs(g.sThumbRX) > 12000 || std::abs(g.sThumbRY) > 12000;
-            if (g.wButtons || g.bLeftTrigger > 64 || g.bRightTrigger > 64 || moved || !pad_seen_)
+            if (g.wButtons || g.bLeftTrigger > 64 || g.bRightTrigger > 64 || moved || !xseen_[i]) {
                 act[int(hle::prompts::Device::Xbox)] = true;
-            if (!pad_seen_)
+                device_name_ = fmt::format("XInput controller {}", i + 1);
+            }
+            if (!xseen_[i]) {
+                LOG_INFO("Input", "Controller connected: XInput controller {}", i + 1);
                 hle::prompts::SetConnectedPad(hle::prompts::Device::Xbox);
-            device_name_ = fmt::format("XInput controller {}", i + 1);
-            break;
+            }
+            xseen_[i] = true;
+            devs.push_back({kXInputKey | i, p});
         }
     }
     SyncSdlPads(backend_ == core::InputBackend::XInput);
-    if (ReadSdlPads(p, act))
-        pad = true;
-    if (!pad)
-        std::fill(std::begin(face_), std::end(face_), 0);
-    pad_seen_ = pad;
+    ReadSdlPads(devs, act);
+
+    // Players for the pads: free the ones whose pad went, then seat the new pads.
+    const int first = keyboard_own_player_ ? 1 : 0;
+    for (auto& s : slot_key_)
+        if (s && std::none_of(devs.begin(), devs.end(), [&](const Device& d) { return d.key == s; })) {
+            LOG_INFO("Input", "Player {} has no controller now", &s - slot_key_ + 1);
+            s = 0;
+        }
+    if (keyboard_own_player_ && slot_key_[0]) // (the setting changed: player 1 is the keyboard's)
+        slot_key_[0] = 0;
+    PadInput players[kPlayers];
+    players[0].connected = true;
+    for (auto& d : devs) {
+        int slot = int(std::find(std::begin(slot_key_), std::end(slot_key_), d.key) - std::begin(slot_key_));
+        if (slot == kPlayers)
+            for (int s = first; s < kPlayers; s++)
+                if (!slot_key_[s]) {
+                    slot_key_[s] = d.key;
+                    slot = s;
+                    LOG_INFO("Input", "Player {}: {}", s + 1, d.key & kXInputKey && !(d.key & kSdlKey)
+                                                                  ? fmt::format("XInput controller {}", (d.key & 0xFF) + 1)
+                                                                  : "SDL controller");
+                    break;
+                }
+        PadInput& p = players[slot < kPlayers ? slot : 0];
+        p.connected = true;
+        p.buttons |= d.in.buttons;
+        auto mag = [](s32 x, s32 y) { return double(x) * x + double(y) * y; };
+        if (mag(d.in.lx, d.in.ly) > mag(p.lx, p.ly)) p.lx = d.in.lx, p.ly = d.in.ly;
+        if (mag(d.in.rx, d.in.ry) > mag(p.rx, p.ry)) p.rx = d.in.rx, p.ry = d.in.ry;
+    }
+    PadInput& p = players[0];
     bool keys[hle::keybinds::kKeyCount] = {};
     u32 mouse = 0;
     if (focused) {
@@ -314,8 +346,10 @@ void Input::Update(bool focused) {
         hle::prompts::SetDevice(*device);
         device_changed_ = now;
     }
-    AddStickDirections(p);
-    SetPad(0, p);
+    for (int s = 0; s < kPlayers; s++) {
+        AddStickDirections(players[s]);
+        SetPad(s, players[s]);
+    }
 }
 
 // The keyboard and mouse through the bindings (hle::keybinds), on top of the pad's input in `p`; while a binding is

@@ -54,6 +54,9 @@ struct Config {
     // percent (100 = 0.0025 radians per mouse count).
     int mouse_camera = 1;
     int mouse_sensitivity = 100;
+    // Couch co-op (read live): the keyboard and mouse are player 1 on their own and every pad is a player of its own
+    // (2-4); off: the keyboard plays player 1 together with player 1's pad.
+    bool keyboard_own_player = false;
     bool docked = true;
     int language = 1; // 1 = American English
     int log_level = 2; // 0 trace .. 4 error

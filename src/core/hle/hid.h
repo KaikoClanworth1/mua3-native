@@ -24,5 +24,7 @@ void SetPad(int player, const PadInput& in);
 // tell the menu a key was taken: one A press).
 void PulseButtons(u64 buttons, int ms);
 void StartUpdateThread();
+// The players (npads No.1-No.8) connected now; player 1 always is.
+u32 ConnectedPlayers();
 
 } // namespace hle::hid

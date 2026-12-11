@@ -19,8 +19,10 @@ constexpr u64 kLifoSize = 0x350;
 constexpr int kLifoEntries = 17;
 
 std::mutex g_pad_mutex;
-// Player 1 is always present (a Pro Controller), so the game never asks for the controller applet.
+// Player 1 is always present (a Pro Controller), so the game never asks for the controller applet. Players 2-4 are
+// connected while the platform layer gives them a pad of their own (couch co-op).
 PadInput g_pads[8] = {PadInput{true}};
+u32 g_connected_mask = 1; // the npads (bit = player) the game was last shown connected
 std::shared_ptr<kernel::SharedMemory> g_shm;
 std::shared_ptr<kernel::Event> g_style_event;
 std::atomic<bool> g_running{false};
@@ -68,6 +70,15 @@ void UpdateOnce() {
     // (main+0x175f80 -> 0x1773c0: buttons OR-ed, stick axes summed). Mirrored sticks reached the game doubled (2.0 at
     // full tilt), which through the camera's squared response turned it ~5x too fast. So the handheld sticks stay
     // centred.
+    u32 mask = 0;
+    for (int i = 0; i < 8; i++)
+        if (pads[i].connected)
+            mask |= 1u << i;
+    const bool changed = mask != g_connected_mask;
+    if (changed) {
+        LOG_INFO("hid", "npads connected: {:#x} (was {:#x})", mask, g_connected_mask);
+        g_connected_mask = mask;
+    }
     for (int idx = 0; idx < 10; idx++) {
         const PadInput& in = idx < 8 ? pads[idx] : pads[0];
         u8* np = base + kNpadBase + idx * kNpadSize;
@@ -102,6 +113,8 @@ void UpdateOnce() {
         const u32 battery[3] = {4, 4, 4};
         std::memcpy(np + 0x419C, battery, 12);
     }
+    if (changed && g_style_event) // (after the new state is in shared memory)
+        kernel::K().SignalEvent(*g_style_event);
 }
 
 } // namespace
@@ -113,6 +126,14 @@ void SetPad(int player, const PadInput& in) {
     g_pads[player] = in;
     if (player == 0)
         g_pads[0].connected = true;
+}
+
+u32 ConnectedPlayers() {
+    std::lock_guard lk(g_pad_mutex);
+    u32 n = 0;
+    for (auto& p : g_pads)
+        n += p.connected;
+    return n;
 }
 
 void PulseButtons(u64 buttons, int ms) {
@@ -173,7 +194,11 @@ public:
             r.PushCopy(hid::g_style_event);
         });
         Ok(107, "DisconnectNpad");
-        Reg(108, "GetPlayerLedPattern", [](Request& r) { r.Push<u64>(1); });
+        Reg(108, "GetPlayerLedPattern", [](Request& r) {
+            static const u64 led[8] = {0x1, 0x3, 0x7, 0xF, 0x9, 0x5, 0xD, 0x6};
+            const u32 id = r.ArgAt<u32>(0);
+            r.Push<u64>(id < 8 ? led[id] : 0);
+        });
         Ok(109, "ActivateNpadWithRevision");
         Reg(121, "GetNpadJoyHoldType", [](Request& r) { r.Push<u64>(1); });
         Reg(200, "GetVibrationDeviceInfo", [](Request& r) {
