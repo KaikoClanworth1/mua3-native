@@ -29,14 +29,13 @@
       "id": "keys",
       "label": "Your Switch's prod.keys.",
       "role": "key",
-      "shared": "switch.prod-keys"
+      "formats": [{ "type": "file", "extensions": ["keys"] }]
     }
   ],
   "prepare": {
     "program": ["MUA3Setup.exe"],
     "args": ["--prepare", "--game={input:game}", "--update={input:update}", "--dlc={input:dlc}", "--keys={input:keys}", "--install={install}"],
     "label": "Installing the game data and building the game on your PC (needs Microsoft's free Build Tools for Visual Studio 2026)",
-    "timeout": 21600,
     "done": ["{install}/mua3.exe"]
   },
   "start": {
