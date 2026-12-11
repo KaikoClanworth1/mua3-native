@@ -98,6 +98,9 @@ public:
     ComPtr<ID3D11Query> frame_queries_[kFramesInFlight + 1];
     u64 frame_query_count_ = 0;
     u64 throttle_wait_ns_ = 0, throttle_frames_ = 0;
+    // (#16) copies of bound targets sampled by the same draw (HazardSrv) and of target sub-regions, since the last
+    // frame-throttle line: count and bytes
+    u64 hazard_copies_ = 0, hazard_bytes_ = 0, sub_copies_ = 0, sub_bytes_ = 0;
     u32 CullListCount(u64 index_addr) override {
         auto it = cull_lists_.find(index_addr);
         return it == cull_lists_.end() ? 0 : it->second.count;

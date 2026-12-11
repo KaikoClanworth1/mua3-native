@@ -106,7 +106,7 @@ bool Display::CreateDevice() {
     HWND hwnd = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_WIN32_HWND_POINTER,
                                              nullptr);
     DXGI_SWAP_CHAIN_DESC sd{};
-    sd.BufferCount = 2;
+    sd.BufferCount = 3; // one shown, two queued (vsync: frame latency 2, see SetFrameLatency)
     sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.OutputWindow = hwnd;
@@ -144,9 +144,10 @@ bool Display::CreateDevice() {
     }
     CreateBackbuffer();
     {
+        frame_latency_ = 0;
+        SetFrameLatency(live_cfg_ && !live_cfg_->vsync ? 1 : 2);
         IDXGISwapChain2* sc2 = nullptr;
         if (SUCCEEDED(swapchain_->QueryInterface(__uuidof(IDXGISwapChain2), (void**)&sc2))) {
-            sc2->SetMaximumFrameLatency(1);
             frame_wait_ = sc2->GetFrameLatencyWaitableObject();
             sc2->Release();
         }
@@ -351,9 +352,25 @@ void Display::UploadFrame(const u8* rgba, u32 width, u32 height, u32 pitch) {
     frame_dirty_ = true;
 }
 
+// Presents the swap chain may queue. With vsync, 2 (GitHub #16): with 1, the UI thread could queue a present only
+// after the last one was shown, and one that missed its vblank (its copy of the frame waits on the GPU behind the
+// game's queued frames, as when skill effects load the GPU at 4K) cost a second vblank too: the game made 97-118
+// fps while 36-55 a second reached the screen. Without vsync presents are shown at once: 1 (no added latency).
+void Display::SetFrameLatency(u32 n) {
+    if (n == frame_latency_ || !swapchain_)
+        return;
+    IDXGISwapChain2* sc2 = nullptr;
+    if (SUCCEEDED(swapchain_->QueryInterface(__uuidof(IDXGISwapChain2), (void**)&sc2))) {
+        if (SUCCEEDED(sc2->SetMaximumFrameLatency(n)))
+            frame_latency_ = n;
+        sc2->Release();
+    }
+}
+
 void Display::BeginFrame() {
-    // Wait for the swap chain to take another frame (with vsync: the next vblank) before drawing, so Present
-    // itself never blocks; the timeout keeps the UI going while the window is not presented (minimised).
+    SetFrameLatency(live_cfg_ && !live_cfg_->vsync ? 1 : 2); // (vsync can change in the Graphics menu)
+    // Wait for the swap chain to take another frame (with vsync: a free slot in its queue) before drawing, so
+    // Present itself never blocks; the timeout keeps the UI going while the window is not presented (minimised).
     if (frame_wait_)
         WaitForSingleObjectEx(frame_wait_, 100, TRUE);
     ImGui_ImplDX11_NewFrame();

@@ -1560,6 +1560,8 @@ ID3D11ShaderResourceView* D3D11Renderer::HazardSrv(Surface* s) {
     if (s->copy_serial != s->write_serial) { // only when written since the last copy
         ctx_->CopyResource(s->copy_tex.Get(), s->tex.Get());
         s->copy_serial = s->write_serial;
+        hazard_copies_++;
+        hazard_bytes_ += u64(s->Scaled(s->width)) * s->Scaled(s->height) * 4;
     }
     return s->copy_srv.Get();
 }
@@ -4976,9 +4978,12 @@ void D3D11Renderer::ThrottleFrames() {
     }
     throttle_wait_ns_ += ProfNow() - t0;
     if (++throttle_frames_ % 600 == 0) {
-        LOG_INFO("Renderer", "frame throttle: {:.2f} ms/frame waiting for the GPU ({} frames in flight max)",
-                 double(throttle_wait_ns_) / 1e6 / 600.0, kFramesInFlight);
+        LOG_INFO("Renderer", "frame throttle: {:.2f} ms/frame waiting for the GPU ({} frames in flight max); target "
+                 "copies a frame: {:.1f} sampled-while-bound (~{:.0f} MB at 4 bytes a pixel), {:.1f} sub-region (~{:.0f} MB)",
+                 double(throttle_wait_ns_) / 1e6 / 600.0, kFramesInFlight, hazard_copies_ / 600.0,
+                 hazard_bytes_ / 600.0 / (1 << 20), sub_copies_ / 600.0, sub_bytes_ / 600.0 / (1 << 20));
         throttle_wait_ns_ = 0;
+        hazard_copies_ = hazard_bytes_ = sub_copies_ = sub_bytes_ = 0;
     }
 }
 

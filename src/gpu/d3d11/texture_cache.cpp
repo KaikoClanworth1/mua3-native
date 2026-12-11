@@ -510,6 +510,8 @@ ID3D11ShaderResourceView* TextureCache::Get(const TicEntry& tic, const shader::T
             const D3D11_BOX box{0, 0, 0, s->Scaled(w), s->Scaled(h), 1};
             ctx_->CopySubresourceRegion(s->sub_tex.Get(), 0, 0, 0, 0, s->tex.Get(), 0, &box);
             s->sub_serial = s->write_serial;
+            r_.sub_copies_++;
+            r_.sub_bytes_ += u64(box.right) * box.bottom * 4;
         }
         return s->sub_srv.Get();
     }
