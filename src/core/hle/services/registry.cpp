@@ -10,6 +10,8 @@ void RegisterHid(ServiceManager& sm);
 void RegisterNvdrv(ServiceManager& sm);
 void RegisterVi(ServiceManager& sm);
 void RegisterAudio(ServiceManager& sm);
+void RegisterLdn(ServiceManager& sm);
+void RegisterBsd(ServiceManager& sm);
 
 void RegisterAllServices(ServiceManager& sm) {
     RegisterSm(sm);
@@ -20,6 +22,8 @@ void RegisterAllServices(ServiceManager& sm) {
     RegisterNvdrv(sm);
     RegisterVi(sm);
     RegisterAudio(sm);
+    RegisterLdn(sm);
+    RegisterBsd(sm);
 }
 
 } // namespace hle
