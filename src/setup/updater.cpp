@@ -155,6 +155,10 @@ Updater::~Updater() { Join(); }
 void Updater::Check(const std::string& current_in) {
     if (state != State::Idle && state != State::UpToDate && state != State::Failed)
         return;
+    if (setup::RecompLauncher()) { // RecompLauncher installs every release itself: never a check, download or update
+        LOG_INFO("Update", "started by RecompLauncher: no update check");
+        return;
+    }
     std::string current = current_in;
     if (const char* c = std::getenv("MUA3_UPDATE_CURRENT"))
         current = c;
@@ -184,7 +188,7 @@ void Updater::Check(const std::string& current_in) {
 }
 
 void Updater::Start(const fs::path& keep) {
-    if (state != State::Available)
+    if (state != State::Available || setup::RecompLauncher())
         return;
     Join();
     state = State::Downloading;
@@ -270,7 +274,7 @@ void Updater::Start(const fs::path& keep) {
 }
 
 bool Updater::Run(const fs::path& install_dir) {
-    if (state != State::Ready)
+    if (state != State::Ready || setup::RecompLauncher())
         return false;
     fs::path exe;
     {

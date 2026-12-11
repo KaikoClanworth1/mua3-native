@@ -1083,6 +1083,7 @@ void BuildThread(Wizard& w, std::vector<fs::path> files, fs::path keys) {
     if (ec)
         return fail("Could not create " + w.install_dir.string() + ": " + ec.message());
     const fs::path game = w.install_dir / "game";
+    fs::remove(w.install_dir / setup::kBuildVersionFile, ec); // (RecompLauncher's build version: this build is not done)
 
     // 1. the game data, from the player's dumps (skipped when the same files are installed already)
     bool reuse = false;
@@ -1595,7 +1596,7 @@ bool LaunchGame(const fs::path& dir) {
 }
 
 void MakeShortcuts(Wizard& w) {
-    if (w.finished_shortcuts)
+    if (w.finished_shortcuts || setup::RecompLauncher()) // (RecompLauncher has its own shortcuts)
         return;
     w.finished_shortcuts = true;
     const fs::path exe = w.install_dir / setup::kLauncherExe, ico = w.install_dir / "mua3.ico";
@@ -1657,28 +1658,32 @@ void DonePage(Wizard& w) {
     ImGui::EndGroup();
     ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + 2 * r + S(36)));
 
-    if (BeginPanel("shortcuts", ImVec2(0, 0), ImVec2(24, 16))) {
-        auto row = [&](const char* id, const char* title, const char* sub, bool* v) {
-            ImGui::BeginGroup();
-            ImGui::TextUnformatted(title);
-            Dim(sub, false);
-            ImGui::EndGroup();
-            ImGui::SameLine(ImGui::GetWindowWidth() - S(24) - S(42));
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(8));
-            Toggle(id, v);
-        };
-        row("##desk", "Create a desktop shortcut", "Marvel Ultimate Alliance 3, with the game's icon", &w.want_desktop);
+    if (!setup::RecompLauncher()) { // (RecompLauncher has its own shortcuts and keeps the game up to date)
+        if (BeginPanel("shortcuts", ImVec2(0, 0), ImVec2(24, 16))) {
+            auto row = [&](const char* id, const char* title, const char* sub, bool* v) {
+                ImGui::BeginGroup();
+                ImGui::TextUnformatted(title);
+                Dim(sub, false);
+                ImGui::EndGroup();
+                ImGui::SameLine(ImGui::GetWindowWidth() - S(24) - S(42));
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(8));
+                Toggle(id, v);
+            };
+            row("##desk", "Create a desktop shortcut", "Marvel Ultimate Alliance 3, with the game's icon", &w.want_desktop);
+            ImGui::Dummy(S(1, 6));
+            ImGui::Separator();
+            ImGui::Dummy(S(1, 6));
+            row("##start", "Add to the Start menu", "Also listed in Windows Settings > Apps, to update or uninstall", &w.want_start_menu);
+        }
+        EndPanel();
         ImGui::Dummy(S(1, 6));
-        ImGui::Separator();
-        ImGui::Dummy(S(1, 6));
-        row("##start", "Add to the Start menu", "Also listed in Windows Settings > Apps, to update or uninstall", &w.want_start_menu);
     }
-    EndPanel();
-    ImGui::Dummy(S(1, 6));
     if (BeginPanel("settings", ImVec2(0, 0), ImVec2(24, 14))) {
         ImGui::TextUnformatted("Settings are in the game");
         Dim("Display mode, resolution, render scale, frame rate, VSync, anti-aliasing and more: on the title screen open "
-            "SYSTEM > GRAPHICS. Run this setup again (or use Windows Settings > Apps) to update, repair or uninstall.");
+            "SYSTEM > GRAPHICS." +
+            std::string(setup::RecompLauncher() ? " RecompLauncher keeps the game up to date."
+                                                : " Run this setup again (or use Windows Settings > Apps) to update, repair or uninstall."));
     }
     EndPanel();
     if (!w.done_note.empty())
@@ -1724,7 +1729,7 @@ void StartRepair(Wizard& w) {
     w.install_dir = in.dir;
     if (!fs::exists(w.sdk_dir / "tools" / "recomp.exe") && fs::exists(in.source_dir / "sdk" / "tools" / "recomp.exe"))
         w.sdk_dir = in.source_dir / "sdk";
-    if (!in.build_dir.empty())
+    if (!in.build_dir.empty() && !setup::RecompLauncher()) // (RecompLauncher: always {data}\build)
         w.build_dir = in.build_dir;
     w.language = in.language;
     if (!in.keys.empty() && fs::exists(in.keys))
@@ -2134,7 +2139,9 @@ void ReportPage(Wizard& w, bool& quit) {
     ImGui::InputTextMultiline("##about", w.about, sizeof(w.about), ImVec2(-1, S(150)));
     ImGui::Checkbox("Include my save, so the problem can be reached again from the same point", &w.report_save);
     const fs::path save = w.report_save ? fs::path("save") : fs::path();
-    const fs::path work = w.installed && !w.installed->build_dir.empty() ? w.installed->build_dir : setup::DefaultBuildDir();
+    const fs::path work = w.installed && !w.installed->build_dir.empty() && !setup::RecompLauncher() // (RecompLauncher: {data})
+                              ? w.installed->build_dir
+                              : setup::DefaultBuildDir();
     Dim("Included: your text, system and version info, settings, logs, crash files and the build log. Never your keys or game files.");
     if (Button("Create report", S(180, 42), true)) {
         std::vector<std::string> extra;
@@ -2212,7 +2219,46 @@ int RunPrepare(Wizard& w, const std::vector<std::wstring>& args) {
             Out("error Not found: " + f.string());
             return 2;
         }
-    if (keys.empty()) {
+    // RecompLauncher runs this again after every update, and whenever the player sets the game up again: the build
+    // version written beside mua3.exe after the last build says whether there is anything to do. (Removed before a
+    // build writes anything and written once it has finished, so a build cut short never looks finished.)
+    const fs::path stamp = w.install_dir / setup::kBuildVersionFile;
+    std::string version;
+    if (setup::RecompLauncher()) {
+        std::vector<std::string> options; // what else changes the build: any other argument (a later prepare option)
+        for (size_t i = 0; i < args.size(); i++) { // (read as above)
+            std::wstring a = args[i], v;
+            const size_t eq = a.find(L'=');
+            if (eq != std::wstring::npos)
+                v = a.substr(eq + 1), a.resize(eq);
+            else if (i + 1 < args.size() && a != L"--prepare" && a != L"--no-tools-install")
+                v = args[++i];
+            if (a == L"--prepare" || a == L"--no-tools-install" || a == L"--game" || a == L"--update" || a == L"--dlc" ||
+                a == L"--keys" || a == L"--install" || a == L"--jobs")
+                continue;
+            const auto u8 = fs::path(a + L"=" + v).u8string();
+            options.emplace_back(u8.begin(), u8.end());
+        }
+        if (const char* pre = std::getenv("MUA3_SETUP_PREBUILT"))
+            options.push_back(std::string("prebuilt=") + pre);
+        version = setup::BuildVersion(w.sdk_dir, files, options);
+        std::ifstream in(stamp, std::ios::binary);
+        const std::string built((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        if (built == version && fs::exists(w.install_dir / "mua3.exe", ec) && loader::IsInstalled(w.install_dir / "game")) {
+            LOG_INFO("Setup", "prepare: already built ({} matches)", stamp.string());
+            Out("progress 1 Already built");
+            return 0;
+        }
+        LOG_INFO("Setup", "prepare: {}, this one:\n{}", built.empty() ? "no build version: building" : "another build version: building",
+                 version);
+        fs::remove(stamp, ec);
+        if (fs::exists(stamp, ec)) {
+            Out("error Could not remove " + stamp.string());
+            return 4;
+        }
+    }
+    if (keys.empty()) { // (RecompLauncher: only its own keys folder)
         const auto found = setup::FindKeys();
         if (!found.empty())
             keys = found.front();
@@ -2270,6 +2316,15 @@ int RunPrepare(Wizard& w, const std::vector<std::wstring>& args) {
         Out("error " + w.error);
         return 4;
     }
+    if (!version.empty()) { // (RecompLauncher) the build has finished: its build version, last
+        std::ofstream out(stamp, std::ios::binary);
+        out << version;
+        out.close();
+        if (!out) {
+            Out("error Could not write " + stamp.string());
+            return 4;
+        }
+    }
     Out("progress 1 Ready to play");
     return 0;
 }
@@ -2279,6 +2334,8 @@ int RunPrepare(Wizard& w, const std::vector<std::wstring>& args) {
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     std::error_code ec;
+    if (setup::RecompLauncher()) // (its crash files and logs, written beside it, stay in the game's folder)
+        fs::current_path(setup::SetupDir(), ec);
     fs::create_directories(setup::LocalDataDir(), ec);
     common::SetLogFile(setup::LocalDataDir() / "setup.log");
     common::InstallCrashHandler("setup");
@@ -2343,7 +2400,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         w.install_dir = setup::SetupDir();
         return RunPrepare(w, args);
     }
-    w.installed = setup::FindInstalled();
+    if (setup::RecompLauncher()) {
+        // RecompLauncher installs, updates and removes the game itself: no self-update or uninstall from here, no
+        // Apps entry or shortcuts, and only this folder (never the Apps entry, which belongs to another install)
+        if (want_update || want_uninstall)
+            LOG_WARN("Setup", "started by RecompLauncher: no update or uninstall from here");
+        want_update = want_uninstall = false;
+        update_dir.clear();
+        w.register_apps = false;
+        w.want_desktop = w.want_start_menu = false;
+    } else {
+        w.installed = setup::FindInstalled();
+    }
     if (!update_dir.empty()) // (--update: the install the launcher belongs to, whatever the Apps entry says)
         if (auto there = setup::LoadInstalled(update_dir))
             w.installed = there;

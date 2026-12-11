@@ -61,12 +61,24 @@ std::string Gb(u64 bytes);
 
 // ---- folders
 fs::path SetupDir();          // the folder this exe is in
-fs::path LocalDataDir();      // %LOCALAPPDATA%\MUA3Native (or the sandbox, see below)
+fs::path LocalDataDir();      // %LOCALAPPDATA%\MUA3Native (or the sandbox, see below; under RecompLauncher its {data})
 fs::path DefaultInstallDir(); // e.g. C:\Games\Marvel Ultimate Alliance 3
 fs::path DefaultBuildDir();   // LocalDataDir()\build
 // Test runs set MUA3_SETUP_SANDBOX=<folder>: shortcuts, the Apps entry name and LocalAppData data go there instead
 // of the real desktop / Start menu / registry entry.
 const char* Sandbox();
+// Started by RecompLauncher (RECOMPLAUNCHER=1): it installs, updates, moves and removes the game as its folder, so
+// nothing is read or written outside the install folder and RECOMPLAUNCHER_DATA ({data}, the folder LocalDataDir()
+// gives then: setup.log, the icon cache, build\), nothing updates itself, and there are no shortcuts or Apps entry.
+bool RecompLauncher();
+
+// ---- the build version (RecompLauncher): what the game in an install folder was built from
+// --prepare writes it beside mua3.exe once a build has finished, and removes it before a build starts writing; a
+// run whose build version matches the one there has nothing to build ("Already built").
+constexpr const char* kBuildVersionFile = "mua3.build";
+// This setup's runtime version, the release's sdk folder (recompiler and its function lists, libraries), the
+// player's files and the options that change what is built.
+std::string BuildVersion(const fs::path& sdk_dir, const std::vector<fs::path>& files, const std::vector<std::string>& options);
 
 // ---- after the build
 bool MakeIco(const fs::path& jpeg, const fs::path& ico); // 256 .. 16 px, PNG images in an .ico
