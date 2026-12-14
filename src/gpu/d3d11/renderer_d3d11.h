@@ -53,6 +53,8 @@ struct Surface {
     ComPtr<ID3D11Texture2D> tex;
     ComPtr<ID3D11RenderTargetView> rtv;
     ComPtr<ID3D11DepthStencilView> dsv;
+    ComPtr<ID3D11DepthStencilView> dsv_ro; // read-only depth (and stencil): bound while a draw samples it (HazardSrv)
+    bool dsv_ro_failed = false;
     ComPtr<ID3D11ShaderResourceView> srv;
     // Copy of the top-left region for textures that alias this target with a smaller size (the game may
     // render a 1x1 value into a 16x1 target): sampling the full target would read unwritten texels.
@@ -64,6 +66,8 @@ struct Surface {
     ComPtr<ID3D11Texture2D> copy_tex;
     ComPtr<ID3D11ShaderResourceView> copy_srv;
     u64 copy_serial = 0;  // write_serial the copy was taken at
+    u32 copy_barrier = 0; // texture barriers seen when it was taken (DrawState::texture_barriers)
+    u64 copy_pass = 0;    // the render pass (target binding) it was taken in (D3D11Renderer::target_pass_)
     u64 write_serial = 1; // bumped by every draw or clear that may write the surface
     u64 last_use = 0;
     u64 last_seen = 0; // last frame it was bound or looked up (sampled): the idle eviction's clock
@@ -101,6 +105,9 @@ public:
     // (#16) copies of bound targets sampled by the same draw (HazardSrv) and of target sub-regions, since the last
     // frame-throttle line: count and bytes
     u64 hazard_copies_ = 0, hazard_bytes_ = 0, sub_copies_ = 0, sub_bytes_ = 0;
+    u64 hazard_reused_ = 0, hazard_depth_ro_ = 0; // copies a stale snapshot served; of the copies, depth not written
+    u64 hazard_in_place_ = 0;                     // depth sampled in place, bound read-only
+    u64 target_pass_ = 1; // bumped whenever the bound targets change (a new render pass)
     u32 CullListCount(u64 index_addr) override {
         auto it = cull_lists_.find(index_addr);
         return it == cull_lists_.end() ? 0 : it->second.count;

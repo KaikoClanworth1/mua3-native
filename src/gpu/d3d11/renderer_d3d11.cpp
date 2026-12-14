@@ -1542,9 +1542,44 @@ Surface* D3D11Renderer::GetSurface(u64 gpu_va, u32 width, u32 height, u32 format
     return raw;
 }
 
+// The draw may write its depth target: depth writes, or stencil writes (a stencil test with a write mask).
+static bool WritesDepthStencil(const DrawState& m) {
+    return m.depth_write || (m.stencil_test && m.stencil_write_mask);
+}
+
 ID3D11ShaderResourceView* D3D11Renderer::HazardSrv(Surface* s) {
     if (std::find(std::begin(bound_), std::end(bound_), s) == std::end(bound_))
         return nullptr;
+    // (#16) The bound depth sampled by a draw that writes no depth or stencil (soft particles, every fight: 7-40
+    // whole-target copies a frame, 3-5 ms of GPU time at 4K): bind it read-only and sample it in place, as the
+    // Switch does. MUA3_DEPTH_RO=0: a copy, as before.
+    static const bool depth_ro = [] {
+        const char* e = std::getenv("MUA3_DEPTH_RO");
+        return !(e && *e == '0');
+    }();
+    if (depth_ro && s->depth && s == bound_[8] && s->dsv && s->srv && !WritesDepthStencil(G().State()) &&
+        (last_dsv_ == s->dsv.Get() || (s->dsv_ro && last_dsv_ == s->dsv_ro.Get()))) {
+        if (!s->dsv_ro && !s->dsv_ro_failed) {
+            D3D11_DEPTH_STENCIL_VIEW_DESC dd;
+            s->dsv->GetDesc(&dd);
+            dd.Flags = D3D11_DSV_READ_ONLY_DEPTH;
+            if (dd.Format == DXGI_FORMAT_D24_UNORM_S8_UINT || dd.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+                dd.Flags |= D3D11_DSV_READ_ONLY_STENCIL;
+            if (FAILED(dev_->CreateDepthStencilView(s->tex.Get(), &dd, &s->dsv_ro)))
+                s->dsv_ro_failed = true;
+        }
+        if (s->dsv_ro) {
+            if (last_dsv_ != s->dsv_ro.Get()) {
+                last_dsv_ = s->dsv_ro.Get();
+                // (the same pass: target_pass_ stays; D3D drops no SRV for a read-only depth, but start the cache over)
+                for (auto& b : binds_)
+                    std::fill(std::begin(b.srv), std::end(b.srv), reinterpret_cast<ID3D11ShaderResourceView*>(~uintptr_t(0)));
+                ctx_->OMSetRenderTargets(8, last_rtvs_, last_dsv_);
+            }
+            hazard_in_place_++;
+            return s->srv.Get();
+        }
+    }
     if (!s->copy_tex) {
         D3D11_TEXTURE2D_DESC td;
         s->tex->GetDesc(&td);
@@ -1558,10 +1593,25 @@ ID3D11ShaderResourceView* D3D11Renderer::HazardSrv(Surface* s) {
         }
     }
     if (s->copy_serial != s->write_serial) { // only when written since the last copy
+        // (#16) On the Switch a draw sees what earlier draws rendered into a texture it samples only after a barrier
+        // that invalidates the texture cache; the game puts one between passes. Within a pass with no such barrier
+        // since the copy (soft particles and distortion sampling the scene they draw into: 15-40 whole-target copies
+        // a frame in fights, 3-5 ms a frame of GPU time at 4K) the copy stays: it is what the game is allowed to
+        // see. A new pass (other targets bound) always copies again. MUA3_HAZARD_EVERY_DRAW=1: every write, as before.
+        static const bool every_draw = std::getenv("MUA3_HAZARD_EVERY_DRAW") != nullptr;
+        const u32 barriers = G().State().texture_barriers;
+        if (!every_draw && s->copy_serial && s->copy_barrier == barriers && s->copy_pass == target_pass_) {
+            hazard_reused_++;
+            return s->copy_srv.Get();
+        }
         ctx_->CopyResource(s->copy_tex.Get(), s->tex.Get());
         s->copy_serial = s->write_serial;
+        s->copy_barrier = barriers;
+        s->copy_pass = target_pass_;
         hazard_copies_++;
         hazard_bytes_ += u64(s->Scaled(s->width)) * s->Scaled(s->height) * 4;
+        if (s->depth && !G().State().depth_write && !(G().State().stencil_test && G().State().stencil_write_mask))
+            hazard_depth_ro_++;
     }
     return s->copy_srv.Get();
 }
@@ -3331,10 +3381,15 @@ void D3D11Renderer::Draw() {
                      colors[0]->gpu_va, colors[0]->scale3, depth->gpu_va, depth->scale3);
         dsv = nullptr;
     }
+    // (#16) The depth is bound read-only (HazardSrv) and this draw writes no depth or stencil either: it stays
+    // read-only, so a run of soft particles sampling the depth keeps one binding.
+    if (depth && dsv == depth->dsv.Get() && depth->dsv_ro && last_dsv_ == depth->dsv_ro.Get() && !WritesDepthStencil(m))
+        dsv = depth->dsv_ro.Get();
     // Binding outputs makes D3D silently unbind those resources' SRVs: start the SRV cache over then.
     if (std::memcmp(last_rtvs_, rtvs, sizeof(rtvs)) != 0 || last_dsv_ != dsv) {
         std::memcpy(last_rtvs_, rtvs, sizeof(rtvs));
         last_dsv_ = dsv;
+        target_pass_++;
         for (auto& b : binds_)
             std::fill(std::begin(b.srv), std::end(b.srv), reinterpret_cast<ID3D11ShaderResourceView*>(~uintptr_t(0)));
         ctx_->OMSetRenderTargets(8, rtvs, dsv);
@@ -4979,11 +5034,15 @@ void D3D11Renderer::ThrottleFrames() {
     throttle_wait_ns_ += ProfNow() - t0;
     if (++throttle_frames_ % 600 == 0) {
         LOG_INFO("Renderer", "frame throttle: {:.2f} ms/frame waiting for the GPU ({} frames in flight max); target "
-                 "copies a frame: {:.1f} sampled-while-bound (~{:.0f} MB at 4 bytes a pixel), {:.1f} sub-region (~{:.0f} MB)",
+                 "copies a frame: {:.1f} sampled-while-bound (~{:.0f} MB at 4 bytes a pixel; {:.1f} of depth not written; "
+                 "{:.1f} served from the pass's copy; {:.1f} depth samplings read in place), {:.1f} sub-region (~{:.0f} MB); "
+                 "barrier bits used {:#x}",
                  double(throttle_wait_ns_) / 1e6 / 600.0, kFramesInFlight, hazard_copies_ / 600.0,
-                 hazard_bytes_ / 600.0 / (1 << 20), sub_copies_ / 600.0, sub_bytes_ / 600.0 / (1 << 20));
+                 hazard_bytes_ / 600.0 / (1 << 20), hazard_depth_ro_ / 600.0, hazard_reused_ / 600.0,
+                 hazard_in_place_ / 600.0,
+                 sub_copies_ / 600.0, sub_bytes_ / 600.0 / (1 << 20), G().State().barrier_bits_seen);
         throttle_wait_ns_ = 0;
-        hazard_copies_ = hazard_bytes_ = sub_copies_ = sub_bytes_ = 0;
+        hazard_copies_ = hazard_bytes_ = sub_copies_ = sub_bytes_ = hazard_reused_ = hazard_depth_ro_ = hazard_in_place_ = 0;
     }
 }
 

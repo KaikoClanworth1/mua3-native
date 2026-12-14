@@ -333,7 +333,11 @@ private:
             ApplyDepthStencil(c);
         else if (n == "BindPolygonState")
             ApplyPolygon(c);
-        else if (n == "BindMultisampleState" || n == "Barrier" || n == "SetDepthBounds" || n == "SetPatchSize" ||
+        else if (n == "Barrier") { // (cb, bits): 0x10 = INVALIDATE_TEXTURE
+            s_.barrier_bits_seen |= u32(x[1]);
+            if (x[1] & 0x10)
+                s_.texture_barriers++;
+        } else if (n == "BindMultisampleState" || n == "SetDepthBounds" || n == "SetPatchSize" ||
                  n == "SetShaderScratchMemory" || n == "SetRenderEnable" || n == "SetRenderEnableConditional" ||
                  n == "SetPrimitiveRestart") {
             // not applied by the renderer (render enables: every draw is drawn)

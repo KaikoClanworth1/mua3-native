@@ -101,6 +101,10 @@ struct DrawState {
     u32 depth_serial = 1;         // depth and stencil tests, stencil masks
     u32 raster_serial = 1;        // culling, front face, polygon offset
     u32 vertex_format_serial = 1; // attributes, which streams are on, divisors
+    // NVN barriers that invalidate the texture cache (NVN_BARRIER_INVALIDATE_TEXTURE_BIT): a draw sees what earlier
+    // draws rendered into a texture it samples only after one (#16: copies of bound targets are refreshed then).
+    u32 texture_barriers = 0;
+    u32 barrier_bits_seen = 0; // (diagnostics) every barrier bit the game used
 };
 
 // One compute dispatch.
