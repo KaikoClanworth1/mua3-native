@@ -39,7 +39,7 @@ Nothing.
 - **Issue:** [#40](https://github.com/KaikoClanworth1/mua3-native/issues/40)
 - **What:** After the ST090 cutscene the sound is updated about 100 times a second, not 200. The cutscene is timed by the sound. Doesn't happen by itself on our test PC, where the sound stays at 200.
 - **Cause:** Windows 11 stopped honouring the game's 1 ms timer resolution (in the player's log a 1 s wait ended 11 ms late from the movie on). The sound clock's 1-2 ms sleeps then took about 10 ms, so it could not give 200 signals a second. Reproduced by taking the resolution away from outside: 65 updates a second on v0.4.8, and also on v0.4.9, whose fix (ca95760) only covers a slow sound device. The player has not confirmed it yet.
-- **Fix:** The sound clock and the device feeder wait on high-resolution timers, which don't depend on it, and the game asks Windows to honour its timer resolution. Same test: 200 updates a second, no gaps. (56e0098), not released yet
+- **Fix:** The sound clock and the device feeder wait on high-resolution timers, which don't depend on it, and the game asks Windows to honour its timer resolution. Same test: 200 updates a second, no gaps. (56e0098), released in v0.4.10
 
 ### F006: Frame drops in fights (whole render targets copied many times a frame)
 
