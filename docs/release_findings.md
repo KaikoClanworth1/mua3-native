@@ -47,7 +47,7 @@ Nothing.
 - **Issue:** [#16](https://github.com/KaikoClanworth1/mua3-native/issues/16)
 - **What:** 15-18 copies a frame at Knowhere and about 40 at Asgard in players' logs, 3-5 ms a frame waiting for the GPU.
 - **Cause:** Effects such as soft particles read the depth they are drawn against, and each such draw copied all of it first.
-- **Fix:** Draws that don't write the depth read it in place. In the automatic check's fights at 4K with VSync: bomb escape 12.2 to 3.0 copies a frame, Asgard boss 17.8 to 0, worst 5 seconds 55 to 59 and 44 to 58 fps. (f1991cb), released in v0.4.9
+- **Fix:** Draws that don't write the depth read it in place. In the automatic check's fights at 4K with VSync: bomb escape 12.2 to 3.0 copies a frame, Asgard boss 17.8 to 0.1, late frames there about 7 % to 2 %. (f1991cb), released in v0.4.9
 
 ### F005: Every second frame lost with VSync during skill effects
 
