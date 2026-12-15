@@ -928,6 +928,17 @@ int main(int argc, char** argv) {
         app::debug_hero::StartAuto(); // MUA3_DEBUG_HEROLEVEL (test runs only)
     } else if (!bad_stage.empty())
         LOG_WARN("Debug", "--stage {}: takes ST010 .. ST120 (the first stage of story chapters 1-12); use --chapter <N> for others", bad_stage);
+    {
+        // Windows 11 may ignore timeBeginPeriod for a process it takes for hidden or inaudible (and slow it down to save
+        // power); say that neither is wanted. (#40: 1 ms waits took about 10 ms from a movie on, on a player's PC)
+        PROCESS_POWER_THROTTLING_STATE st{PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                                          PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION |
+                                              PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0};
+        if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof st)) { // before Windows 11
+            st.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+            SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof st);
+        }
+    }
     timeBeginPeriod(1);
     StartAllocTrace(); // MUA3_TRACE_VALLOC (diagnostic)
     // The exe names its PDB without a path (/PDBALTPATH): let in-process symbol lookups (profilers, stack dumps)

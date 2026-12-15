@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/precise_sleep.h"
 #include "core/hle/audio_output.h"
 #include "core/hle/service.h"
 #include "core/memory.h"
@@ -46,7 +47,10 @@ std::shared_ptr<kernel::Event> AudioTickEvent() {
         // The game times its cutscenes by these updates, so a device that takes the sound too slowly (or stops taking
         // it) must not slow the game down (#40: a cutscene at half speed): never slower than 98 % of real time. The
         // output drops what the device can't take. A normal device's clock is far closer than that and never gets here.
+        // The waits use high-resolution timers: one signal a pass means that when Windows took the process's 1 ms timer
+        // resolution away, sleep_for limited the updates to about 100 a second (#40).
         std::thread([ev] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
             s64 last = NowNs(), report = last;
             double behind = 0; // ns of sound the device's pace is short of real time
             u32 signals = 0, forced = 0;
@@ -63,7 +67,7 @@ std::shared_ptr<kernel::Event> AudioTickEvent() {
                 const bool flowing = g_audio_queued && NowNs() - g_last_output_ns.load() < 100'000'000;
                 if (!flowing) {
                     behind = 0;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    common::PreciseSleepUs(5000);
                     kernel::K().SignalEvent(*ev);
                     continue;
                 }
@@ -72,9 +76,9 @@ std::shared_ptr<kernel::Event> AudioTickEvent() {
                     kernel::K().SignalEvent(*ev);
                     behind = std::max(0.0, behind - 5'000'000);
                     signals++, forced += !low;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    common::PreciseSleepUs(2000);
                 } else {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    common::PreciseSleepUs(1000);
                 }
             }
         }).detach();

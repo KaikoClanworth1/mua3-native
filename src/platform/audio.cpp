@@ -6,6 +6,7 @@
 
 #include <SDL3/SDL.h>
 
+#include "common/precise_sleep.h"
 #include "platform/platform.h"
 
 #pragma comment(lib, "xaudio2.lib")
@@ -24,6 +25,10 @@ struct AudioOut::Impl {
     mutable std::mutex mutex;
     std::deque<s16> queue;
     float volume = 1.0f;
+    // Silence put in because the game's sound came too late (heard as crackling), since the last report. Only counted
+    // while sound flows: the stretch after the last sample is a pause, not a gap.
+    size_t gap_frames = 0, tail_frames = 0, gaps = 0;
+    std::chrono::steady_clock::time_point last_report = std::chrono::steady_clock::now();
     std::atomic<bool> running{false};
     std::thread feeder;
 
@@ -44,6 +49,19 @@ struct AudioOut::Impl {
         for (size_t i = 0; i < n; i++)
             out[i] = s16(std::clamp(int(queue[i] * volume), -32768, 32767));
         queue.erase(queue.begin(), queue.begin() + n);
+        if (n && tail_frames) { // the sound goes on after a stretch of silence
+            if (tail_frames < kRate / 10)
+                gap_frames += tail_frames, gaps++;
+            tail_frames = 0;
+        }
+        tail_frames += frames - n / kChannels;
+        if (const auto now = std::chrono::steady_clock::now(); now - last_report > std::chrono::seconds(10)) {
+            last_report = now;
+            if (gap_frames > kRate / 100)
+                LOG_WARN("Audio", "the game's sound came too late {} times in the last 10 s: {} ms of silence put in", gaps,
+                         gap_frames * 1000 / kRate);
+            gap_frames = gaps = 0;
+        }
         return out;
     }
 
@@ -105,7 +123,7 @@ bool AudioOut::Init(core::AudioBackend backend, int volume) {
                         xb.pAudioData = reinterpret_cast<const BYTE*>(buf.data());
                         im->voice->SubmitSourceBuffer(&xb);
                     } else {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        common::PreciseSleepUs(1000);
                     }
                 }
             });
@@ -130,7 +148,7 @@ bool AudioOut::Init(core::AudioBackend backend, int volume) {
                 auto buf = im->Take(kChunkFrames);
                 SDL_PutAudioStreamData(im->stream, buf.data(), int(buf.size() * 2));
             } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                common::PreciseSleepUs(1000);
             }
         }
     });
