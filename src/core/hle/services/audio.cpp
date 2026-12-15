@@ -43,16 +43,35 @@ std::shared_ptr<kernel::Event> AudioTickEvent() {
         auto ev = MakeEvent("audren:system");
         // The game renders one audio frame (5 ms) per signal. While the mix reaches the device, signal whenever
         // its queue runs low so production follows the device clock; otherwise tick every 5 ms.
+        // The game times its cutscenes by these updates, so a device that takes the sound too slowly (or stops taking
+        // it) must not slow the game down (#40: a cutscene at half speed): never slower than 98 % of real time. The
+        // output drops what the device can't take. A normal device's clock is far closer than that and never gets here.
         std::thread([ev] {
+            s64 last = NowNs(), report = last;
+            double behind = 0; // ns of sound the device's pace is short of real time
+            u32 signals = 0, forced = 0;
             for (;;) {
+                const s64 now = NowNs();
+                behind = std::clamp(behind + double(now - last) * 0.98, 0.0, 100'000'000.0);
+                last = now;
+                if (now - report > 10'000'000'000) {
+                    if (forced > 20)
+                        LOG_WARN("audren", "the sound device takes the sound too slowly: {} of {} updates in the last 10 s were "
+                                 "timed by the clock instead", forced, signals);
+                    report = now, signals = forced = 0;
+                }
                 const bool flowing = g_audio_queued && NowNs() - g_last_output_ns.load() < 100'000'000;
                 if (!flowing) {
+                    behind = 0;
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
                     kernel::K().SignalEvent(*ev);
                     continue;
                 }
-                if (g_audio_queued() < 48000 * 40 / 1000) {
+                const bool low = g_audio_queued() < 48000 * 40 / 1000;
+                if (low || behind > 60'000'000) {
                     kernel::K().SignalEvent(*ev);
+                    behind = std::max(0.0, behind - 5'000'000);
+                    signals++, forced += !low;
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 } else {
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -88,6 +107,16 @@ public:
 
 private:
     void RequestUpdate(Request& r) {
+        const s64 t0 = NowNs();
+        struct Timer { // how long the updates take (they must fit in 5 ms)
+            IAudioRenderer& a;
+            s64 t0;
+            ~Timer() {
+                const s64 t = NowNs() - t0;
+                a.update_ns_ += t;
+                a.update_max_ns_ = std::max(a.update_max_ns_, t);
+            }
+        } timer{*this, t0};
         auto in = r.ReadIn(0);
         if (in.size() < 0x40)
             return;
@@ -189,8 +218,11 @@ private:
             for (float v : mix_)
                 mix_peak = std::max(mix_peak, std::abs(v));
             LOG_INFO("audren", "{} updates ({} voices, {} queued wave buffers) | mixing: {} playing, formats {:#x}, source peak {:.3f}, "
-                     "{} routed / {} unrouted channels, {} mixes, last mix peak {:.3f}", elapsed_frames_, n_voices, queued,
-                     stat_playing_, stat_format_mask_, stat_src_peak_, stat_routed_, stat_unrouted_, mix_order_.size(), mix_peak);
+                     "{} routed / {} unrouted channels, {} mixes, last mix peak {:.3f}, {:.2f} ms an update, longest {:.1f} ms",
+                     elapsed_frames_, n_voices, queued,
+                     stat_playing_, stat_format_mask_, stat_src_peak_, stat_routed_, stat_unrouted_, mix_order_.size(), mix_peak,
+                     double(update_ns_) / 2000 / 1e6, double(update_max_ns_) / 1e6);
+            update_ns_ = update_max_ns_ = 0;
             if (std::getenv("MUA3_AUDIO_DEBUG")) {
                 std::string a;
                 for (auto& [k, v] : aux_stats_)
@@ -258,6 +290,7 @@ private:
         bool last_in_use = false;
     };
     static constexpr u32 kMaxVoices = 1024;
+    s64 update_ns_ = 0, update_max_ns_ = 0; // since the last log line
 
     // VoiceInfo::InParameter (0x170 bytes): +0x08 is_new, +0x09 in_use, +0x0A play state
     // (0 started, 1 stopped, 2 paused), +0x0C sample rate, +0x1C pitch, +0x60 wave buffers [4] x 0x38

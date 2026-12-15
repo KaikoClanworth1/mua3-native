@@ -88,6 +88,8 @@ bool AudioOut::Init(core::AudioBackend backend, int volume) {
             backend_ = core::AudioBackend::SDL;
         } else {
             impl_->voice->Start();
+            if (const char* e = std::getenv("MUA3_TEST_AUDIO_RATE")) // test: a device that takes the sound at this speed (0.5)
+                impl_->voice->SetFrequencyRatio(float(std::atof(e)));
             impl_->running = true;
             auto* im = impl_.get();
             impl_->feeder = std::thread([im] {
