@@ -633,6 +633,26 @@ bool GameOlder(const Installed& in, const std::string& running) {
     return game.empty() || updater::Newer(running, game);
 }
 
+namespace {
+
+bool SameContent(const fs::path& a, const fs::path& b) {
+    std::error_code ec;
+    const auto size = fs::file_size(a, ec);
+    if (ec || fs::file_size(b, ec) != size || ec)
+        return false;
+    std::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
+    std::vector<char> ba(1 << 16), bb(1 << 16);
+    for (u64 left = size; left;) {
+        const auto n = std::streamsize(std::min<u64>(left, ba.size()));
+        if (!fa.read(ba.data(), n) || !fb.read(bb.data(), n) || std::memcmp(ba.data(), bb.data(), size_t(n)))
+            return false;
+        left -= u64(n);
+    }
+    return true;
+}
+
+} // namespace
+
 std::vector<std::string> InstallRuntime(const fs::path& sdk_dir, const fs::path& install_dir, std::string& error) {
     std::vector<std::string> placed;
     std::error_code ec;
@@ -645,8 +665,22 @@ std::vector<std::string> InstallRuntime(const fs::path& sdk_dir, const fs::path&
         const fs::path rel = fs::relative(it->path(), src, ec);
         const fs::path dst = install_dir / rel;
         fs::create_directories(dst.parent_path(), ec);
-        if (!builder::ReplaceExe(it->path(), dst, error)) // (a DLL the running game holds: say so, change nothing)
+        // RecompLauncher runs this setup from the game's own folder, so Windows gave this process the folder's
+        // d3dcompiler_47.dll: every update failed on replacing it (#16). An equal file stays. One loaded here moves
+        // aside first (Windows allows renaming it, not replacing it), and the next setup run deletes it.
+        const fs::path old = dst.parent_path() / (dst.filename().wstring() + L".old");
+        std::error_code ignored;
+        fs::remove(old, ignored);
+        if (SameContent(it->path(), dst)) {
+            placed.push_back(U8(rel));
+            continue;
+        }
+        const bool aside = GetModuleHandleW(dst.c_str()) && MoveFileExW(dst.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
+        if (!builder::ReplaceExe(it->path(), dst, error)) { // (a DLL the running game holds: say so, change nothing)
+            if (aside)
+                MoveFileExW(old.c_str(), dst.c_str(), 0);
             return {};
+        }
         placed.push_back(U8(rel));
     }
     if (ec) {
