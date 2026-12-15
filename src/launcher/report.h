@@ -23,9 +23,10 @@ std::optional<Crash> NewestCrash();
 struct Item {
     fs::path path;   // on disk
     std::string name; // in the zip
-    u64 size = 0;
+    u64 size = 0;     // in the zip
+    u64 head = 0;     // a long log: its first `head` bytes and its end, up to `size` together (0: the whole file)
 };
-// `save_dir` empty: no save files.
+// `save_dir` empty: no save files. Together they stay under GitHub's 25 MB limit for an attached zip.
 std::vector<Item> Collect(const fs::path& game_dir, const fs::path& build_dir, const fs::path& save_dir);
 
 struct Result {
@@ -36,6 +37,16 @@ struct Result {
 // `about` = the description typed by the player; `extra` = lines the launcher adds (displays, C++ tools, settings).
 Result Create(const std::string& about, const std::vector<std::string>& extra, const fs::path& game_dir,
               const fs::path& build_dir, const fs::path& save_dir);
+
+// A new GitHub issue with its title and text filled in: what the player wrote, the version, the newest crash and the
+// system. Opening it sends nothing: the player attaches the zip and submits the page.
+std::string IssueUrl(const std::string& about);
+// Opens that page in the browser and, when `zip` is given, its folder with the file selected (to drag onto the page).
+void OpenIssue(const std::string& about, const fs::path& zip);
+
+// The newest F4 capture (bug_captures/<date>, docs/bug_capture.md) of the last 3 days, if any. Too big for the zip, which
+// only gets its info.txt.
+std::optional<fs::path> NewestCapture();
 
 // The system summary that starts report.txt (Windows, CPU, memory, GPU and driver).
 std::string SystemInfo();

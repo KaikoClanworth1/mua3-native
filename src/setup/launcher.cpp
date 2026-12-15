@@ -147,8 +147,8 @@ void MakeStars() {
 }
 
 // ---- state
-enum Section { kPlay, kMods, kSettings, kExit, kSections };
-const char* const kSectionNames[kSections] = {"PLAY", "MODS", "SETTINGS", "EXIT"};
+enum Section { kPlay, kMods, kSettings, kReport, kExit, kSections };
+const char* const kSectionNames[kSections] = {"PLAY", "MODS", "SETTINGS", "REPORT A PROBLEM", "EXIT"};
 
 struct ModRow {
     hle::mods::Mod mod;
@@ -664,6 +664,7 @@ std::string MenuHint(int i) {
         return !g.mods_on ? "OFF  ·  DROP A .ZIP TO ADD" : fmt::format("{} ON  ·  DROP A .ZIP TO ADD", on);
     }
     case kSettings: return "GRAPHICS  ·  AUDIO  ·  CONTROLS";
+    case kReport: return "ON GITHUB";
     default: return "";
     }
 }
@@ -691,7 +692,7 @@ int Menu(ImDrawList* dl, const Layout& L) {
                 dl->AddTriangleFilled(ImVec2(cx, cy - U(9)), ImVec2(cx + U(16), cy), ImVec2(cx, cy + U(9)), col::ink);
         }
         {
-            Font f(g_head, 34);
+            Font f(g_head, i == kReport ? 27.0f : 34.0f); // (the longest name)
             const float ty = (a.y + b.y) * 0.5f - ImGui::GetFontSize() * 0.55f;
             if (on)
                 dl->AddText(ImVec2(U(84), ty), col::ink, kSectionNames[i]);
@@ -1336,8 +1337,7 @@ void DiagnosticsPanel(ImDrawList* dl, const Layout& L, float y) {
                     ShellExecuteW(nullptr, L"open", L"explorer.exe",
                                   (L"/select,\"" + (g.diag.folder / "report.txt").wstring() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
                 else if (i == 1) // (only opens the page: the player attaches the files and submits)
-                    ShellExecuteW(nullptr, L"open", L"https://github.com/KaikoClanworth1/mua3-native/issues/new", nullptr, nullptr,
-                                  SW_SHOWNORMAL);
+                    report::OpenIssue("Diagnostics run: ", {});
                 else
                     g.diag_shown_result = false, g.diag_sel = 0;
             }
@@ -1446,13 +1446,12 @@ Action SettingsSection(ImDrawList* dl, const Layout& L) {
     };
     const Entry all[] = {
         {"UPDATE OR REPAIR", "Add an update or DLC, change the language, or build the game again.", Action::UpdateRepair},
-        {"REPORT A PROBLEM", "Makes a zip with the logs and crash files to send.", Action::Report},
         {"RUN DIAGNOSTICS", "A 6-minute test run with a report to attach to a bug report.", Action::None},
         {"UNINSTALL", "Remove the game from this PC. You can keep your saves.", Action::Uninstall},
     };
     // a developer's folder (dev=1 in setup.ini) is never rebuilt or removed from here, nor one RecompLauncher started
     // (it updates and removes the game itself)
-    Entry entries[4];
+    Entry entries[3];
     int kEntries = 0;
     for (const Entry& e : all)
         if (!(g.host->installed.dev || setup::RecompLauncher()) || (e.action != Action::UpdateRepair && e.action != Action::Uninstall))
@@ -1497,6 +1496,26 @@ Action SettingsSection(ImDrawList* dl, const Layout& L) {
             g.settings_sel = std::min(kEntries - 1, g.settings_sel + 1);
     }
     return act;
+}
+
+void ReportSection(ImDrawList* dl, const Layout& L) {
+    const ImVec2 a(L.x1 - U(520), L.y0 + U(56)), b(L.x1, L.y0 + U(56) + U(300));
+    Card(dl, a, b);
+    const float x = a.x + U(34), w = b.x - a.x - U(68);
+    {
+        Font f(g_head, 30);
+        dl->AddText(ImVec2(x, a.y + U(28)), col::yellow, "REPORT A PROBLEM");
+    }
+    Font f(g_body, 15);
+    dl->AddText(nullptr, 0, ImVec2(x, a.y + U(78)), col::text,
+                "Say what went wrong. The launcher makes a zip with the logs and opens a new issue on GitHub with the details "
+                "filled in.",
+                nullptr, w);
+    dl->AddText(nullptr, 0, ImVec2(x, a.y + U(150)), col::dim,
+                "GitHub is the best place for reports: that is where they are read and answered first. It needs a free account.",
+                nullptr, w);
+    dl->AddText(nullptr, 0, ImVec2(x, a.y + U(216)), col::dim,
+                "Something looks wrong on screen? Press F4 in the game while you see it, then report it here.", nullptr, w);
 }
 
 void ExitSection(ImDrawList* dl, const Layout& L) {
@@ -1588,6 +1607,8 @@ Action Frame(Host& host) {
     const bool modal = g.confirm_remove >= 0;
     if (activated == kExit)
         act = Action::Quit;
+    else if (activated == kReport)
+        act = Action::Report;
     else if (activated == kMods || activated == kSettings)
         g.in_section = true;
     if (g.in_section && !modal && NavBack()) {
@@ -1614,6 +1635,7 @@ Action Frame(Host& host) {
         if (const Action a = SettingsSection(dl, L); a != Action::None)
             act = a;
         break;
+    case kReport: ReportSection(dl, L); break;
     case kExit: ExitSection(dl, L); break;
     }
     if (g.update.state == updater::Updater::State::Available && !g.update_started && std::getenv("MUA3_UPDATE_START") &&

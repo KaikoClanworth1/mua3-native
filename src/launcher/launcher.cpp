@@ -508,8 +508,7 @@ void ReportWindow(LauncherState& st) {
                           nullptr, SW_SHOWNORMAL);
         ImGui::SameLine();
         if (ImGui::Button("Open GitHub issues", S(220, 34)))
-            ShellExecuteW(nullptr, L"open", L"https://github.com/KaikoClanworth1/mua3-native/issues/new", nullptr, nullptr,
-                          SW_SHOWNORMAL);
+            report::OpenIssue(st.about, {});
     } else if (!st.last_report.error.empty()) {
         ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.3f, 1), "%s", st.last_report.error.c_str());
     }

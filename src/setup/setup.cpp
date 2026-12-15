@@ -351,6 +351,7 @@ struct Wizard {
     // report
     char about[4096] = {};
     bool report_save = true;
+    bool report_from_launcher = false; // Close goes back to it
     report::Result last_report;
 
     std::string status;
@@ -2128,6 +2129,7 @@ void UninstalledPage(Wizard& w, bool& quit) {
 }
 
 // ---- page: report a problem (the game opens it after a crash: MUA3Setup.exe --crash-report)
+void EnterLauncher(Wizard& w);
 void ReportPage(Wizard& w, bool& quit) {
     {
         FontScope f(g_semibold, kTitle);
@@ -2135,6 +2137,7 @@ void ReportPage(Wizard& w, bool& quit) {
     }
     if (auto crash = report::NewestCrash())
         Dim("Newest crash: " + crash->headline);
+    ImGui::TextWrapped("Reports go to GitHub: that is where they are read and answered first. It needs a free GitHub account.");
     ImGui::TextWrapped("What happened? What were you doing (chapter, character, menu, button), and what did you see?");
     ImGui::InputTextMultiline("##about", w.about, sizeof(w.about), ImVec2(-1, S(150)));
     ImGui::Checkbox("Include my save, so the problem can be reached again from the same point", &w.report_save);
@@ -2142,8 +2145,9 @@ void ReportPage(Wizard& w, bool& quit) {
     const fs::path work = w.installed && !w.installed->build_dir.empty() && !setup::RecompLauncher() // (RecompLauncher: {data})
                               ? w.installed->build_dir
                               : setup::DefaultBuildDir();
-    Dim("Included: your text, system and version info, settings, logs, crash files and the build log. Never your keys or game files.");
-    if (Button("Create report", S(180, 42), true)) {
+    Dim("In the zip: your text, system and version info, settings, logs, crash files and the build log. Never your keys or game "
+        "files. GitHub issues are public. Nothing is sent until you press Submit on GitHub.");
+    if (Button("Create report and open GitHub", S(300, 42), true)) {
         std::vector<std::string> extra;
         const auto tc = builder::FindToolchain();
         extra.push_back("C++ tools: " + (tc.ok ? "MSVC " + tc.version : tc.problem));
@@ -2152,19 +2156,33 @@ void ReportPage(Wizard& w, bool& quit) {
             extra.push_back("clang-cl: " + (cc.empty() ? std::string("not found") : cc.string()));
         }
         w.last_report = report::Create(w.about, extra, "game", work, save);
+        if (w.last_report.ok)
+            report::OpenIssue(w.about, w.last_report.zip);
     }
     ImGui::SameLine();
-    if (Button("Close", S(120, 42)))
-        quit = true;
+    if (Button("Close", S(120, 42))) {
+        w.last_report = {};
+        if (w.report_from_launcher) {
+            w.report_from_launcher = false;
+            EnterLauncher(w);
+        } else {
+            quit = true;
+        }
+        return;
+    }
     if (w.last_report.ok) {
         ImGui::TextColored(V(col::green), "Saved: %s", w.last_report.zip.string().c_str());
+        ImGui::TextWrapped("Now drag that zip onto the GitHub page that opened, and press Submit there.");
+        if (report::NewestCapture())
+            ImGui::TextWrapped("You also took an F4 capture. Zip the newest folder in bug_captures and attach it too: it helps the most "
+                               "with picture problems. If it is over 25 MB, upload it somewhere and paste the link.");
         if (Link("Show the file"))
             ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + w.last_report.zip.wstring() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
         ImGui::SameLine();
         Dim("·", false);
         ImGui::SameLine();
-        if (Link("Open GitHub issues"))
-            ShellExecuteW(nullptr, L"open", L"https://github.com/KaikoClanworth1/mua3-native/issues/new", nullptr, nullptr, SW_SHOWNORMAL);
+        if (Link("Open GitHub again"))
+            report::OpenIssue(w.about, {});
     } else if (!w.last_report.error.empty()) {
         ImGui::TextColored(V(col::red), "%s", w.last_report.error.c_str());
     }
@@ -2453,9 +2471,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (const char* pg = std::getenv("MUA3_SETUP_PAGE")) { // screenshots / tests
         const std::string s = pg;
         if (s == "files") w.page = Page::Files;
+        if (s == "report") {
+            w.page = Page::Report;
+            if (w.installed)
+                fs::current_path(w.installed->dir, ec);
+            if (const char* t = std::getenv("MUA3_SETUP_REPORT_TEXT"))
+                std::snprintf(w.about, sizeof(w.about), "%s", t);
+        }
         if (s == "mods" && w.installed) OpenModsPage(w);
     }
-    if (w.page == Page::Mods && as_launcher) // (the launcher has its own MODS)
+    if ((w.page == Page::Mods || w.page == Page::Report) && as_launcher) // (the launcher has its own MODS)
         as_launcher = false;
     if (w.page == Page::Files || w.page == Page::Installed)
         w.StartScan();
@@ -2524,7 +2549,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             case launcher::Action::Quit: quit = true; break;
             case launcher::Action::UpdateRepair: StartRepair(w); break;
             case launcher::Action::Uninstall: w.page = Page::Installed, w.open_uninstall = true; break;
-            case launcher::Action::Report: w.page = Page::Report; break;
+            case launcher::Action::Report: w.page = Page::Report, w.report_from_launcher = true; break;
             default: break;
             }
             return;
@@ -2706,6 +2731,21 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 if (page_frames == 48)
                     break;
             }
+            if (w.page == Page::Report && std::getenv("MUA3_SETUP_PAGE")) { // (MUA3_SETUP_PAGE=report): the zip is made for real
+                if (page_frames == 30)
+                    shot("8_report.bmp");
+                if (page_frames == 34) {
+                    const fs::path save = fs::path("save");
+                    w.last_report = report::Create(w.about, {"(test)"}, "game", setup::DefaultBuildDir(), save);
+                    report::OpenIssue(w.about, w.last_report.zip);
+                    LOG_INFO("Setup", "report test: {} {} bytes, {}", w.last_report.zip.string(),
+                             u64(fs::file_size(w.last_report.zip, ec)), report::IssueUrl(w.about));
+                }
+                if (page_frames == 44)
+                    shot("8_report_done.bmp");
+                if (page_frames == 48)
+                    break;
+            }
             if (w.page == Page::Launcher) { // (MUA3_SETUP_PAGE=launcher): every section, and a mod install
                 const char* mod = std::getenv("MUA3_SETUP_MOD_INSTALL");
                 switch (page_frames) {
@@ -2728,8 +2768,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                     break;
                 case 108: shot("l4c_diagnostics_result.bmp"); break;
                 case 110: launcher::Select(3, false); break;
-                case 120: shot("l5_exit.bmp"); break;
-                case 124: quit = true; break;
+                case 120: shot("l5_report.bmp"); break;
+                case 124: launcher::Select(4, false); break;
+                case 134: shot("l6_exit.bmp"); break;
+                case 138: quit = true; break;
                 // MUA3_SETUP_DEVTEST=1: a mods switch saved to mua3.ini, the SETTINGS rows logged, PLAY pressed
                 case 50: if (std::getenv("MUA3_SETUP_DEVTEST")) launcher::TestToggleMods(); break;
                 case 90: if (std::getenv("MUA3_SETUP_DEVTEST")) LOG_INFO("Setup", "devtest: settings rows: {}", launcher::SettingsRows()); break;

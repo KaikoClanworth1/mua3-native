@@ -1,11 +1,12 @@
 // The launcher: what MUA3Setup shows when it runs from an installed game (as "MUA3 Launcher.exe" next to mua3.exe).
 // A main menu in the style of the game (drawn here: starfield, angled panels, yellow bars, the Exo 2 font; nothing from
-// the game itself) with PLAY, MODS, SETTINGS and EXIT. Mouse, keyboard and controller.
+// the game itself) with PLAY, MODS, SETTINGS, REPORT A PROBLEM and EXIT. Mouse, keyboard and controller.
 //   PLAY      what is installed, launches mua3.exe (the launcher waits minimised) and shows how the game ended.
 //   MODS      install mods by dropping an archive (.zip / .7z / .rar, opened with Windows' own tar.exe, or 7-Zip) or a
 //             folder; on/off, load order, conflicts, remove (Recycle Bin). The game's own mod code (core/hle/mods) finds
 //             their files and writes order.txt.
-//   SETTINGS  mua3.ini, grouped like the game's own options pages; update / repair, uninstall, report a problem.
+//   SETTINGS  mua3.ini, grouped like the game's own options pages; update / repair, uninstall.
+//   REPORT    makes a zip of logs and opens a new GitHub issue with the details filled in (the setup's Report page).
 #pragma once
 #include <string>
 
@@ -42,7 +43,7 @@ void Drop(const fs::path& path);
 bool GameRunning();
 void Shutdown();
 
-// Developer tests and screenshots: 0 PLAY, 1 MODS, 2 SETTINGS, 3 EXIT; `focus` puts the keyboard in that section.
+// Developer tests and screenshots: 0 PLAY, 1 MODS, 2 SETTINGS, 3 REPORT A PROBLEM, 4 EXIT; `focus` puts the keyboard in that section.
 void Select(int section, bool focus);
 // Tests and screenshots: SETTINGS > RUN DIAGNOSTICS; with `sample_log` (a game log), its result as if a run made it.
 void OpenDiagnostics(const fs::path& sample_log);

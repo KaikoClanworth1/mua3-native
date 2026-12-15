@@ -9,6 +9,7 @@
 
 #include <windows.h>
 #include <dxgi.h>
+#include <shellapi.h>
 
 #include "common/crash.h"
 
@@ -94,8 +95,12 @@ private:
     std::vector<Entry> entries_;
 };
 
-// Reads a file another process may still be writing (the game's log).
-std::vector<u8> ReadShared(const fs::path& p, u64 limit) {
+// GitHub takes zips up to 25 MB; the zip stores its files uncompressed.
+constexpr u64 kZipLimit = 24ull << 20;
+
+// Reads a file another process may still be writing (the game's log). Longer than `limit`: its first `head` bytes and
+// its end (the start says which PC and settings, the end what went wrong).
+std::vector<u8> ReadShared(const fs::path& p, u64 limit, u64 head) {
     std::vector<u8> out;
     HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -103,20 +108,26 @@ std::vector<u8> ReadShared(const fs::path& p, u64 limit) {
         return out;
     LARGE_INTEGER size{};
     GetFileSizeEx(h, &size);
-    u64 n = u64(size.QuadPart), start = 0;
-    if (n > limit) { // a huge log: its end matters most
-        start = n - limit;
-        n = limit;
+    const u64 n = u64(size.QuadPart);
+    auto read = [&](u64 from, u64 count) {
         LARGE_INTEGER pos{};
-        pos.QuadPart = LONGLONG(start);
+        pos.QuadPart = LONGLONG(from);
         SetFilePointerEx(h, pos, nullptr, FILE_BEGIN);
+        size_t at = out.size();
+        out.resize(at + size_t(count));
+        DWORD got = 0;
+        while (at < out.size() && ReadFile(h, out.data() + at, DWORD(std::min<size_t>(out.size() - at, 1u << 24)), &got, nullptr) && got)
+            at += got;
+        out.resize(at);
+    };
+    if (n <= limit) {
+        read(0, n);
+    } else {
+        const std::string cut = fmt::format("\n\n[... {} bytes left out of this report ...]\n\n", n - limit);
+        read(0, head);
+        out.insert(out.end(), cut.begin(), cut.end());
+        read(n - (limit - head), limit - head);
     }
-    out.resize(size_t(n));
-    DWORD got = 0;
-    size_t at = 0;
-    while (at < out.size() && ReadFile(h, out.data() + at, DWORD(std::min<size_t>(out.size() - at, 1u << 24)), &got, nullptr) && got)
-        at += got;
-    out.resize(at);
     CloseHandle(h);
     return out;
 }
@@ -202,18 +213,27 @@ std::string SystemInfo() {
 std::vector<Item> Collect(const fs::path& game_dir, const fs::path& build_dir, const fs::path& save_dir) {
     std::vector<Item> items;
     std::error_code ec;
-    auto add = [&](const fs::path& p, const std::string& name) {
-        if (fs::is_regular_file(p, ec))
-            items.push_back({p, name, fs::file_size(p, ec)});
+    u64 total = 0;
+    // `limit`: a text file longer than that is cut in the middle; 0: whole, or left out when the zip would get too big
+    auto add = [&](const fs::path& p, const std::string& name, u64 limit = 0) {
+        if (!fs::is_regular_file(p, ec))
+            return;
+        Item it{p, name, fs::file_size(p, ec)};
+        if (limit && it.size > limit)
+            it.size = limit, it.head = limit / 4;
+        if (total + it.size > kZipLimit)
+            return;
+        total += it.size;
+        items.push_back(it);
     };
-    add("mua3.log", "logs/mua3.log");
-    add("launcher.log", "logs/launcher.log");
+    add("mua3.log", "logs/mua3.log", 8ull << 20);
+    add("launcher.log", "logs/launcher.log", 1ull << 20);
     std::vector<fs::path> logs, crashes;
     for (auto& e : fs::directory_iterator("logs", ec))
         logs.push_back(e.path());
     std::sort(logs.rbegin(), logs.rend()); // newest first (time-stamped names)
     for (size_t i = 0; i < logs.size() && i < 4; i++)
-        add(logs[i], "logs/" + logs[i].filename().string());
+        add(logs[i], "logs/" + logs[i].filename().string(), 1536ull << 10);
     for (auto& e : fs::directory_iterator("crashes", ec))
         if (e.path().extension() == ".txt")
             crashes.push_back(e.path());
@@ -226,13 +246,84 @@ std::vector<Item> Collect(const fs::path& game_dir, const fs::path& build_dir, c
     add("mua3.ini", "settings/mua3.ini");
     add("launcher.ini", "settings/launcher.ini");
     add(game_dir / "install.json", "settings/install.json");
-    add(build_dir / "build.log", "build/build.log");
+    add(build_dir / "build.log", "build/build.log", 1ull << 20);
+    if (const auto cap = NewestCapture())
+        add(*cap / "info.txt", "capture/" + cap->filename().string() + "_info.txt", 256ull << 10);
     // the save (a few hundred KB): lets the problem be reached again from the same point
     if (!save_dir.empty() && fs::is_directory(save_dir, ec))
         for (auto it = fs::recursive_directory_iterator(save_dir, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
             if (it->is_regular_file(ec) && it->file_size(ec) < (64ull << 20))
                 add(it->path(), "save/" + it->path().lexically_relative(save_dir).generic_string());
     return items;
+}
+
+std::optional<fs::path> NewestCapture() {
+    std::error_code ec;
+    std::optional<fs::path> best;
+    for (auto& e : fs::directory_iterator("bug_captures", ec))
+        if (e.is_directory(ec) && fs::exists(e.path() / "info.txt", ec) && (!best || e.path().filename() > best->filename()))
+            best = e.path(); // (names are dates)
+    if (best && fs::file_time_type::clock::now() - fs::last_write_time(*best / "info.txt", ec) > std::chrono::hours(72))
+        best.reset();
+    return best;
+}
+
+namespace {
+
+// Shortens UTF-8 text to at most `n` bytes without cutting a character in half.
+std::string Cut(const std::string& s, size_t n) {
+    if (s.size() <= n)
+        return s;
+    while (n && (u8(s[n]) & 0xC0) == 0x80)
+        n--;
+    return s.substr(0, n) + "...";
+}
+
+std::string UrlEncode(const std::string& s) {
+    std::string o;
+    for (const char ch : s) {
+        const u8 c = u8(ch);
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' || c == '.' || c == '~')
+            o += ch;
+        else
+            o += fmt::format("%{:02X}", c);
+    }
+    return o;
+}
+
+} // namespace
+
+std::string IssueUrl(const std::string& about) {
+    // Windows opens addresses up to about 2,000 characters: the text is shortened until it fits (all of it is in the zip)
+    const auto crash = NewestCrash();
+    std::string title = about.substr(0, about.find_first_of("\r\n"));
+    title = title.empty() ? std::string(crash ? "Crash: " + Cut(crash->headline, 80) : "Problem: ") : Cut(title, 80);
+    const bool capture = NewestCapture().has_value();
+    std::string url;
+    for (size_t n = 900;; n = n * 2 / 3) {
+        std::string body = "**Please drag the report zip (MUA3_report_....zip) here.**\n\n";
+        if (capture)
+            body += "F4 capture: please zip the newest folder in bug_captures and attach it, or share a link if it is over 25 MB.\n\n";
+        body += "**What happened**\n" + (about.empty() ? std::string("(chapter, character, what you did, what you saw)") : Cut(about, n));
+        body += fmt::format("\n\n**Version** {}\n", common::Version());
+        if (crash)
+            body += "**Newest crash** " + Cut(crash->headline, 160) + "\n";
+        body += "**System**\n" + SystemInfo();
+        url = "https://github.com/KaikoClanworth1/mua3-native/issues/new?title=" + UrlEncode(title) + "&body=" + UrlEncode(body);
+        if (url.size() < 2000 || n < 20)
+            break;
+    }
+    return url;
+}
+
+void OpenIssue(const std::string& about, const fs::path& zip) {
+    const std::string url = IssueUrl(about);
+    LOG_INFO("Launcher", "opening a new GitHub issue ({} characters)", url.size());
+    if (std::getenv("MUA3_HEADLESS")) // (tests: no browser or Explorer windows)
+        return;
+    if (!zip.empty())
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + zip.wstring() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    ShellExecuteW(nullptr, L"open", std::wstring(url.begin(), url.end()).c_str(), nullptr, nullptr, SW_SHOWNORMAL); // (ASCII)
 }
 
 Result Create(const std::string& about, const std::vector<std::string>& extra, const fs::path& game_dir,
@@ -251,12 +342,14 @@ Result Create(const std::string& about, const std::vector<std::string>& extra, c
     text += "What happened (from the player):\n" + (about.empty() ? std::string("(nothing written)") : about) + "\n\n";
     if (auto c = NewestCrash())
         text += "Newest crash: " + c->headline + " (" + c->summary.filename().string() + ")\n\n";
+    if (auto cap = NewestCapture())
+        text += "Newest F4 capture (not in this zip): " + cap->string() + "\n\n";
     text += "System:\n" + SystemInfo() + "\n";
     for (auto& l : extra)
         text += l + "\n";
     zip.Add("report.txt", std::vector<u8>(text.begin(), text.end()));
     for (const Item& it : Collect(game_dir, build_dir, save_dir))
-        zip.Add(it.name, ReadShared(it.path, 64ull << 20));
+        zip.Add(it.name, ReadShared(it.path, it.size, it.head));
     zip.Finish();
     r.ok = zip.ok();
     if (!r.ok)
