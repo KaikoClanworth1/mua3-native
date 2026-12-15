@@ -2410,6 +2410,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             Out("placed " + r);
         return 0;
     }
+    if (args.size() == 1 && args[0] == L"--check-tools") { // the C++ tools step of the build alone, a few seconds
+        std::string text;
+        const bool ok = builder::CheckTools(text);
+        LOG_INFO("Setup", "check tools: {} {}", ok ? "ok" : "failed", text);
+        Out((ok ? "ok " : "error ") + text);
+        return ok ? 0 : 3;
+    }
     if (want_prepare) {
         if (auto here = setup::LoadInstalled(setup::SetupDir()); here && here->dev) {
             Out("error This is a developer folder (dev=1 in setup.ini): nothing is built here.");

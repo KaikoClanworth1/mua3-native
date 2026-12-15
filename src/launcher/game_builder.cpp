@@ -490,6 +490,23 @@ bool ReplaceExe(const fs::path& built, const fs::path& out, std::string& error) 
     return false;
 }
 
+bool CheckTools(std::string& text) {
+    const Toolchain tc = FindToolchain();
+    if (!tc.ok) {
+        text = tc.problem;
+        return false;
+    }
+    std::vector<wchar_t> env;
+    std::wstring tools_dir;
+    if (!CaptureEnvironment(tc.vcvars, env, tools_dir)) {
+        text = "Could not set up the C++ tools. " + VcvarsOutput(tc.vcvars);
+        return false;
+    }
+    const fs::path cl = fs::path(tools_dir) / "bin" / "Hostx64" / "x64" / "cl.exe";
+    text = fmt::format("MSVC {} at {}", tc.version, cl.string());
+    return fs::exists(cl);
+}
+
 bool BuildGame(const Paths& p, int jobs, Progress& prog) {
     prog.running = true;
     prog.finished = false;

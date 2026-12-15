@@ -33,6 +33,9 @@ Toolchain FindToolchain();
 bool FixTools(const Toolchain& t, bool clang, const std::function<void(const std::string&)>& note, std::string& error);
 // The label for the setup's button ("Install for me", ...), empty when there is nothing to do.
 const char* FixLabel(const Toolchain& t);
+// Finds the C++ tools and sets them up as the build does, without building: true when cl.exe is ready. `text`: what was
+// found, or why not and what vcvars64.bat printed (MUA3Setup.exe --check-tools).
+bool CheckTools(std::string& text);
 // clang-cl (MUA3_CLANG, LLVM's, or Visual Studio's "C++ Clang Compiler for Windows"): the game builds much faster and
 // runs a little faster with it. Empty: not installed (the build uses cl).
 fs::path FindClang(const fs::path& vcvars);

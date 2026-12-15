@@ -1,0 +1,114 @@
+[
+ {
+  "id": "F001",
+  "title": "Square blocks in explosions, missing ground rings",
+  "state": "fixed",
+  "found": "2026-11-23",
+  "by": "a player",
+  "issue": "#23",
+  "cause": "The game rewrites its decal data without our write tracking seeing it, so newly appeared decals were drawn from empty data.",
+  "fix": "That data is now compared by content and sent to the graphics card when it changes.",
+  "commit": "72526fc",
+  "fixed_in": "v0.4.7"
+ },
+ {
+  "id": "F002",
+  "title": "RB + Y shown in the tutorial when the button to press is X",
+  "state": "fixed",
+  "found": "2026-11-20",
+  "by": "a player",
+  "issue": "#14",
+  "cause": "While R, ZR or ZL is held the face buttons go by position, but the game's text named them by letter.",
+  "fix": "The button names after R / ZR / ZL in the game's text are swapped as it is read (XBOX LETTERS).",
+  "commit": "bafb774",
+  "fixed_in": "v0.4.8"
+ },
+ {
+  "id": "F003",
+  "title": "Invisible character effects",
+  "state": "fixed",
+  "found": "2026-12-10",
+  "by": "a player",
+  "detail": "Reported on RecompLauncher. The log had a shader that failed to compile (undeclared identifier smem).",
+  "cause": "Shared memory was only declared in compute shaders; a few vertex and pixel shaders use it too.",
+  "fix": "Those shaders get their own array.",
+  "commit": "dcb8b3c",
+  "fixed_in": "v0.4.8"
+ },
+ {
+  "id": "F004",
+  "title": "Crash when CO-OP is opened",
+  "state": "fixed",
+  "found": "2026-12-10",
+  "by": "a player",
+  "issue": "#38",
+  "cause": "The network service gave the game an empty answer, which its own checks treat as fatal.",
+  "fix": "The service answers as a console without a network does; later real LAN play was added (4eb6a6a).",
+  "commit": "8eb4cfe",
+  "fixed_in": "v0.4.8"
+ },
+ {
+  "id": "F005",
+  "title": "Every second frame lost with VSync during skill effects",
+  "state": "fixed",
+  "found": "2026-11-20",
+  "by": "a player",
+  "issue": "#16",
+  "cause": "With VSync on only one picture could wait for the screen, so a late one also held up the next.",
+  "fix": "Two pictures can wait while VSync is on.",
+  "commit": "cf537f6",
+  "fixed_in": "v0.4.8"
+ },
+ {
+  "id": "F006",
+  "title": "Frame drops in fights (whole render targets copied many times a frame)",
+  "state": "fixed",
+  "found": "2026-12-13",
+  "by": "a player",
+  "check": "target-copies",
+  "issue": "#16",
+  "detail": "15-18 copies a frame at Knowhere and about 40 at Asgard in players' logs, 3-5 ms a frame waiting for the GPU.",
+  "cause": "Effects such as soft particles read the depth they are drawn against, and each such draw copied all of it first.",
+  "fix": "Draws that don't write the depth read it in place. Real fights with enemies were not measured yet.",
+  "commit": "f1991cb"
+ },
+ {
+  "id": "F007",
+  "title": "Cutscene in slow motion, then crackling sound (Asgard)",
+  "state": "open",
+  "found": "2026-12-13",
+  "by": "a player",
+  "check": "audio-speed",
+  "issue": "#40",
+  "detail": "After the ST090 cutscene the sound is updated about 100 times a second, not 200. The cutscene is timed by the sound."
+ },
+ {
+  "id": "F008",
+  "title": "Setup stops with 'Could not set up the C++ tools (vcvars64.bat)'",
+  "state": "fixed",
+  "found": "2026-12-14",
+  "by": "a player",
+  "check": "setup-tools",
+  "issue": "#41",
+  "cause": "Microsoft's vcvars64.bat stops when PATH is very long (about 7,500 characters) or has quotes in it. Reproduced here; not confirmed on the player's PC.",
+  "fix": "It runs with a short PATH, and its output goes to the build log when it fails.",
+  "commit": "cadc245"
+ },
+ {
+  "id": "F009",
+  "title": "Odd rectangle of light in a laser corridor",
+  "state": "open",
+  "found": "2026-12-10",
+  "by": "a player",
+  "issue": "#37",
+  "detail": "Not reproduced. Needs an F4 capture taken while it is on screen."
+ },
+ {
+  "id": "F010",
+  "title": "Black boxes in the first mission's generator battle",
+  "state": "open",
+  "found": "2026-12-15",
+  "by": "a player",
+  "detail": "Reported on RecompLauncher, RTX 5080, v0.4.8. No errors in the log. Not reproduced yet; asked for a screenshot or an F4 capture."
+ }
+]
