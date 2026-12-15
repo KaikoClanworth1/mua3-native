@@ -123,11 +123,42 @@ int Run(const std::wstring& cmdline, const std::vector<wchar_t>* env, const fs::
     return int(code);
 }
 
+// Our environment with only Windows' own folders in PATH. vcvars64.bat adds to PATH and stops ("The input line is too
+// long", "... was unexpected at this time") when the PC's is near cmd's 8191 characters or has quotes in it (#41).
+std::vector<wchar_t> CleanPathEnvironment() {
+    std::vector<wchar_t> block;
+    wchar_t* all = GetEnvironmentStringsW();
+    for (const wchar_t* e = all; e && *e; e += wcslen(e) + 1)
+        if (_wcsnicmp(e, L"PATH=", 5) != 0)
+            block.insert(block.end(), e, e + wcslen(e) + 1);
+    if (all)
+        FreeEnvironmentStringsW(all);
+    wchar_t win[MAX_PATH] = L"C:\\Windows";
+    GetWindowsDirectoryW(win, MAX_PATH);
+    const std::wstring w = win;
+    const std::wstring path = L"PATH=" + w + L"\\System32;" + w + L";" + w + L"\\System32\\Wbem;" + w +
+                              L"\\System32\\WindowsPowerShell\\v1.0";
+    block.insert(block.end(), path.c_str(), path.c_str() + path.size() + 1);
+    block.push_back(0);
+    return block;
+}
+
+// What vcvars64.bat prints, for the log when it fails.
+std::string VcvarsOutput(const fs::path& vcvars) {
+    const std::vector<wchar_t> clean = CleanPathEnvironment();
+    std::string out;
+    const int rc = Run(L"cmd.exe /c \"\"" + vcvars.wstring() + L"\" 2>&1\"", &clean, {}, NORMAL_PRIORITY_CLASS, nullptr, &out);
+    if (out.size() > 2000)
+        out.erase(0, out.size() - 2000);
+    return fmt::format("{} ended with code {}:\n{}", vcvars.string(), rc, out);
+}
+
 // The environment vcvars64.bat sets up (PATH, INCLUDE, LIB, ...), as a CreateProcess block.
 bool CaptureEnvironment(const fs::path& vcvars, std::vector<wchar_t>& block, std::wstring& tools_dir) {
+    const std::vector<wchar_t> clean = CleanPathEnvironment();
     std::string out;
     const std::wstring cmd = L"cmd.exe /u /c \"\"" + vcvars.wstring() + L"\" >nul 2>&1 && set\"";
-    if (Run(cmd, nullptr, {}, NORMAL_PRIORITY_CLASS, nullptr, &out) != 0 || out.size() < 2)
+    if (Run(cmd, &clean, {}, NORMAL_PRIORITY_CLASS, nullptr, &out) != 0 || out.size() < 2)
         return false;
     const std::wstring text(reinterpret_cast<const wchar_t*>(out.data()), out.size() / 2);
     block.clear();
@@ -497,8 +528,10 @@ bool BuildGame(const Paths& p, int jobs, Progress& prog) {
         return fail(tc.problem);
     std::vector<wchar_t> env;
     std::wstring tools_dir;
-    if (!CaptureEnvironment(tc.vcvars, env, tools_dir))
+    if (!CaptureEnvironment(tc.vcvars, env, tools_dir)) {
+        note(VcvarsOutput(tc.vcvars));
         return fail("Could not set up the C++ tools (vcvars64.bat).");
+    }
     const fs::path bin = fs::path(tools_dir) / "bin" / "Hostx64" / "x64";
     const fs::path cl = bin / "cl.exe", link = bin / "link.exe";
     if (!fs::exists(cl) || !fs::exists(link))

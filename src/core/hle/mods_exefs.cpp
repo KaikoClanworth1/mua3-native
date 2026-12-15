@@ -209,7 +209,9 @@ bool BuildModule(const std::vector<fs::path>& ips, const fs::path& game_dir, con
     const fs::path bat = dir / "build.bat";
     {
         std::ofstream b(bat);
-        b << "@echo off\r\ncall \"" << U8(tools.vcvars) << "\" >nul\r\ncd /d \"" << U8(fs::absolute(dir)) << "\"\r\n";
+        // (a short PATH: vcvars64.bat stops when the PC's is very long or has quotes in it)
+        b << "@echo off\r\nset \"PATH=%SystemRoot%\\System32;%SystemRoot%;%SystemRoot%\\System32\\Wbem\"\r\n";
+        b << "call \"" << U8(tools.vcvars) << "\" >nul\r\ncd /d \"" << U8(fs::absolute(dir)) << "\"\r\n";
         if (!tools.clang.empty())
             // (the setup's flags for the game's code, launcher/game_builder.cpp kClangFlags / kCompileFlags)
             b << "\"" << U8(tools.clang) << "\" /c /nologo /O2 /GS- /EHsc /MT /std:c++20 /bigobj /utf-8 /DNDEBUG "
