@@ -69,7 +69,7 @@
   "issue": "#16",
   "detail": "15-18 copies a frame at Knowhere and about 40 at Asgard in players' logs, 3-5 ms a frame waiting for the GPU.",
   "cause": "Effects such as soft particles read the depth they are drawn against, and each such draw copied all of it first.",
-  "fix": "Draws that don't write the depth read it in place. Real fights with enemies were not measured yet.",
+  "fix": "Draws that don't write the depth read it in place. In the automatic check's fights at 4K with VSync: bomb escape 12.2 to 3.0 copies a frame, Asgard boss 17.8 to 0, worst 5 seconds 55 to 59 and 44 to 58 fps.",
   "commit": "f1991cb"
  },
  {
@@ -80,7 +80,7 @@
   "by": "a player",
   "check": "audio-speed",
   "issue": "#40",
-  "detail": "After the ST090 cutscene the sound is updated about 100 times a second, not 200. The cutscene is timed by the sound."
+  "detail": "After the ST090 cutscene the sound is updated about 100 times a second, not 200. The cutscene is timed by the sound. Not reproduced: the automatic check played this cutscene at 1080p 60 fps on v0.4.8 and at 4K 120 fps on a newer build, and the sound stayed at 200."
  },
  {
   "id": "F008",

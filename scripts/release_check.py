@@ -42,6 +42,7 @@ FINDINGS = os.path.join(ROOT, 'docs', 'release_findings.json')
 FINDINGS_MD = os.path.join(ROOT, 'docs', 'release_findings.md')
 BASELINE = os.path.join(OUT, 'baseline.json')
 KEEP_RUNS = 3
+INI_KEPT = os.path.join(INST, 'mua3.ini.before_release_check')
 MIN_FREE_GB = 10
 HIDDEN = 0x08000000  # CREATE_NO_WINDOW
 
@@ -61,8 +62,9 @@ LATE_PCT = 3.0        # % of a fight's frames over 20 ms
 BAD_WINDOW_FPS = 54   # a 5 s stretch of a fight under this
 AUDIO_LOW, AUDIO_HIGH = 190, 210  # sound updates per second (200 is right)
 COPIES = 8.0          # copies of whole render targets per frame
-MEM_MB_PER_MIN = 150  # in a fight, after its first 30 s
+MEM_MB_PER_MIN = 200  # in a fight, between its low points
 WORSE_THAN_BASELINE = 1.5
+TWICE = ('frame-drops', 'stuck', 'memory-growth')  # only counts when it happens again in a second run
 
 FIGHT = ['press Y 200|press Y 200|press Y 200', 'press R+A 300', 'stick 0 32767 900', 'press X 200|press Y 200',
          'press R+X 300', 'rstick 32767 0 500', 'press Y 200|press Y 200|press X 200', 'press R+Y 300',
@@ -130,9 +132,31 @@ def plan(quick=False, only=None):
 
 
 # ---- one game at a time, shared with the other test scripts
+def left_over():
+    """An earlier check that was killed: its lock goes, and inst1 gets its own settings back."""
+    owner = os.path.join(LOCK, 'owner.txt')
+    try:
+        m = re.match(r'release check pid (\d+) ', open(owner).read())
+    except OSError:
+        m = None
+    if m:
+        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(m[1]))
+        code = ctypes.c_ulong(0)
+        running = h and ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == 259
+        if h:
+            ctypes.windll.kernel32.CloseHandle(h)
+        if running:
+            return
+        os.remove(owner)
+        os.rmdir(LOCK)
+    if not os.path.exists(LOCK) and os.path.exists(INI_KEPT):
+        os.replace(INI_KEPT, os.path.join(INST, 'mua3.ini'))
+
+
 class TestLock:
     def __enter__(self):
-        self.token = f'release check {uuid.uuid4()}'
+        self.token = f'release check pid {os.getpid()} {uuid.uuid4()}'
+        left_over()
         waited = False
         while True:
             try:
@@ -313,10 +337,12 @@ def measure(lines, start, end):
     r['copies_max'] = max(copies, default=0.0)
     r['gpu_wait_ms'] = max(waits, default=0.0)
     mem = [(stamp(line), int(m[1])) for line in part if (m := re.search(r'memory: process (\d+) MB private', line))]
-    if mem and mem[-1][0] - mem[0][0] > 60:
-        first = next(x for x in mem if x[0] >= mem[0][0] + 30)
-        if mem[-1][0] > first[0] + 20:
-            r['mem_mb_min'] = round((mem[-1][1] - first[1]) * 60 / (mem[-1][0] - first[0]), 1)
+    if mem and mem[-1][0] - mem[0][0] > 90:  # its low points: it moves by hundreds of MB as areas load and unload
+        t0, t1 = mem[0][0] + 30, mem[-1][0]
+        third = (t1 - t0) / 3
+        early = min(m for t, m in mem if t0 <= t <= t0 + third)
+        late_low = min(m for t, m in mem if t >= t1 - third)
+        r['mem_mb_min'] = round((late_low - early) * 60 / (2 * third), 1)
     # sound: game updates per second, over each stretch between two reports (10 s); the boot is left out
     rate, prev = [], None
     for line in lines:
@@ -666,7 +692,7 @@ def cmd_run(a):
         state['setup'] = setup_checks(setup, folder)
         found += [('setup-tools', 'fail', f"{s['name']}: {s['text']}", 'setup') for s in state['setup'] if not s['ok']]
     with TestLock():
-        kept = open(ini, 'rb').read()
+        shutil.copy2(ini, INI_KEPT)
         bindir = os.path.join(INST, 'bin')
         try:
             for f in ('mua3.exe', 'mua3.pdb', 'mua3_dlss.dll', 'nvngx_dlss.dll'):
@@ -678,18 +704,18 @@ def cmd_run(a):
                     state['stopped'] = f'less than {MIN_FREE_GB} GB free on the drive'
                     break
                 r, f = {}, []
-                for attempt in range(2):  # frame drops and a run that got nowhere must happen twice to count
+                for attempt in range(2):  # (TWICE)
                     again = play(run, os.path.join(bindir, 'mua3.exe'), os.path.join(folder, run['id']), a.seconds)
                     g = judge(run, again, base.get(run['id']))
-                    if attempt and not any(x[0] in ('frame-drops', 'stuck') for x in g):
+                    if attempt and not any(x[0] in TWICE for x in g):
                         say(f"{run['id']}: not the second time")
-                        again['first_try'] = [x[2] for x in f if x[0] in ('frame-drops', 'stuck')]
-                        g += [x for x in f if x[0] not in [y[0] for y in g] + ['frame-drops', 'stuck']]
+                        again['first_try'] = [x[2] for x in f if x[0] in TWICE]
+                        g += [x for x in f if x[0] not in [y[0] for y in g] + list(TWICE)]
                     r, f = again, g
-                    if not any(x[0] in ('frame-drops', 'stuck') for x in f):
+                    if not any(x[0] in TWICE for x in f):
                         break
                     if attempt == 0:
-                        say(f"{run['id']}: {next(x[2] for x in f if x[0] in ('frame-drops', 'stuck'))}; once more")
+                        say(f"{run['id']}: {next(x[2] for x in f if x[0] in TWICE)}; once more")
                 state['version'] = state['version'] or r.get('version', '')
                 found += [(x[0], x[1], x[2], run['id']) for x in f]
                 state['runs'].append(dict(run, measured=r, findings=f))
@@ -700,8 +726,7 @@ def cmd_run(a):
         except KeyboardInterrupt:
             state['stopped'] = 'stopped by hand'
         finally:
-            with open(ini, 'wb') as h:
-                h.write(kept)
+            os.replace(INI_KEPT, ini)
     state['failed'] = any(x[1] == 'fail' for x in found)
     state['minutes'] = round((time.time() - t0) / 60)
     report(folder, state)

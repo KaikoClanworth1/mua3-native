@@ -24,7 +24,7 @@ check adds what it finds; `release_check.py fixed` and `add` record causes, fixe
 
 - **Found:** 2026-12-13 by a player
 - **Issue:** [#40](https://github.com/KaikoClanworth1/mua3-native/issues/40)
-- **What:** After the ST090 cutscene the sound is updated about 100 times a second, not 200. The cutscene is timed by the sound.
+- **What:** After the ST090 cutscene the sound is updated about 100 times a second, not 200. The cutscene is timed by the sound. Not reproduced: the automatic check played this cutscene at 1080p 60 fps on v0.4.8 and at 4K 120 fps on a newer build, and the sound stayed at 200.
 - **Cause:** not known yet
 - **Fix:** none yet
 
@@ -47,7 +47,7 @@ Nothing.
 - **Issue:** [#16](https://github.com/KaikoClanworth1/mua3-native/issues/16)
 - **What:** 15-18 copies a frame at Knowhere and about 40 at Asgard in players' logs, 3-5 ms a frame waiting for the GPU.
 - **Cause:** Effects such as soft particles read the depth they are drawn against, and each such draw copied all of it first.
-- **Fix:** Draws that don't write the depth read it in place. Real fights with enemies were not measured yet. (f1991cb), not released yet
+- **Fix:** Draws that don't write the depth read it in place. In the automatic check's fights at 4K with VSync: bomb escape 12.2 to 3.0 copies a frame, Asgard boss 17.8 to 0, worst 5 seconds 55 to 59 and 44 to 58 fps. (f1991cb), not released yet
 
 ### F005: Every second frame lost with VSync during skill effects
 
