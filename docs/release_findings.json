@@ -196,5 +196,16 @@
   "cause": "RecompLauncher runs the setup from the game's own folder, so the setup itself has that folder's d3dcompiler_47.dll loaded and cannot replace it. Every update or repair after the first install, v0.4.6 to v0.4.10; reproduced with the published v0.4.10 setup.",
   "fix": "An equal file is left alone, and one the setup has loaded is moved aside before it is replaced.",
   "commit": "944faaa"
+ },
+ {
+  "id": "F016",
+  "title": "No controller rumbles",
+  "state": "fixed",
+  "found": "2026-12-15",
+  "by": "a player",
+  "issue": "#43",
+  "cause": "The game's vibration commands were answered but never sent to a controller.",
+  "fix": "They go to each player's own pad, strengthened and lengthened for pads with spinning-weight motors. Tested with simulated pads and the game's own commands in a fight; not yet felt on a real controller.",
+  "commit": "6b9a3d3"
  }
 ]

@@ -26,6 +26,13 @@ Nothing.
 
 ## Fixed
 
+### F016: No controller rumbles
+
+- **Found:** 2026-12-15 by a player
+- **Issue:** [#43](https://github.com/KaikoClanworth1/mua3-native/issues/43)
+- **Cause:** The game's vibration commands were answered but never sent to a controller.
+- **Fix:** They go to each player's own pad, strengthened and lengthened for pads with spinning-weight motors. Tested with simulated pads and the game's own commands in a fight; not yet felt on a real controller. (6b9a3d3), not released yet
+
 ### F015: Updates through RecompLauncher fail: d3dcompiler_47.dll could not be replaced (Access is denied)
 
 - **Found:** 2026-12-15 by a player
