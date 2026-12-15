@@ -20,14 +20,6 @@ check adds what it finds; `release_check.py fixed` and `add` record causes, fixe
 - **Cause:** not known yet
 - **Fix:** none yet
 
-### F007: Cutscene in slow motion, then crackling sound (Asgard)
-
-- **Found:** 2026-12-13 by a player
-- **Issue:** [#40](https://github.com/KaikoClanworth1/mua3-native/issues/40)
-- **What:** After the ST090 cutscene the sound is updated about 100 times a second, not 200. The cutscene is timed by the sound. Not reproduced: the automatic check played this cutscene at 1080p 60 fps on v0.4.8 and at 4K 120 fps on a newer build, and the sound stayed at 200.
-- **Cause:** not known yet
-- **Fix:** none yet
-
 ## Needs a look (a person decides if it is a problem)
 
 Nothing.
@@ -39,7 +31,15 @@ Nothing.
 - **Found:** 2026-12-14 by a player
 - **Issue:** [#41](https://github.com/KaikoClanworth1/mua3-native/issues/41)
 - **Cause:** Microsoft's vcvars64.bat stops when PATH is very long (about 7,500 characters) or has quotes in it. Reproduced here; not confirmed on the player's PC.
-- **Fix:** It runs with a short PATH, and its output goes to the build log when it fails. (cadc245), not released yet
+- **Fix:** It runs with a short PATH, and its output goes to the build log when it fails. (cadc245), released in v0.4.9
+
+### F007: Cutscene in slow motion, then crackling sound (Asgard)
+
+- **Found:** 2026-12-13 by a player
+- **Issue:** [#40](https://github.com/KaikoClanworth1/mua3-native/issues/40)
+- **What:** After the ST090 cutscene the sound is updated about 100 times a second, not 200. The cutscene is timed by the sound. Not reproduced: the automatic check played this cutscene at 1080p 60 fps on v0.4.8 and at 4K 120 fps on a newer build, and the sound stayed at 200.
+- **Cause:** The game's sound clock followed the sound device: a device that takes the sound at half speed slowed the game down. Reproduced here with a simulated device; the player has not confirmed it yet.
+- **Fix:** The sound updates keep at least 98 % of real time, whatever the device does. (ca95760), released in v0.4.9
 
 ### F006: Frame drops in fights (whole render targets copied many times a frame)
 
@@ -47,7 +47,7 @@ Nothing.
 - **Issue:** [#16](https://github.com/KaikoClanworth1/mua3-native/issues/16)
 - **What:** 15-18 copies a frame at Knowhere and about 40 at Asgard in players' logs, 3-5 ms a frame waiting for the GPU.
 - **Cause:** Effects such as soft particles read the depth they are drawn against, and each such draw copied all of it first.
-- **Fix:** Draws that don't write the depth read it in place. In the automatic check's fights at 4K with VSync: bomb escape 12.2 to 3.0 copies a frame, Asgard boss 17.8 to 0, worst 5 seconds 55 to 59 and 44 to 58 fps. (f1991cb), not released yet
+- **Fix:** Draws that don't write the depth read it in place. In the automatic check's fights at 4K with VSync: bomb escape 12.2 to 3.0 copies a frame, Asgard boss 17.8 to 0, worst 5 seconds 55 to 59 and 44 to 58 fps. (f1991cb), released in v0.4.9
 
 ### F005: Every second frame lost with VSync during skill effects
 
@@ -86,4 +86,34 @@ Nothing.
 
 ## Not a problem
 
-Nothing.
+### F014: black screen in 3 of 15 runs
+
+- **Found:** 2026-12-15 by the automatic check, in v0.4.7-10-g907a013-dirty
+- **What:** fight4.png is almost black (c08-3.3-fight-1080p2x-vsync)
+- **Where:** c08-3.3-fight-1080p2x-vsync, c10-2.1-fight-1080p-free, c11-3.1-fight-1080p2x-vsync
+- **Cause:** Taken during the fade after GAME OVER > RETRY.
+- **Fix:** The check looks again five seconds later.
+
+### F013: memory growth in 4 of 15 runs
+
+- **Found:** 2026-12-15 by the automatic check, in v0.4.7-10-g907a013-dirty
+- **What:** memory grows 206.3 MB a minute (c03-2.1-fight-4k-vsync)
+- **Where:** c03-2.1-fight-4k-vsync, c08-3.3-fight-1080p2x-vsync, c09-3.2-fight-4k-vsync, c10-2.1-fight-1080p-free
+- **Cause:** Memory rises when a stage loads, then swings by about 500 MB without growing.
+- **Fix:** The check now compares the low points at the start and the end of a fight.
+
+### F012: frame drops in 4 of 15 runs
+
+- **Found:** 2026-12-15 by the automatic check, in v0.4.7-10-g907a013-dirty
+- **What:** 59.5 fps on average, 52.6 in the worst 5 s, 2.45 % of frames over 20 ms, longest 627.6 ms (c02-1.5-fight-1080p2x-vsync)
+- **Where:** c02-1.5-fight-1080p2x-vsync, c03-2.1-fight-4k-vsync, c04-2.2-fight-1080p-free, c08-3.3-fight-1080p2x-vsync
+- **Cause:** Single stops of the hidden test window; the game itself stayed at 60 fps with no frame over 22 ms.
+- **Fix:** The check now needs many late frames, or a drop of the game's own frame rate.
+
+### F011: flat boxes in 2 of 15 runs
+
+- **Found:** 2026-12-15 by the automatic check, in v0.4.7-10-g907a013-dirty
+- **What:** fight2.png: 2 single-colour boxes, the largest 32x80 at 288,48 colour [8, 28, 32] (c01-1.1-fight-1080p-free)
+- **Where:** c01-1.1-fight-1080p-free, c11-3.1-fight-1080p2x-vsync
+- **Cause:** The GAME OVER panel and a flat piece of background.
+- **Fix:** The check only counts larger boxes.

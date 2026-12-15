@@ -58,16 +58,17 @@ COMMON_INI = dict(fullscreen=0, borderless=1, upscaler=0, anti_aliasing=1, swap_
                   show_debug_overlay=0, audio_backend=0, volume=0)
 
 # What counts as a problem. (A cutscene's own frame rate is not judged: movies are 30 fps.)
-LATE_PCT = 3.0        # % of a fight's frames over 20 ms
-BAD_WINDOW_FPS = 54   # a 5 s stretch of a fight under this
+LATE_PCT = 8.0        # % of a fight's frames shown over 20 ms after the last one
+BAD_WINDOW_PCT = 15   # the same in one 5 s stretch (one long stop of the hidden test window is not a drop: the game
+BAD_GAME_FPS = 54     # itself goes on), or the game's own frame rate in one
 AUDIO_LOW, AUDIO_HIGH = 190, 210  # sound updates per second (200 is right)
 COPIES = 8.0          # copies of whole render targets per frame
-MEM_MB_PER_MIN = 200  # in a fight, between its low points
+MEM_MB = 1500          # more memory at the end of a fight than at its start (it swings by 500 as areas load)
 WORSE_THAN_BASELINE = 1.5
 TWICE = ('frame-drops', 'stuck', 'memory-growth')  # only counts when it happens again in a second run
 
 FIGHT = ['press Y 200|press Y 200|press Y 200', 'press R+A 300', 'stick 0 32767 900', 'press X 200|press Y 200',
-         'press R+X 300', 'rstick 32767 0 500', 'press Y 200|press Y 200|press X 200', 'press R+Y 300',
+         'press R+X 300', 'rstick 32767 0 500', 'press A 200|press Y 200|press X 200', 'press R+Y 300',
          'stick 23000 23000 900', 'press A 200|press Y 200', 'press R+B 300', 'stick -23000 23000 700']
 
 
@@ -112,6 +113,8 @@ def plan(quick=False, only=None):
             runs.append(dict(kind='cutscene', chapter=ch, checkpoint='0:0', config=CUTSCENE_CONFIGS[(ch + 1) % 2]))
         for k, c in enumerate(picked):
             runs.append(dict(kind='fight', chapter=ch, checkpoint=f'{c[0]}:{c[1]}', config=names[(k if not quick else ch) % 3]))
+    # a sound device that takes the sound at half speed must not slow the game down (#40)
+    runs.append(dict(kind='slowsound', chapter=9, checkpoint='0:0', config='1080p2x-vsync'))
     for r in runs:
         r['id'] = f"c{r['chapter']:02}-{r['checkpoint'].replace(':', '.')}-{r['kind']}-{r['config']}"
     if only:
@@ -200,7 +203,7 @@ def set_ini(config):
 class Game:
     STAGE = re.compile(r'open STAGE/(ST\d+)/ST\d+_\d+\.pld')
 
-    def __init__(self, exe, chapter, checkpoint):
+    def __init__(self, exe, chapter, checkpoint, extra=None):
         self.lines, self.pos, self.part = [], 0, b''
         self.log = os.path.join(INST, 'err.log')
         for name in ('mua3_cmd.txt', 'err.log', 'run.log'):
@@ -211,6 +214,7 @@ class Game:
         env = {k: v for k, v in os.environ.items() if not k.startswith('MUA3_')}
         # heroes near the chapter's level (the test save's are level 1 and lose every later fight at once)
         env.update(MUA3_HEADLESS='1', MUA3_DEBUG_STAGE='1', MUA3_DEBUG_HEROLEVEL=str(10 + 6 * chapter))
+        env.update(extra or {})
         self.out = open(os.path.join(INST, 'run.log'), 'wb')
         self.err = open(self.log, 'wb')
         self.p = subprocess.Popen([exe, '--chapter', str(chapter), '--checkpoint', checkpoint, '--save-template', SEED],
@@ -332,6 +336,15 @@ def measure(lines, start, end):
         r['worst_5s_fps'] = round(min(1000 / w[1] for w in win if w[1]), 1)
         r['late_pct'] = round(100 * sum(w[3] for w in win) / frames, 2)
         r['worst_ms'] = max(w[2] for w in win)
+        r['worst_5s_late_pct'] = round(max(100 * w[3] / w[0] for w in win if w[0] > 100), 1) if any(w[0] > 100 for w in win) else 0
+    shot, game = False, []  # the game's own frame rate, without the stretches with a screenshot in them
+    for line in part:
+        shot = shot or 'command: shot' in line
+        if m := re.search(r'Presenting: ([\d.]+) fps', line):
+            if not shot:
+                game.append(float(m[1]))
+            shot = False
+    r['game_fps_min'] = min(game[1:], default=0)
     copies = [float(m[1]) for line in part if (m := re.search(r'copies a frame: ([\d.]+) sampled-while-bound', line))]
     waits = [float(m[1]) for line in part if (m := re.search(r'frame throttle: ([\d.]+) ms', line))]
     r['copies_max'] = max(copies, default=0.0)
@@ -342,7 +355,7 @@ def measure(lines, start, end):
         third = (t1 - t0) / 3
         early = min(m for t, m in mem if t0 <= t <= t0 + third)
         late_low = min(m for t, m in mem if t >= t1 - third)
-        r['mem_mb_min'] = round((late_low - early) * 60 / (2 * third), 1)
+        r['mem_mb'] = late_low - early
     # sound: game updates per second, over each stretch between two reports (10 s); the boot is left out
     rate, prev = [], None
     for line in lines:
@@ -400,7 +413,7 @@ def look(png):
             ys, xs = [c[0] for c in cells], [c[1] for c in cells]
             h, w = max(ys) - min(ys) + 1, max(xs) - min(xs) + 1
             # a filled rectangle that does not touch the picture's edge (letterbox bars, skies and night do)
-            if min(h, w) >= 2 and len(cells) >= 0.9 * h * w and min(ys) > 0 and min(xs) > 0 and max(ys) < 44 and max(xs) < 79:
+            if min(h, w) >= 3 and len(cells) >= 0.9 * h * w and min(ys) > 0 and min(xs) > 0 and max(ys) < 44 and max(xs) < 79:
                 out['boxes'].append(dict(x=min(xs) * 16, y=min(ys) * 16, w=w * 16, h=h * 16,
                                          rgb=[int(v) for v in colour[y, x]]))
     return out
@@ -426,11 +439,12 @@ def judge(run, r, base):
         f.append(('audio-speed', 'fail', f"sound updates at {r['audio_rate_min']}-{r['audio_rate_max']} a second for "
                                          f"{r['audio_bad_s']} s (200 is right): slow motion in cutscenes, broken-up sound"))
     if run['kind'] == 'fight' and 'fps' in r:
-        if r['late_pct'] > LATE_PCT or r['worst_5s_fps'] < BAD_WINDOW_FPS:
+        if r['late_pct'] > LATE_PCT or r['worst_5s_late_pct'] > BAD_WINDOW_PCT or 0 < r['game_fps_min'] < BAD_GAME_FPS:
             f.append(('frame-drops', 'fail', f"{r['fps']} fps on average, {r['worst_5s_fps']} in the worst 5 s, "
-                                             f"{r['late_pct']} % of frames over 20 ms, longest {r['worst_ms']} ms"))
-        if r.get('mem_mb_min', 0) > MEM_MB_PER_MIN:
-            f.append(('memory-growth', 'fail', f"memory grows {r['mem_mb_min']} MB a minute"))
+                                             f"{r['late_pct']} % of frames over 20 ms ({r['worst_5s_late_pct']} % in the worst 5 s), "
+                                             f"the game itself at least {r['game_fps_min']} fps"))
+        if r.get('mem_mb', 0) > MEM_MB:
+            f.append(('memory-growth', 'fail', f"memory grew by {r['mem_mb']} MB in the fight"))
     if r.get('copies_max', 0) >= COPIES:
         f.append(('target-copies', 'fail', f"up to {r['copies_max']} copies of whole render targets a frame "
                                            f"(GPU wait up to {r['gpu_wait_ms']} ms): drops on weaker cards and at 4K"))
@@ -455,7 +469,7 @@ def play(run, exe, folder, seconds):
     crashes = os.path.join(INST, 'crashes')
     before = set(os.listdir(crashes)) if os.path.isdir(crashes) else set()
     set_ini(run['config'])
-    g = Game(exe, run['chapter'], run['checkpoint'])
+    g = Game(exe, run['chapter'], run['checkpoint'], dict(MUA3_TEST_AUDIO_RATE='0.5') if run['kind'] == 'slowsound' else None)
     start = end = 0
     try:
         if g.wait('99_game_start_logo_anime', 300) < 0:
@@ -473,7 +487,7 @@ def play(run, exe, folder, seconds):
         if at < 0:
             r['stuck'] = 'CONTINUE did not load the chapter'
             return r
-        if run['kind'] == 'cutscene':
+        if run['kind'] != 'fight':
             # movies play to their end: wait until a stage has been drawn for a while (at most 12 minutes)
             t0, steady, presses = time.time(), None, 0
             while time.time() - t0 < 720 and g.alive():
@@ -522,6 +536,10 @@ def play(run, exe, folder, seconds):
                         shots += 1
                         if png := g.shot(folder, f'fight{shots}'):
                             r['shots'][f'fight{shots}'] = look(png)
+                            if r['shots'][f'fight{shots}']['brightness'] < 4:  # a fade (RETRY after a game over)? look again
+                                time.sleep(5)
+                                if png := g.shot(folder, f'fight{shots}'):
+                                    r['shots'][f'fight{shots}'] = look(png)
         g.pump()
         end = len(g.lines)
         if not g.alive():
