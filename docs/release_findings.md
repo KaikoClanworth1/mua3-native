@@ -26,6 +26,13 @@ Nothing.
 
 ## Fixed
 
+### F015: Updates through RecompLauncher fail: d3dcompiler_47.dll could not be replaced (Access is denied)
+
+- **Found:** 2026-12-15 by a player
+- **Issue:** [#16](https://github.com/KaikoClanworth1/mua3-native/issues/16)
+- **Cause:** RecompLauncher runs the setup from the game's own folder, so the setup itself has that folder's d3dcompiler_47.dll loaded and cannot replace it. Every update or repair after the first install, v0.4.6 to v0.4.10; reproduced with the published v0.4.10 setup.
+- **Fix:** An equal file is left alone, and one the setup has loaded is moved aside before it is replaced. (944faaa), not released yet
+
 ### F008: Setup stops with 'Could not set up the C++ tools (vcvars64.bat)'
 
 - **Found:** 2026-12-14 by a player

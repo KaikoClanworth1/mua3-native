@@ -185,5 +185,16 @@
   ],
   "cause": "Taken during the fade after GAME OVER > RETRY.",
   "fix": "The check looks again five seconds later."
+ },
+ {
+  "id": "F015",
+  "title": "Updates through RecompLauncher fail: d3dcompiler_47.dll could not be replaced (Access is denied)",
+  "state": "fixed",
+  "found": "2026-12-15",
+  "by": "a player",
+  "issue": "#16",
+  "cause": "RecompLauncher runs the setup from the game's own folder, so the setup itself has that folder's d3dcompiler_47.dll loaded and cannot replace it. Every update or repair after the first install, v0.4.6 to v0.4.10; reproduced with the published v0.4.10 setup.",
+  "fix": "An equal file is left alone, and one the setup has loaded is moved aside before it is replaced.",
+  "commit": "944faaa"
  }
 ]
