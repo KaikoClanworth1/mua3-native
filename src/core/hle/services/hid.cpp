@@ -1,6 +1,9 @@
 // hid: controllers via the HID shared memory block (6.x layout).
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <thread>
 
 #include "core/hle/hid.h"
@@ -136,6 +139,71 @@ u32 ConnectedPlayers() {
     return n;
 }
 
+namespace {
+
+// A vibration device handle: byte 0 the npad style, byte 1 the npad id (0-7, 0x20 handheld), byte 2 left / right.
+int VibrationPlayer(u32 handle) {
+    const u32 npad = (handle >> 8) & 0xFF;
+    return npad < 8 ? int(npad) : npad == 0x20 ? 0 : -1;
+}
+
+struct Actuator {
+    f32 value[4] = {0, 160.0f, 0, 320.0f}; // as last set: amplitude low, frequency low, amplitude high, frequency high
+    Rumble peak;                           // the strongest sent since TakeRumble
+};
+std::mutex g_vibration_mutex;
+Actuator g_actuators[9][2]; // [npad 0-7, 8 handheld][left, right]
+bool g_vibration_permitted = true;
+
+Actuator* FindActuator(u32 handle) {
+    const int player = VibrationPlayer(handle);
+    if (player < 0)
+        return nullptr;
+    return &g_actuators[((handle >> 8) & 0xFF) == 0x20 ? 8 : player][(handle >> 16) & 1];
+}
+
+} // namespace
+
+void SendVibration(u32 handle, const f32 (&value)[4]) {
+    // MUA3_RUMBLE_LOG=1 (test aid): every change of amplitude the game sends.
+    static const bool trace = std::getenv("MUA3_RUMBLE_LOG") != nullptr;
+    auto amplitude = [](f32 v) { return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.0f; };
+    std::lock_guard lk(g_vibration_mutex);
+    Actuator* a = FindActuator(handle);
+    if (!a)
+        return;
+    const f32 low = amplitude(value[0]), high = amplitude(value[2]);
+    static bool logged = false;
+    if (!logged && (low > 0 || high > 0)) {
+        logged = true;
+        LOG_INFO("hid", "first rumble from the game: device {:#x}, low {:.2f}, high {:.2f}", handle, low, high);
+    }
+    if (trace && (low != a->value[0] || high != a->value[2]))
+        LOG_INFO("hid", "rumble: device {:#x} low {:.3f} ({:.0f} Hz) high {:.3f} ({:.0f} Hz)", handle, low, value[1], high,
+                 value[3]);
+    a->value[0] = low, a->value[1] = value[1], a->value[2] = high, a->value[3] = value[3];
+    a->peak.low = std::max(a->peak.low, low);
+    a->peak.high = std::max(a->peak.high, high);
+}
+
+Rumble TakeRumble(int player) {
+    Rumble r;
+    if (player < 0 || player >= 8)
+        return r;
+    std::lock_guard lk(g_vibration_mutex);
+    auto take = [&](Actuator (&pair)[2]) {
+        for (Actuator& a : pair) {
+            r.low = std::max({r.low, a.peak.low, a.value[0]}); // (a value holds until the game sets another)
+            r.high = std::max({r.high, a.peak.high, a.value[2]});
+            a.peak = {};
+        }
+    };
+    take(g_actuators[player]);
+    if (player == 0)
+        take(g_actuators[8]);
+    return g_vibration_permitted ? r : Rumble{};
+}
+
 void PulseButtons(u64 buttons, int ms) {
     g_pulse_until = (std::chrono::steady_clock::now() + std::chrono::milliseconds(ms)).time_since_epoch().count();
     g_pulse_buttons = buttons;
@@ -178,7 +246,7 @@ public:
         for (u32 id : {1u, 11u, 21u, 31u, 40u, 41u, 51u, 55u, 56u, 58u, 59u, 60u, 61u, 62u, 63u, 64u, 65u, 66u, 67u,
                        68u, 69u, 70u, 71u, 72u, 73u, 74u, 75u, 76u, 77u, 78u, 79u, 80u, 81u, 82u, 87u, 88u, 89u,
                        91u, 103u, 104u, 120u, 122u, 123u, 124u, 125u, 126u, 128u, 129u, 130u, 131u, 132u, 133u,
-                       134u, 201u, 206u, 208u, 209u, 210u, 211u, 300u, 301u, 302u, 303u, 304u, 305u, 400u, 401u,
+                       134u, 208u, 209u, 210u, 211u, 300u, 301u, 302u, 303u, 304u, 305u, 400u, 401u,
                        402u, 403u, 404u, 405u, 406u, 407u, 408u, 409u, 500u, 501u, 502u, 503u, 504u, 505u, 510u,
                        511u, 512u, 513u, 520u, 521u, 1000u, 1001u})
             Ok(id, "Stub");
@@ -203,11 +271,39 @@ public:
         Reg(121, "GetNpadJoyHoldType", [](Request& r) { r.Push<u64>(1); });
         Reg(200, "GetVibrationDeviceInfo", [](Request& r) {
             r.Push<u32>(1); // linear resonant actuator
-            r.Push<u32>(0);
+            r.Push<u32>(((r.ArgAt<u32>(0) >> 16) & 1) ? 2 : 1); // position: left 1, right 2
+        });
+        Reg(201, "SendVibrationValue", [](Request& r) {
+            const f32 v[4] = {r.ArgAt<f32>(4), r.ArgAt<f32>(8), r.ArgAt<f32>(12), r.ArgAt<f32>(16)};
+            hid::SendVibration(r.ArgAt<u32>(0), v);
         });
         Reg(202, "GetActualVibrationValue", [](Request& r) {
-            const f32 v[4] = {0, 160.0f, 0, 320.0f};
+            f32 v[4] = {0, 160.0f, 0, 320.0f};
+            {
+                std::lock_guard lk(hid::g_vibration_mutex);
+                if (const auto* a = hid::FindActuator(r.ArgAt<u32>(0)))
+                    std::copy(std::begin(a->value), std::end(a->value), v);
+            }
             r.PushRaw(v, sizeof(v));
+        });
+        Reg(204, "PermitVibration", [](Request& r) {
+            std::lock_guard lk(hid::g_vibration_mutex);
+            hid::g_vibration_permitted = r.ArgAt<u8>(0) != 0;
+        });
+        Reg(205, "IsVibrationPermitted", [](Request& r) {
+            std::lock_guard lk(hid::g_vibration_mutex);
+            r.Push<u8>(hid::g_vibration_permitted);
+        });
+        Reg(206, "SendVibrationValues", [](Request& r) { // in: device handles, VibrationValues (one for each)
+            const std::vector<u8> handles = r.ReadIn(0), values = r.ReadIn(1);
+            const size_t n = std::min(handles.size() / 4, values.size() / 16);
+            for (size_t i = 0; i < n; i++) {
+                u32 handle;
+                f32 v[4];
+                std::memcpy(&handle, handles.data() + i * 4, 4);
+                std::memcpy(v, values.data() + i * 16, 16);
+                hid::SendVibration(handle, v);
+            }
         });
         Reg(203, "CreateActiveVibrationDeviceList",
             [](Request& r) { r.PushInterface(Make<IActiveVibrationDeviceList>()); });

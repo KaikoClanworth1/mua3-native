@@ -119,6 +119,7 @@ public:
     void Update(bool window_focused);
     void SetCameraSpeed(int percent) { camera_speed_ = percent < 10 ? 10 : percent > 200 ? 200 : percent; }
     void SetButtonLayout(int layout); // core::Config::button_layout
+    void StopRumble(); // every pad's motors off (the game is closing)
     // Stick deadzones in percent (core::Config::left_deadzone / right_deadzone).
     void SetDeadzones(int left, int right) { left_dz_ = left; right_dz_ = right; }
     // core::Config::keyboard_own_player: the keyboard and mouse are player 1 on their own (pads are players 2-4).
@@ -149,11 +150,14 @@ private:
         struct SDL_Gamepad* pad;
         bool fresh; // opened this poll: sets the prompts' device at once
         u64 face[4];
+        u32 motors = 0; // as last set (low << 16 | high)
+        std::chrono::steady_clock::time_point motors_set{};
     };
     std::vector<SdlPad> pads_;
     u64 face_[4] = {};      // Face()'s default state (unused)
     u64 xface_[4][4] = {};  // by XInput user index
     bool xseen_[4] = {};    // XInput user index connected last poll
+    u32 xmotors_[4] = {};   // by XInput user index: the motors as last set (low << 16 | high)
     // Couch co-op: the device seated as each player (kXInputKey | index, kSdlKey | joystick id; 0 = none).
     static constexpr int kPlayers = 4;
     static constexpr u64 kXInputKey = 1ull << 32, kSdlKey = 2ull << 32;
@@ -170,6 +174,16 @@ private:
     u64 Face(int i, bool down, u64 by_layout, u64 by_pos, bool wheel, u64* state = nullptr);
     void SyncSdlPads(bool skip_xbox);
     void ReadSdlPads(std::vector<Device>& devs, bool* act);
+    void ApplyRumble(bool focused);
+    // Each player's rumble being played: a pulse is held for a moment (kRumbleHold in input.cpp).
+    struct Pulse {
+        float level = 0; // played
+        float asked = 0; // the game's, last poll
+        std::chrono::steady_clock::time_point until{};
+    };
+    Pulse rumble_[kPlayers][2]; // [player][low, high]
+    void SetXInputMotors(int index, u32 motors);
+    void SetSdlMotors(SdlPad& s, u32 motors);
     bool KeyboardAndMouse(const bool* keys, u32 mouse, hle::hid::PadInput& p);
 };
 

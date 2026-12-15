@@ -1189,6 +1189,8 @@ int main(int argc, char** argv) {
         }
     }
     LOG_INFO("Main", "{}", sys.ExitRequested() ? "Quit Game chosen in the game menu, exiting" : "Window closed, exiting");
+    if (read_pads)
+        input.StopRumble();
     platform::Audio().Shutdown();
     display.Shutdown();
     std::fflush(stderr);

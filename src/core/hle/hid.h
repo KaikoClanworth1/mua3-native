@@ -27,4 +27,15 @@ void StartUpdateThread();
 // The players (npads No.1-No.8) connected now; player 1 always is.
 u32 ConnectedPlayers();
 
+// Rumble (#43). The game sets an amplitude for a low and a high frequency band (0..1), each for a left and a right
+// actuator; a value holds until the next one.
+struct Rumble {
+    f32 low = 0, high = 0;
+};
+// The strongest rumble the game asked for `player` since the last call (the platform layer polls less often than the
+// game may send, and a short pulse must not be lost).
+Rumble TakeRumble(int player);
+// A VibrationValue from the game (amplitude low, frequency low, amplitude high, frequency high) for a device handle.
+void SendVibration(u32 handle, const f32 (&value)[4]);
+
 } // namespace hle::hid

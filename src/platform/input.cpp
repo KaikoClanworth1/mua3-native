@@ -120,7 +120,7 @@ void Input::SyncSdlPads(bool skip_xbox) {
             const char* name = SDL_GetGamepadName(g);
             LOG_INFO("Input", "Controller connected: {} ({}, SDL)", name ? name : "?", TypeName(SDL_GetGamepadType(g)));
             hle::prompts::SetConnectedPad(PromptDevice(SDL_GetGamepadType(g)));
-            next.push_back({u32(ids[i]), g, true, {}});
+            next.push_back({.id = u32(ids[i]), .pad = g, .fresh = true, .face = {}});
         } else {
             LOG_WARN("Input", "Controller {} could not be opened: {}", u32(ids[i]), SDL_GetError());
         }
@@ -270,6 +270,7 @@ void Input::Update(bool focused) {
             if (XInputGetState(i, &st) != ERROR_SUCCESS) {
                 std::fill(std::begin(xface_[i]), std::end(xface_[i]), 0);
                 xseen_[i] = false;
+                xmotors_[i] = 0; // (a pad that comes back starts with its motors off)
                 continue;
             }
             PadInput p;
@@ -350,6 +351,77 @@ void Input::Update(bool focused) {
         AddStickDirections(players[s]);
         SetPad(s, players[s]);
     }
+    ApplyRumble(focused);
+}
+
+// The game's rumble on each player's own pad (#43): its low band drives the large (left) motor, its high band the small
+// (right) one. Off while another window has the focus, and for player 1 while the keyboard and mouse are in use.
+// MUA3 sends short, weak taps (a hit: 0.05 or 0.15 of full for 33-50 ms), made for the Switch's fast linear actuators.
+// The spinning weights of other pads would hardly start to turn, so a pulse lasts kRumbleHold at least and their
+// strength follows a square root (0.05 -> 0.22, 0.15 -> 0.39, 1 -> 1). Nintendo pads get the game's own strength.
+static constexpr auto kRumbleHold = std::chrono::milliseconds(100);
+
+static bool IsNintendoPad(SDL_Gamepad* g) {
+    const SDL_GamepadType t = SDL_GetGamepadType(g);
+    return t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT ||
+           t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR;
+}
+
+void Input::ApplyRumble(bool focused) {
+    const auto now = std::chrono::steady_clock::now();
+    auto play = [&](Pulse& p, float level) {
+        if (level > p.asked && level >= p.level) // (a new pulse; one the game holds is not started again)
+            p.level = level, p.until = now + kRumbleHold;
+        else if (now >= p.until)
+            p.level = level;
+        p.asked = level;
+        return p.level;
+    };
+    auto motor = [](float level, bool linear) { return u32((linear ? level : std::sqrt(level)) * 65535.0f); };
+    for (int s = 0; s < kPlayers; s++) {
+        const Rumble r = TakeRumble(s); // (always taken: an old peak must not come back with the focus)
+        const u64 key = slot_key_[s];
+        if (!key)
+            continue;
+        const bool off = !focused || (s == 0 && hle::prompts::CurrentDevice() == hle::prompts::Device::Keyboard);
+        if (off)
+            rumble_[s][0] = rumble_[s][1] = {};
+        const float low = off ? 0 : play(rumble_[s][0], r.low), high = off ? 0 : play(rumble_[s][1], r.high);
+        if (key & kSdlKey) {
+            for (auto& p : pads_)
+                if ((kSdlKey | p.id) == key) {
+                    const bool linear = IsNintendoPad(p.pad);
+                    SetSdlMotors(p, motor(low, linear) << 16 | motor(high, linear));
+                }
+        } else {
+            SetXInputMotors(int(key & 0xFF), motor(low, false) << 16 | motor(high, false));
+        }
+    }
+}
+
+void Input::SetXInputMotors(int index, u32 motors) {
+    if (motors == xmotors_[index])
+        return;
+    xmotors_[index] = motors;
+    XINPUT_VIBRATION v{WORD(motors >> 16), WORD(motors)};
+    XInputSetState(DWORD(index), &v);
+}
+
+// SDL stops a rumble after the time given, so one that goes on is set again before that.
+void Input::SetSdlMotors(SdlPad& s, u32 motors) {
+    const auto now = std::chrono::steady_clock::now();
+    if (motors == s.motors && (!motors || now - s.motors_set < std::chrono::milliseconds(500)))
+        return;
+    s.motors = motors;
+    s.motors_set = now;
+    SDL_RumbleGamepad(s.pad, Uint16(motors >> 16), Uint16(motors), motors ? 1000 : 0); // (false: the pad has no motors)
+}
+
+void Input::StopRumble() {
+    for (int i = 0; i < 4; i++)
+        SetXInputMotors(i, 0);
+    for (auto& p : pads_)
+        SetSdlMotors(p, 0);
 }
 
 // The keyboard and mouse through the bindings (hle::keybinds), on top of the pad's input in `p`; while a binding is
