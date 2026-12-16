@@ -31,14 +31,14 @@ Nothing.
 - **Found:** 2026-12-15 by a player
 - **Issue:** [#43](https://github.com/KaikoClanworth1/mua3-native/issues/43)
 - **Cause:** The game's vibration commands were answered but never sent to a controller.
-- **Fix:** They go to each player's own pad, strengthened and lengthened for pads with spinning-weight motors. Tested with simulated pads and the game's own commands in a fight; not yet felt on a real controller. (6b9a3d3), not released yet
+- **Fix:** They go to each player's own pad, strengthened and lengthened for pads with spinning-weight motors. Tested with simulated pads and the game's own commands in a fight; not yet felt on a real controller. (6b9a3d3), released in v0.4.11
 
 ### F015: Updates through RecompLauncher fail: d3dcompiler_47.dll could not be replaced (Access is denied)
 
 - **Found:** 2026-12-15 by a player
 - **Issue:** [#16](https://github.com/KaikoClanworth1/mua3-native/issues/16)
 - **Cause:** RecompLauncher runs the setup from the game's own folder, so the setup itself has that folder's d3dcompiler_47.dll loaded and cannot replace it. Every update or repair after the first install, v0.4.6 to v0.4.10; reproduced with the published v0.4.10 setup.
-- **Fix:** An equal file is left alone, and one the setup has loaded is moved aside before it is replaced. (944faaa), not released yet
+- **Fix:** An equal file is left alone, and one the setup has loaded is moved aside before it is replaced. (944faaa), released in v0.4.11
 
 ### F008: Setup stops with 'Could not set up the C++ tools (vcvars64.bat)'
 
