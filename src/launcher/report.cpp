@@ -6,12 +6,16 @@
 #include <ctime>
 #include <fstream>
 #include <intrin.h>
+#include <sstream>
 
 #include <windows.h>
 #include <dxgi.h>
 #include <shellapi.h>
 
+#include <boost/beast/zlib/deflate_stream.hpp>
+
 #include "common/crash.h"
+#include "launcher/privacy.h"
 
 #pragma comment(lib, "dxgi.lib")
 
@@ -33,28 +37,48 @@ u64 FileTime(const fs::path& p) {
     return u64(fs::last_write_time(p, ec).time_since_epoch().count());
 }
 
-// ---- a minimal zip writer (stored entries: logs and dumps are small, and every unzip tool reads them)
+std::vector<u8> Deflate(const std::vector<u8>& data) {
+    namespace z = boost::beast::zlib;
+    z::deflate_stream d;
+    d.reset(6, 15, 8, z::Strategy::normal);
+    std::vector<u8> out(d.upper_bound(data.size()) + 64);
+    z::z_params p{};
+    p.next_in = data.data(), p.avail_in = data.size();
+    p.next_out = out.data(), p.avail_out = out.size();
+    boost::system::error_code ec;
+    d.write(p, z::Flush::finish, ec);
+    if (ec != z::error::end_of_stream)
+        return {};
+    out.resize(out.size() - p.avail_out);
+    return out;
+}
+
+// ---- a minimal zip writer (stored entries: logs and dumps are small, and every unzip tool reads them; an online report
+// is compressed)
 class Zip {
 public:
-    explicit Zip(const fs::path& p) : f_(p, std::ios::binary) {}
+    explicit Zip(std::ostream& f, bool compress = false) : f_(f), compress_(compress) {}
     bool ok() const { return bool(f_); }
     void Add(const std::string& name, const std::vector<u8>& data) {
         const u32 crc = Crc(data);
+        const std::vector<u8> packed = compress_ ? Deflate(data) : std::vector<u8>();
+        const std::vector<u8>& body = packed.empty() ? data : packed;
+        const u16 method = packed.empty() ? 0 : 8;
         const u32 offset = u32(f_.tellp());
         u16 time = 0, date = 0;
         DosNow(time, date);
         // local header
-        U32(0x04034b50); U16(20); U16(0x0800 /* UTF-8 names */); U16(0); U16(time); U16(date);
-        U32(crc); U32(u32(data.size())); U32(u32(data.size())); U16(u16(name.size())); U16(0);
+        U32(0x04034b50); U16(20); U16(0x0800 /* UTF-8 names */); U16(method); U16(time); U16(date);
+        U32(crc); U32(u32(body.size())); U32(u32(data.size())); U16(u16(name.size())); U16(0);
         f_.write(name.data(), std::streamsize(name.size()));
-        f_.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
-        entries_.push_back({name, crc, u32(data.size()), offset, time, date});
+        f_.write(reinterpret_cast<const char*>(body.data()), std::streamsize(body.size()));
+        entries_.push_back({name, crc, u32(data.size()), u32(body.size()), offset, time, date, method});
     }
     void Finish() {
         const u32 dir = u32(f_.tellp());
         for (auto& e : entries_) {
-            U32(0x02014b50); U16(20); U16(20); U16(0x0800); U16(0); U16(e.time); U16(e.date);
-            U32(e.crc); U32(e.size); U32(e.size); U16(u16(e.name.size())); U16(0); U16(0); U16(0); U16(0); U32(0); U32(e.offset);
+            U32(0x02014b50); U16(20); U16(20); U16(0x0800); U16(e.method); U16(e.time); U16(e.date);
+            U32(e.crc); U32(e.packed); U32(e.size); U16(u16(e.name.size())); U16(0); U16(0); U16(0); U16(0); U32(0); U32(e.offset);
             f_.write(e.name.data(), std::streamsize(e.name.size()));
         }
         const u32 len = u32(f_.tellp()) - dir;
@@ -64,8 +88,8 @@ public:
 private:
     struct Entry {
         std::string name;
-        u32 crc, size, offset;
-        u16 time, date;
+        u32 crc, size, packed, offset;
+        u16 time, date, method;
     };
     void U16(u16 v) { f_.write(reinterpret_cast<const char*>(&v), 2); }
     void U32(u32 v) { f_.write(reinterpret_cast<const char*>(&v), 4); }
@@ -91,12 +115,10 @@ private:
         time = u16((st.wHour << 11) | (st.wMinute << 5) | (st.wSecond / 2));
         date = u16(((st.wYear - 1980) << 9) | (st.wMonth << 5) | st.wDay);
     }
-    std::ofstream f_;
+    std::ostream& f_;
+    bool compress_;
     std::vector<Entry> entries_;
 };
-
-// GitHub takes zips up to 25 MB; the zip stores its files uncompressed.
-constexpr u64 kZipLimit = 24ull << 20;
 
 // Reads a file another process may still be writing (the game's log). Longer than `limit`: its first `head` bytes and
 // its end (the start says which PC and settings, the end what went wrong).
@@ -210,7 +232,8 @@ std::string SystemInfo() {
     return s;
 }
 
-std::vector<Item> Collect(const fs::path& game_dir, const fs::path& build_dir, const fs::path& save_dir) {
+std::vector<Item> Collect(const fs::path& game_dir, const fs::path& build_dir, const fs::path& save_dir, bool dumps,
+                          u64 most) {
     std::vector<Item> items;
     std::error_code ec;
     u64 total = 0;
@@ -221,7 +244,7 @@ std::vector<Item> Collect(const fs::path& game_dir, const fs::path& build_dir, c
         Item it{p, name, fs::file_size(p, ec)};
         if (limit && it.size > limit)
             it.size = limit, it.head = limit / 4;
-        if (total + it.size > kZipLimit)
+        if (total + it.size > most) // (GitHub takes zips up to 25 MB)
             return;
         total += it.size;
         items.push_back(it);
@@ -241,7 +264,8 @@ std::vector<Item> Collect(const fs::path& game_dir, const fs::path& build_dir, c
     for (size_t i = 0; i < crashes.size() && i < 3; i++) {
         add(crashes[i], "crashes/" + crashes[i].filename().string());
         const fs::path dmp = fs::path(crashes[i]).replace_extension(".dmp");
-        add(dmp, "crashes/" + dmp.filename().string());
+        if (dumps)
+            add(dmp, "crashes/" + dmp.filename().string());
     }
     add("mua3.ini", "settings/mua3.ini");
     add("launcher.ini", "settings/launcher.ini");
@@ -332,7 +356,8 @@ Result Create(const std::string& about, const std::vector<std::string>& extra, c
     std::error_code ec;
     fs::create_directories("reports", ec);
     r.zip = fs::absolute(fs::path("reports") / ("MUA3_report_" + Stamp("%Y%m%d_%H%M%S") + ".zip"), ec);
-    Zip zip(r.zip);
+    std::ofstream file(r.zip, std::ios::binary);
+    Zip zip(file);
     if (!zip.ok()) {
         r.error = "Could not create " + r.zip.string();
         return r;
@@ -351,11 +376,62 @@ Result Create(const std::string& about, const std::vector<std::string>& extra, c
     for (const Item& it : Collect(game_dir, build_dir, save_dir))
         zip.Add(it.name, ReadShared(it.path, it.size, it.head));
     zip.Finish();
+    file.flush();
     r.ok = zip.ok();
     if (!r.ok)
         r.error = "Writing " + r.zip.string() + " failed";
     LOG_INFO("Launcher", "problem report written: {}", r.zip.string());
     return r;
+}
+
+std::string ErrorLine(bool crash) {
+    if (crash)
+        if (const auto c = NewestCrash()) {
+            std::error_code ec;
+            if (fs::file_time_type::clock::now() - fs::last_write_time(c->summary, ec) < std::chrono::hours(24))
+                return c->headline;
+        }
+    // "[   3.9144] [ERROR] [Audio:42892] XAudio2 init failed" -> "Audio: XAudio2 init failed"
+    const std::vector<u8> log = ReadShared("mua3.log", 8ull << 20, 2ull << 20);
+    const std::string s(log.begin(), log.end());
+    size_t at = std::string::npos;
+    for (const char* mark : {"] [ERROR] [", "] [FATAL] ["})
+        if (const size_t p = s.rfind(mark); p != std::string::npos && (at == std::string::npos || p > at))
+            at = p;
+    if (at == std::string::npos)
+        return {};
+    const std::string line = s.substr(at + 11, s.find_first_of("\r\n", at) - at - 11);
+    const size_t colon = line.find(':'), end = line.find("] ");
+    return Cut(colon < end && end != std::string::npos ? line.substr(0, colon) + ": " + line.substr(end + 2) : line, 290);
+}
+
+std::vector<u8> OnlineZip(const std::vector<std::string>& lines, const fs::path& game_dir, const fs::path& build_dir,
+                          const std::vector<std::string>& names, u64 max) {
+    std::string text = "MUA3 Native report, made " + Stamp("%Y-%m-%d %H:%M:%S") + ", launcher " + common::Version() + "\n\n";
+    if (auto c = NewestCrash())
+        text += "Newest crash: " + c->headline + " (" + c->summary.filename().string() + ")\n\n";
+    text += "System:\n" + SystemInfo() + "\n";
+    for (auto& l : lines)
+        text += l + "\n";
+    std::string data;
+    for (const u64 most : {24ull << 20, 14ull << 20, 4ull << 20}) { // (logs pack about 8 to 1: the first is enough)
+        std::ostringstream mem(std::ios::binary);
+        Zip zip(mem, true);
+        auto add = [&](const std::string& name, const std::string& raw) {
+            const std::string clean = privacy::Redact(raw, names);
+            zip.Add(privacy::Redact(name, names), std::vector<u8>(clean.begin(), clean.end()));
+        };
+        add("report.txt", text);
+        for (const Item& it : Collect(game_dir, build_dir, {}, false, most)) {
+            const std::vector<u8> raw = ReadShared(it.path, it.size, it.head);
+            add(it.name, std::string(raw.begin(), raw.end()));
+        }
+        zip.Finish();
+        data = mem.str();
+        if (data.size() <= max)
+            break;
+    }
+    return data.size() <= max ? std::vector<u8>(data.begin(), data.end()) : std::vector<u8>();
 }
 
 } // namespace report

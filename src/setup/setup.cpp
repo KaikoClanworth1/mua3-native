@@ -24,6 +24,7 @@
 #include "common/crash.h"
 #include "core/config.h"
 #include "launcher/game_builder.h"
+#include "launcher/ports.h"
 #include "launcher/report.h"
 #include "loader/installer.h"
 #include "loader/verify.h"
@@ -349,7 +350,15 @@ struct Wizard {
     std::vector<std::string> uninstall_left;
 
     // report
-    char about[4096] = {};
+    char about[4096] = {}, before[4096] = {}, contact[200] = {}, idea_title[200] = {}, idea[4096] = {}, reply[2000] = {};
+    int report_tab = 0; // 0 a problem, 1 a suggestion, 2 what was sent, 3 the GitHub zip
+    int report_problem = -1, report_happens = 0; // kProblems, kHappens
+    std::vector<ports::Picture> report_pics[2], reply_pics; // (a problem's, a suggestion's, an answer's)
+    std::string reply_to, pic_error, report_note;
+    bool report_note_ok = false, reports_open = false;
+    int report_seq = 0;
+    ports::Client ports;
+    ports::Client::Job report_job = ports::Client::Job::None;
     bool report_save = true;
     bool report_from_launcher = false; // Close goes back to it
     report::Result last_report;
@@ -2128,47 +2137,235 @@ void UninstalledPage(Wizard& w, bool& quit) {
         quit = true;
 }
 
-// ---- page: report a problem (the game opens it after a crash: MUA3Setup.exe --crash-report)
+// ---- page: report a problem, suggest something, and the answers (the game opens it after a crash: MUA3Setup.exe
+// --crash-report). Sent straight to the developer (launcher/ports.h), or as a zip for a GitHub issue.
+constexpr const char* kProblems[] = {"The game crashed or closed", "The picture looks wrong", "It is slow or stutters",
+                                     "The sound is wrong", "Controller, keyboard or mouse", "I can't get further in the game",
+                                     "Setup, launcher or update", "A mod doesn't work", "Something else"};
+constexpr const char* kHappens[] = {"Every time", "Sometimes", "Once", "I don't know"};
+
 void EnterLauncher(Wizard& w);
-void ReportPage(Wizard& w, bool& quit) {
-    {
-        FontScope f(g_semibold, kTitle);
-        ImGui::TextUnformatted("Report a problem");
+
+fs::path ReportBuildDir(const Wizard& w) {
+    return w.installed && !w.installed->build_dir.empty() && !setup::RecompLauncher() // (RecompLauncher: {data})
+               ? w.installed->build_dir
+               : setup::DefaultBuildDir();
+}
+
+std::vector<std::string> ReportLines(const Wizard& w) {
+    std::vector<std::string> extra;
+    if (w.installed)
+        extra.push_back("Game built by: " + setup::GameVersion(*w.installed) + (setup::RecompLauncher() ? " (RecompLauncher)" : ""));
+    extra.push_back(fmt::format("Main monitor: {} x {}", w.desktop_w, w.desktop_h));
+    const auto tc = builder::FindToolchain();
+    extra.push_back("C++ tools: " + (tc.ok ? "MSVC " + tc.version : tc.problem));
+    if (tc.ok) {
+        const fs::path cc = builder::FindClang(tc.vcvars);
+        extra.push_back("clang-cl: " + (cc.empty() ? std::string("not found") : cc.string()));
     }
-    if (auto crash = report::NewestCrash())
-        Dim("Newest crash: " + crash->headline);
-    ImGui::TextWrapped("Reports go to GitHub: that is where they are read and answered first. It needs a free GitHub account.");
-    ImGui::TextWrapped("What happened? What were you doing (chapter, character, menu, button), and what did you see?");
-    ImGui::InputTextMultiline("##about", w.about, sizeof(w.about), ImVec2(-1, S(150)));
-    ImGui::Checkbox("Include my save, so the problem can be reached again from the same point", &w.report_save);
-    const fs::path save = w.report_save ? fs::path("save") : fs::path();
-    const fs::path work = w.installed && !w.installed->build_dir.empty() && !setup::RecompLauncher() // (RecompLauncher: {data})
-                              ? w.installed->build_dir
-                              : setup::DefaultBuildDir();
-    Dim("In the zip: your text, system and version info, settings, logs, crash files and the build log. Never your keys or game "
-        "files. GitHub issues are public. Nothing is sent until you press Submit on GitHub.");
-    if (Button("Create report and open GitHub", S(300, 42), true)) {
-        std::vector<std::string> extra;
-        const auto tc = builder::FindToolchain();
-        extra.push_back("C++ tools: " + (tc.ok ? "MSVC " + tc.version : tc.problem));
-        if (tc.ok) {
-            const fs::path cc = builder::FindClang(tc.vcvars);
-            extra.push_back("clang-cl: " + (cc.empty() ? std::string("not found") : cc.string()));
-        }
-        w.last_report = report::Create(w.about, extra, "game", work, save);
-        if (w.last_report.ok)
-            report::OpenIssue(w.about, w.last_report.zip);
+    return extra;
+}
+
+void SendReport(Wizard& w, bool suggestion) {
+    ports::Draft d;
+    d.suggestion = suggestion;
+    if (suggestion) {
+        d.problem = w.idea_title, d.what = w.idea;
+    } else {
+        d.crash = w.report_problem == 0;
+        d.problem = kProblems[w.report_problem], d.happens = kHappens[w.report_happens];
+        d.what = w.about, d.before = w.before;
+    }
+    d.contact = w.contact;
+    d.pictures = w.report_pics[suggestion];
+    w.ports.Send(d, common::Version(), suggestion ? std::vector<std::string>() : ReportLines(w), ReportBuildDir(w));
+}
+
+void AddPicture(std::vector<ports::Picture>& pics, size_t most, const fs::path& p, std::string& error) {
+    ports::Picture pic;
+    if (pics.size() < most && ports::LoadPicture(p, pic, error))
+        pics.push_back(std::move(pic));
+}
+
+// "Add pictures" and the chosen ones, each with a way to take it out.
+void PictureRow(Wizard& w, std::vector<ports::Picture>& pics, size_t most) {
+    if (Button("Add pictures", S(130, 34), false, pics.size() < most)) {
+        std::error_code ec;
+        fs::path start = fs::absolute("screenshots", ec);
+        w.pic_error.clear();
+        for (auto& p : FileDialog(false, true, L"Pictures of the problem",
+                                  {{L"Pictures", L"*.png;*.jpg;*.jpeg;*.webp;*.bmp"}}, start))
+            AddPicture(pics, most, p, w.pic_error);
     }
     ImGui::SameLine();
-    if (Button("Close", S(120, 42))) {
-        w.last_report = {};
-        if (w.report_from_launcher) {
-            w.report_from_launcher = false;
-            EnterLauncher(w);
-        } else {
-            quit = true;
+    ImGui::AlignTextToFramePadding();
+    Dim(pics.empty() ? fmt::format("Optional, up to {}. F12 takes a screenshot in the game.", most) : fmt::format("{} of {}", pics.size(), most),
+        false);
+    for (size_t i = 0; i < pics.size(); i++) {
+        ImGui::PushID(int(i));
+        ImGui::TextUnformatted(pics[i].name.c_str());
+        ImGui::SameLine();
+        const bool out = Link("Take out");
+        ImGui::PopID();
+        if (out) {
+            pics.erase(pics.begin() + ptrdiff_t(i));
+            break;
         }
+    }
+    if (!w.pic_error.empty())
+        ImGui::TextColored(V(col::red), "%s", w.pic_error.c_str());
+}
+
+bool Blank(const char* s) { return std::string(s).find_first_not_of(" \r\n\t") == std::string::npos; }
+
+void Wrapped(const std::string& s) { // (a player's or the developer's words: never a format string)
+    ImGui::PushTextWrapPos(0);
+    ImGui::TextUnformatted(s.c_str(), s.c_str() + s.size());
+    ImGui::PopTextWrapPos();
+}
+
+void ReportNote(const Wizard& w) { // how the last request went
+    if (w.report_note.empty())
         return;
+    ImGui::PushStyleColor(ImGuiCol_Text, V(w.report_note_ok ? col::green : col::red));
+    Wrapped(w.report_note);
+    ImGui::PopStyleColor();
+}
+
+// The Send button, the upload's progress and how the last one went.
+void SendRow(Wizard& w, const char* label, bool ready, bool suggestion) {
+    const bool sending = w.ports.Busy() && w.report_job == ports::Client::Job::Send;
+    if (Button(label, S(200, 42), true, ready && !w.ports.Busy())) {
+        w.report_job = ports::Client::Job::Send;
+        w.report_note.clear();
+        SendReport(w, suggestion);
+    }
+    ImGui::SameLine();
+    ImGui::BeginGroup();
+    ImGui::Dummy(S(1, 4));
+    if (sending)
+        Dim(w.ports.progress > 0 ? fmt::format("Sending... {:.0f}%", w.ports.progress * 100) : std::string("Getting it ready..."), false);
+    else if (!w.report_note.empty())
+        ReportNote(w);
+    else if (!ready)
+        Dim(suggestion ? "Give it a title and describe it first." : "Choose the kind of problem and say what happened first.", false);
+    ImGui::EndGroup();
+}
+
+void ReportForm(Wizard& w) {
+    if (w.report_problem == 0)
+        if (auto crash = report::NewestCrash())
+            Dim("Newest crash: " + crash->headline);
+    const float half = (ImGui::GetContentRegionAvail().x - S(16)) * 0.5f;
+    Label("WHAT KIND OF PROBLEM?");
+    ImGui::SameLine(half + S(16) + ImGui::GetCursorStartPos().x);
+    Label("HOW OFTEN?");
+    ImGui::SetNextItemWidth(half);
+    if (ImGui::BeginCombo("##problem", w.report_problem < 0 ? "Choose one" : kProblems[w.report_problem], ImGuiComboFlags_HeightLargest)) {
+        for (int i = 0; i < IM_ARRAYSIZE(kProblems); i++)
+            if (ImGui::Selectable(kProblems[i], w.report_problem == i))
+                w.report_problem = i;
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine(0, S(16));
+    ImGui::SetNextItemWidth(half);
+    ImGui::Combo("##happens", &w.report_happens, kHappens, IM_ARRAYSIZE(kHappens));
+    Label("WHAT HAPPENED?  (IN ENGLISH, WITHOUT LINKS)");
+    ImGui::InputTextMultiline("##about", w.about, sizeof(w.about), ImVec2(-1, S(82)), ImGuiInputTextFlags_WordWrap);
+    Label("WHAT DID YOU DO JUST BEFORE?  (CHAPTER, CHARACTER, MENU)");
+    ImGui::InputTextMultiline("##before", w.before, sizeof(w.before), ImVec2(-1, S(58)), ImGuiInputTextFlags_WordWrap);
+    Label("WHERE CAN WE REACH YOU?  (OPTIONAL: A DISCORD NAME, FOR EXAMPLE)");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputText("##contact", w.contact, sizeof(w.contact));
+    PictureRow(w, w.report_pics[0], ports::kMaxPictures);
+    Dim("Sent with it: the version, your Windows version and graphics card, your settings, the game's newest logs, crash summaries "
+        "and the build log. Windows user names, the PC's name, e-mail and IP addresses are taken out of them first. Never your "
+        "keys, save or game files. Only the developer sees it, and nothing is sent until you press Send.");
+    SendRow(w, "Send report", w.report_problem >= 0 && !Blank(w.about), false);
+}
+
+void IdeaForm(Wizard& w) {
+    Label("YOUR IDEA IN A FEW WORDS");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputText("##idea_title", w.idea_title, sizeof(w.idea_title));
+    Label("DESCRIBE IT  (IN ENGLISH, WITHOUT LINKS)");
+    ImGui::InputTextMultiline("##idea", w.idea, sizeof(w.idea), ImVec2(-1, S(130)), ImGuiInputTextFlags_WordWrap);
+    Label("WHERE CAN WE REACH YOU?  (OPTIONAL: A DISCORD NAME, FOR EXAMPLE)");
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputText("##contact", w.contact, sizeof(w.contact));
+    PictureRow(w, w.report_pics[1], ports::kMaxPictures);
+    Dim("Sent with it: the launcher's version and your Windows version, no logs. Only the developer sees it.");
+    SendRow(w, "Send suggestion", !Blank(w.idea_title) && !Blank(w.idea), true);
+}
+
+void MyReports(Wizard& w) {
+    const auto all = w.ports.Receipts();
+    if (all.empty()) {
+        Dim("Nothing sent from this PC yet. What you send is listed here with its answer.");
+        return;
+    }
+    if (w.ports.Busy() && w.report_job == ports::Client::Job::Refresh)
+        Dim("Asking for news...", false);
+    else if (Link("Look for news")) {
+        w.report_job = ports::Client::Job::Refresh;
+        w.report_note.clear();
+        w.ports.Refresh();
+    }
+    for (auto& r : all) {
+        ImGui::PushID(r.id.c_str());
+        if (BeginPanel("report", ImVec2(-1, 0))) {
+            {
+                FontScope f(g_semibold, kText);
+                Wrapped(r.title);
+            }
+            Dim(std::string(r.suggestion ? "Suggestion" : "Report") + (r.received.empty() ? "" : ", sent " + r.received.substr(0, 10)), false);
+            ImGui::PushStyleColor(ImGuiCol_Text, V(r.state == "needs_info" ? col::amber : r.state == "fixed" ? col::green : col::text));
+            Wrapped(r.StateText());
+            ImGui::PopStyleColor();
+            if (w.reply_to != r.id) {
+                if (r.Asks() || r.editable)
+                    if (Link(r.state == "needs_info" ? "Answer" : "Add something")) {
+                        w.reply_to = r.id;
+                        w.reply[0] = 0;
+                        w.reply_pics.clear();
+                        w.pic_error.clear();
+                    }
+            } else {
+                const bool answer = r.state == "needs_info";
+                if (!r.what.empty())
+                    Dim("You wrote: " + r.what);
+                ImGui::InputTextMultiline("##reply", w.reply, sizeof(w.reply), ImVec2(-1, S(80)), ImGuiInputTextFlags_WordWrap);
+                PictureRow(w, w.reply_pics, answer ? ports::kMaxReplyPictures : ports::kMaxPictures);
+                if (Button(answer ? "Send answer" : "Send", S(140, 36), true,
+                           !w.ports.Busy() && (!Blank(w.reply) || (!answer && !w.reply_pics.empty())))) {
+                    w.report_job = ports::Client::Job::Add;
+                    w.report_note.clear();
+                    w.ports.Add(r.id, w.reply, w.reply_pics, answer);
+                }
+                ImGui::SameLine();
+                if (Button("Cancel", S(100, 36)))
+                    w.reply_to.clear();
+            }
+        }
+        EndPanel();
+        ImGui::PopID();
+    }
+}
+
+// The other way: a zip for a GitHub issue, which the player attaches and submits there.
+void GitHubForm(Wizard& w) {
+    ImGui::TextWrapped("This makes a zip and opens a new GitHub issue. Drag the zip onto that page and submit it there. It needs a free "
+                       "GitHub account, and everyone can read the issue.");
+    Label("WHAT HAPPENED?");
+    ImGui::InputTextMultiline("##about", w.about, sizeof(w.about), ImVec2(-1, S(130)), ImGuiInputTextFlags_WordWrap);
+    ImGui::Checkbox("Include my save, so the problem can be reached again from the same point", &w.report_save);
+    const fs::path save = w.report_save ? fs::path("save") : fs::path();
+    Dim("In the zip: your text, system and version info, settings, logs, crash files and the build log. Never your keys or game "
+        "files. Nothing is sent until you press Submit on GitHub.");
+    if (Button("Create report and open GitHub", S(300, 42), true)) {
+        w.last_report = report::Create(w.about, ReportLines(w), "game", ReportBuildDir(w), save);
+        if (w.last_report.ok)
+            report::OpenIssue(w.about, w.last_report.zip);
     }
     if (w.last_report.ok) {
         ImGui::TextColored(V(col::green), "Saved: %s", w.last_report.zip.string().c_str());
@@ -2186,6 +2383,157 @@ void ReportPage(Wizard& w, bool& quit) {
     } else if (!w.last_report.error.empty()) {
         ImGui::TextColored(V(col::red), "%s", w.last_report.error.c_str());
     }
+}
+
+void ReportTab(Wizard& w, int tab) {
+    w.report_tab = tab;
+    w.report_note.clear();
+    w.pic_error.clear();
+    w.reply_to.clear();
+    if (tab == 2 && !w.ports.Busy()) { // (asked when the player opens the list, never on a timer)
+        w.report_job = ports::Client::Job::Refresh;
+        w.ports.Refresh();
+    }
+}
+
+void ReportPage(Wizard& w, bool& quit) {
+    if (!w.reports_open) {
+        w.reports_open = true;
+        w.ports.Open(setup::LocalDataDir() / "reports.txt");
+    }
+    // how the last request ended
+    if (const auto last = w.ports.Last(); last.seq != w.report_seq && !w.ports.Busy()) {
+        w.report_seq = last.seq;
+        w.report_note = last.error, w.report_note_ok = last.ok;
+        if (last.ok && last.job == ports::Client::Job::Send) {
+            const bool idea = w.report_tab == 1;
+            if (idea)
+                w.idea_title[0] = w.idea[0] = 0;
+            else
+                w.about[0] = w.before[0] = 0, w.report_problem = -1;
+            w.report_pics[idea].clear();
+            w.report_note = "Sent. Thank you! The answer will be under MY REPORTS.";
+        } else if (last.ok && last.job == ports::Client::Job::Add) {
+            w.reply_to.clear();
+            w.report_note = "Sent. Thank you!";
+        }
+    }
+    const char* tabs[] = {"Report a problem", "Suggest something", "My reports"};
+    for (int i = 0; i < 3; i++) {
+        if (i)
+            ImGui::SameLine(0, S(10));
+        if (Button(tabs[i], S(170, 38), w.report_tab == i, !(w.ports.Busy() && w.report_job != ports::Client::Job::Refresh)) && w.report_tab != i)
+            ReportTab(w, i);
+    }
+    ImGui::SameLine(ImGui::GetContentRegionMax().x - S(100));
+    const bool sending = w.ports.Busy() && w.report_job != ports::Client::Job::Refresh;
+    if (Button("Close", S(100, 38), false, !sending)) {
+        w.last_report = {};
+        w.report_note.clear();
+        if (w.report_from_launcher) {
+            w.report_from_launcher = false;
+            EnterLauncher(w);
+        } else {
+            quit = true;
+        }
+        return;
+    }
+    if (w.report_tab == 2)
+        ReportNote(w);
+    switch (w.report_tab) {
+    case 0: ReportForm(w); break;
+    case 1: IdeaForm(w); break;
+    case 2: MyReports(w); break;
+    default: GitHubForm(w); break;
+    }
+    if (w.report_tab == 0) {
+        ImGui::Dummy(S(1, 2));
+        if (Link("Report it on GitHub instead", col::dim) && !sending)
+            ReportTab(w, 3);
+    }
+    if (g_scroll_bottom)
+        ImGui::SetScrollHereY(1.0f);
+}
+
+// MUA3_SETUP_PAGE=report (hidden test run). MUA3_SETUP_REPORT_SEND=report | suggestion | answer | add sends one to the test
+// server of MUA3_PORTS_URL (MUA3_SETUP_REPORT_TEXT, MUA3_SETUP_REPORT_PIC); without it the GitHub zip is made. True: done.
+template <class Shot>
+bool ReportTest(Wizard& w, int frames, Shot&& shot) {
+    static int sent_at = 0;
+    const char* send = std::getenv("MUA3_SETUP_REPORT_SEND");
+    const char* pic = std::getenv("MUA3_SETUP_REPORT_PIC");
+    const std::string how = send ? send : "";
+    const wchar_t* wide = _wgetenv(L"MUA3_SETUP_REPORT_TEXT");
+    const auto u8text = fs::path(wide ? wide : L"").u8string();
+    const std::string text(u8text.begin(), u8text.end());
+    if (how.empty()) {
+        if (frames == 30)
+            shot("8_report.bmp");
+        if (frames == 34)
+            g_scroll_bottom = true;
+        if (frames == 38)
+            shot("8_report_lower.bmp"), g_scroll_bottom = false;
+        if (frames == 42)
+            ReportTab(w, 1);
+        if (frames == 48)
+            shot("8_suggest.bmp");
+        if (frames == 52)
+            ReportTab(w, 3);
+        if (frames == 54) {
+            std::error_code ec;
+            w.last_report = report::Create(w.about, {"(test)"}, "game", setup::DefaultBuildDir(), "save");
+            report::OpenIssue(w.about, w.last_report.zip);
+            LOG_INFO("Setup", "report test: {} {} bytes, {}", w.last_report.zip.string(), u64(fs::file_size(w.last_report.zip, ec)),
+                     report::IssueUrl(w.about));
+        }
+        if (frames == 64)
+            shot("8_report_github.bmp");
+        return frames >= 68;
+    }
+    const bool mine = how == "answer" || how == "add", idea = how == "suggestion";
+    if (frames == 10) {
+        if (mine)
+            ReportTab(w, 2);
+        else if (idea)
+            ReportTab(w, 1), std::snprintf(w.idea_title, sizeof(w.idea_title), "A test idea"), std::snprintf(w.idea, sizeof(w.idea), "%s", text.c_str());
+        else
+            w.report_problem = 1, std::snprintf(w.about, sizeof(w.about), "%s", text.c_str()),
+            std::snprintf(w.before, sizeof(w.before), "I opened the hero menu in chapter 2.");
+        if (pic && !mine)
+            AddPicture(w.report_pics[idea], ports::kMaxPictures, fs::u8path(pic), w.pic_error);
+    }
+    if (frames < 30 || w.ports.Busy())
+        return false;
+    static int idle = 30; // (frames with no request going on)
+    frames = idle++;
+    if (!sent_at) {
+        shot(("9_" + how + ".bmp").c_str());
+        sent_at = frames;
+        return false;
+    }
+    if (frames == sent_at + 4) {
+        w.report_job = mine ? ports::Client::Job::Add : ports::Client::Job::Send;
+        const auto all = w.ports.Receipts();
+        for (auto& r : all)
+            LOG_INFO("Setup", "report test: {} '{}' state {} '{}' editable {}", r.id, r.title, r.state, r.StateText(), r.editable);
+        if (!mine) {
+            SendReport(w, idea);
+        } else if (!all.empty()) {
+            if (pic)
+                AddPicture(w.reply_pics, ports::kMaxReplyPictures, fs::u8path(pic), w.pic_error);
+            w.ports.Add(all[0].id, text, w.reply_pics, how == "answer");
+        }
+        return false;
+    }
+    if (frames == sent_at + 5) // (it has ended: not busy any more)
+        LOG_INFO("Setup", "report test: {} {} {}", how, w.ports.Last().ok ? "ok" : "refused:", w.ports.Last().error);
+    if (frames == sent_at + 10)
+        shot(("9_" + how + "_sent.bmp").c_str());
+    if (frames == sent_at + 14)
+        ReportTab(w, 2);
+    if (frames == sent_at + 20)
+        shot(("9_" + how + "_list.bmp").c_str());
+    return frames >= sent_at + 24;
 }
 
 // ---- --prepare: the same install and build with no window, for launchers (RecompLauncher) and scripts
@@ -2450,6 +2798,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
     if (want_report) {
         w.page = Page::Report;
+        w.report_problem = 0; // (a crash)
         if (w.installed)
             fs::current_path(w.installed->dir, ec);
     } else if (w.installed && fs::exists(w.installed->dir)) {
@@ -2567,7 +2916,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         ImGui::SetNextWindowSize(vp->Size);
         ImGui::Begin("setup", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus |
                                            ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
-        const float top = S(64), bottom = S(78);
+        const float top = S(64), bottom = S(w.page == Page::Report ? 20.0f : 78.0f); // (Report has no buttons there)
         ImGui::BeginChild("top", ImVec2(0, top), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
         TopBar(w);
         ImGui::EndChild();
@@ -2738,19 +3087,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 if (page_frames == 48)
                     break;
             }
-            if (w.page == Page::Report && std::getenv("MUA3_SETUP_PAGE")) { // (MUA3_SETUP_PAGE=report): the zip is made for real
-                if (page_frames == 30)
-                    shot("8_report.bmp");
-                if (page_frames == 34) {
-                    const fs::path save = fs::path("save");
-                    w.last_report = report::Create(w.about, {"(test)"}, "game", setup::DefaultBuildDir(), save);
-                    report::OpenIssue(w.about, w.last_report.zip);
-                    LOG_INFO("Setup", "report test: {} {} bytes, {}", w.last_report.zip.string(),
-                             u64(fs::file_size(w.last_report.zip, ec)), report::IssueUrl(w.about));
-                }
-                if (page_frames == 44)
-                    shot("8_report_done.bmp");
-                if (page_frames == 48)
+            if (w.page == Page::Report && std::getenv("MUA3_SETUP_PAGE")) { // (MUA3_SETUP_PAGE=report)
+                if (ReportTest(w, page_frames, shot))
                     break;
             }
             if (w.page == Page::Launcher) { // (MUA3_SETUP_PAGE=launcher): every section, and a mod install
@@ -2821,5 +3159,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         w.worker.join();
     SDL_RemoveEventWatch(DropWatch, nullptr);
     display.Shutdown();
+    w.ports.Wait(); // (a report still on its way: its receipt is kept)
     return exit_code;
 }

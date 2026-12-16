@@ -6,7 +6,8 @@
 //             folder; on/off, load order, conflicts, remove (Recycle Bin). The game's own mod code (core/hle/mods) finds
 //             their files and writes order.txt.
 //   SETTINGS  mua3.ini, grouped like the game's own options pages; update / repair, uninstall.
-//   REPORT    makes a zip of logs and opens a new GitHub issue with the details filled in (the setup's Report page).
+//   REPORT    sends a problem report or a suggestion to the developer and shows the answers, or makes a zip for a GitHub
+//             issue (the setup's Report page).
 #pragma once
 #include <string>
 

@@ -51,7 +51,11 @@ minute and a half), and they turn on and off in `mods\order.txt` like any mod. C
 
 ## Found a bug?
 
-Please [open an issue](https://github.com/KaikoClanworth1/mua3-native/issues/new) and **always attach**:
+In the launcher, choose **REPORT A PROBLEM** and press **Send**: it adds the logs, and the answer shows up under
+**My reports**. Suggestions go the same way. It shows what is sent, leaves out your saves and game files, and needs no
+account.
+
+Or [open an issue](https://github.com/KaikoClanworth1/mua3-native/issues/new) and **always attach**:
 
 1. 📄 **`mua3.log`** from the game's folder (next to `mua3.exe`)
 2. 📸 **Screenshots** of the problem (**F12** takes one in-game), and where in the game it happened

@@ -664,7 +664,7 @@ std::string MenuHint(int i) {
         return !g.mods_on ? "OFF  ·  DROP A .ZIP TO ADD" : fmt::format("{} ON  ·  DROP A .ZIP TO ADD", on);
     }
     case kSettings: return "GRAPHICS  ·  AUDIO  ·  CONTROLS";
-    case kReport: return "ON GITHUB";
+    case kReport: return "OR SUGGEST SOMETHING  ·  ANSWERS";
     default: return "";
     }
 }
@@ -1508,11 +1508,11 @@ void ReportSection(ImDrawList* dl, const Layout& L) {
     }
     Font f(g_body, 15);
     dl->AddText(nullptr, 0, ImVec2(x, a.y + U(78)), col::text,
-                "Say what went wrong. The launcher makes a zip with the logs and opens a new issue on GitHub with the details "
-                "filled in.",
+                "Say what went wrong, or suggest something. It goes straight to the developer, with the logs that help to find "
+                "the cause. No account needed.",
                 nullptr, w);
     dl->AddText(nullptr, 0, ImVec2(x, a.y + U(150)), col::dim,
-                "GitHub is the best place for reports: that is where they are read and answered first. It needs a free account.",
+                "You see the answer here too, under My reports. Nothing is sent until you press Send. GitHub works as well.",
                 nullptr, w);
     dl->AddText(nullptr, 0, ImVec2(x, a.y + U(216)), col::dim,
                 "Something looks wrong on screen? Press F4 in the game while you see it, then report it here.", nullptr, w);

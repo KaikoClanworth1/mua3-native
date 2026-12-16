@@ -27,7 +27,9 @@ struct Item {
     u64 head = 0;     // a long log: its first `head` bytes and its end, up to `size` together (0: the whole file)
 };
 // `save_dir` empty: no save files. Together they stay under GitHub's 25 MB limit for an attached zip.
-std::vector<Item> Collect(const fs::path& game_dir, const fs::path& build_dir, const fs::path& save_dir);
+// `dumps`: the crashes' memory dumps too (they can hold anything the game had in memory, so never in an online report).
+std::vector<Item> Collect(const fs::path& game_dir, const fs::path& build_dir, const fs::path& save_dir, bool dumps = true,
+                          u64 most = 24ull << 20);
 
 struct Result {
     bool ok = false;
@@ -37,6 +39,15 @@ struct Result {
 // `about` = the description typed by the player; `extra` = lines the launcher adds (displays, C++ tools, settings).
 Result Create(const std::string& about, const std::vector<std::string>& extra, const fs::path& game_dir,
               const fs::path& build_dir, const fs::path& save_dir);
+
+// The zip of an online report (launcher/ports.h), in memory, `max` bytes at most: report.txt (system, `lines`), settings,
+// logs, crash summaries and the build log, with `names` (privacy::LocalNames), user folders, e-mail and IP addresses
+// taken out. No save, no memory dumps.
+std::vector<u8> OnlineZip(const std::vector<std::string>& lines, const fs::path& game_dir, const fs::path& build_dir,
+                          const std::vector<std::string>& names, u64 max);
+// The error line an online report is about (reports with the same one are counted together): for a crash, the newest
+// crash of the last day; else the last error in mua3.log. May be empty. Not redacted.
+std::string ErrorLine(bool crash);
 
 // A new GitHub issue with its title and text filled in: what the player wrote, the version, the newest crash and the
 // system. Opening it sends nothing: the player attaches the zip and submits the page.
