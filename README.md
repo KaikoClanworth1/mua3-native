@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/logo.png" alt="Marvel Ultimate Alliance 3: The Black Order" width="505">
+  <img src="docs/images/game-logo.png" alt="Marvel Ultimate Alliance 3: The Black Order" width="505">
 </p>
 
 <h1 align="center">Marvel Ultimate Alliance 3 — PC Port</h1>
