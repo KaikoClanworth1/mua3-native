@@ -54,6 +54,10 @@ std::vector<Mod> Scan(bool update_order, const fs::path& dir = ModsDir());
 // no running game.
 bool SaveOrder(const std::vector<Mod>& mods, const fs::path& dir = ModsDir());
 
+// What `m` needs from other mods that `mods` (one Scan's list) does not give it, as sentences for the player (empty:
+// nothing). Now: a new-character mod (romfs SLOTS\ folder) needs Slot Expansion installed and on.
+std::vector<std::string> Needs(const std::vector<Mod>& mods, const Mod& m);
+
 // ---- for menus: what this launch loaded (empty before the game opened its RomFS, or with mods off)
 std::vector<Mod> Loaded();
 // order.txt or the mods folder differ from what this launch loaded: the menu says "restart to apply".

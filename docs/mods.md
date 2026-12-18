@@ -5,6 +5,14 @@ The native port loads MUA3 mods made for the Switch version: mods that replace o
 
 ## Installing a mod
 
+The easiest way: drop the mod's download (`.zip`, `.7z`, `.rar`, or its folder) on the launcher's **MODS** page, or
+press **ADD MOD**. The launcher unpacks it into `mods\` under the name of the mod's own folder (a download
+`nova_10_9a80f.zip` holding `Nova\` and a `README.txt` becomes `mods\Nova`, with the README inside), so installing a
+newer version of the same mod replaces the old one (the old copy goes to the Recycle Bin). Restart the game if it
+is running.
+
+By hand:
+
 1. Open the `mods` folder next to `mua3.exe` (the game makes it on first start).
 2. Put the mod's folder in it, one folder per mod. The folder name is the mod's name. Any of these layouts works
    unchanged, so a mod made for an emulator or a modded Switch can be dropped in as it comes:
@@ -69,8 +77,9 @@ Mods that change the game's code ship an IPS patch of the game's main program: `
 come, and turn on and off with `order.txt` like any mod.
 
 - **The first start with a new set of code patches takes longer** (measured on the developer's PC: 84 s for three
-  patches together, 34 functions; 44 s for one camera patch, 8 functions; the next starts with the same set add
-  nothing). The port runs the game
+  patches together, 34 functions; 44 s for one camera patch, 8 functions; 103 s for Slot Expansion, Nova,
+  Third-Person Camera and No ISO Lock together, 189 functions; the next starts with the same set add nothing). The
+  port runs the game
   as native PC code built ahead of time, so the functions a patch changes are built again: the setup's recompiler
   reads the patched code and the C++ tools the setup used compile those functions (and only those) into a small
   "patch module", `mods\.exefs\<number>\module.dll`. Nothing is emulated. The game's own copy of each changed
@@ -85,12 +94,27 @@ come, and turn on and off with `order.txt` like any mod.
 - **The patch must be for this version** (the file name is the game's build id). A patch for another version is
   skipped with a line in the log. Patches over the port's own code changes (the frame-rate patch) are refused.
 - **`mods.log`** lists, per patch, the records written (code or data), the game functions they change, the module
-  used, and conflicts when two mods patch the same bytes (the one lower in `order.txt` wins). `mua3.log` also says
+  used, and conflicts when two mods patch the same bytes with different values (the one lower in `order.txt` wins).
+  Two mods writing the same bytes with the same values are no conflict: when one mod's whole patch is inside
+  another's (No ISO Lock is built into Slot Expansion), the log says the smaller one changes nothing more and can be
+  turned off. `mua3.log` also says
   how many patched functions are in use and whether any part of the patched code has no recompiled version (the game
   stops there with a log line, as for any code the port has no native version of).
 - The port's own changes to a function a patch also changes (camera speed and mouse look on the camera update, for a
   camera mod) wrap the patched version, so both work.
 - Text patches (`.pchtxt`), other files in `exefs\` (replacing the program itself) and cheats are not supported.
+
+## New characters (Slot Expansion)
+
+TheChrisYouKnow's **Slot Expansion** adds up to 20 new character slots (a second page on the hero select screen,
+ZL / ZR). New characters such as **Nova** are separate mods that each bring a `romfs\SLOTS\<number>\` folder; they
+only show up while Slot Expansion is installed and on. The launcher's MODS page and `mods.log` say "needs Slot
+Expansion" when a character mod is on without it.
+
+- Install Slot Expansion and the characters like any mod (drop the zips on the MODS page). Their order does not
+  matter: they change different files.
+- Back up `save\` first. Before removing a character (or Slot Expansion), take the new characters off your teams
+  and save, as their READMEs say.
 
 ## What cannot work
 

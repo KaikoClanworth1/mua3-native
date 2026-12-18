@@ -156,6 +156,7 @@ struct ModRow {
     bool counted = false;
     int files = 0, replaced = 0, added = 0, lost = 0;
     std::string lost_to; // the mods that win this mod's files
+    std::vector<std::string> needs; // what it needs from other mods (hle::mods::Needs), while it is on
     fs::path preview;
     ui::Texture tex;
     bool tex_tried = false;
@@ -349,8 +350,12 @@ void Analyze() {
         struct Count {
             int files = 0, replaced = 0, added = 0, lost = 0;
             std::vector<std::string> lost_to;
+            std::vector<std::string> needs;
         };
         std::vector<Count> out(mods.size());
+        for (size_t i = 0; i < mods.size(); i++)
+            if (mods[i].enabled)
+                out[i].needs = hle::mods::Needs(mods, mods[i]);
         std::map<std::string, size_t> owner; // file -> the mod that wins it (so far)
         for (size_t i = 0; i < mods.size(); i++) {
             if (mods[i].romfs.empty())
@@ -386,6 +391,7 @@ void Analyze() {
             r.lost_to.clear();
             for (auto& n : out[i].lost_to)
                 r.lost_to += (r.lost_to.empty() ? "" : ", ") + n;
+            r.needs = out[i].needs;
             r.counted = true;
         }
     });
@@ -491,7 +497,7 @@ std::string InstallMod(const fs::path& src, bool& ok) {
     std::string stem = src.filename().string();
     if (!fs::is_directory(src, ec))
         stem = src.stem().string();
-    const fs::path into = tmp / stem;
+    fs::path into = tmp / stem;
     fs::create_directories(into, ec);
     if (fs::is_directory(src, ec)) {
         fs::copy(src, into, fs::copy_options::recursive, ec);
@@ -520,25 +526,42 @@ std::string InstallMod(const fs::path& src, bool& ok) {
         fs::remove_all(tmp, ec);
         return "Not a mod: drop a .zip, .7z or .rar archive, or a mod's folder.";
     }
-    // An archive that holds one folder (Mod Name\...): that folder is the mod, not a wrapper around it. (Layout folders
-    // such as romfs, 010060700AC50000 or the game's own DATA, UI, ... are kept.)
+    // An archive that holds one folder (Mod Name\..., maybe with a README beside it): that folder is the mod, not a
+    // wrapper around it, and its name (the one the mod's author gave it, "Nova", "Slot Expansion") is the mod's name, so
+    // the next version of the same mod (nova_11_xxxx.zip) replaces it instead of loading beside it. Files beside it
+    // (README.txt, pictures) go into it. (Layout folders such as romfs, 010060700AC50000 or the game's own DATA, UI,
+    // ... are kept.)
     for (int depth = 0; depth < 2; depth++) {
-        std::vector<fs::path> entries;
+        std::vector<fs::path> dirs, files;
         for (auto& e : fs::directory_iterator(into, ec))
-            entries.push_back(e.path());
-        if (entries.size() != 1 || !fs::is_directory(entries[0], ec))
+            (e.is_directory() ? dirs : files).push_back(e.path());
+        if (dirs.size() != 1)
             break;
-        const std::string n = entries[0].filename().string(), l = Lower(n);
+        const bool docs_only = std::all_of(files.begin(), files.end(), [](const fs::path& f) {
+            static const char* const kDocs[] = {".txt", ".md", ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+                                                ".url", ".htm", ".html", ".rtf", ".nfo"};
+            const std::string e = Lower(f.extension().string());
+            return std::any_of(std::begin(kDocs), std::end(kDocs), [&](const char* d) { return e == d; });
+        });
+        if (!docs_only)
+            break;
+        const std::string n = dirs[0].filename().string(), l = Lower(n);
         const bool layout = l == "romfs" || l == "exefs" || l == "atmosphere" || l == "contents" || l == Lower(hle::mods::kTitleId) ||
                             std::none_of(n.begin(), n.end(), [](char c) { return std::islower(u8(c)); });
         if (layout)
             break;
-        const fs::path up = tmp / ("~" + stem);
-        fs::rename(entries[0], up, ec);
+        for (const fs::path& f : files)
+            if (!fs::exists(dirs[0] / f.filename(), ec))
+                fs::rename(f, dirs[0] / f.filename(), ec);
+        const fs::path up = tmp / ("~" + n);
+        fs::rename(dirs[0], up, ec);
         if (ec)
             break;
         fs::remove_all(into, ec);
+        into = tmp / n;
         fs::rename(up, into, ec);
+        if (ec)
+            break;
     }
     // which mods it holds: the game's own mod finder, on the extracted copy
     std::vector<hle::mods::Mod> found = hle::mods::Scan(false, tmp);
@@ -1098,15 +1121,17 @@ void ModsSection(ImDrawList* dl, const Layout& L) {
             if (r.counted && r.lost > 0 && r.mod.enabled)
                 warn = r.lost == r.files ? fmt::format(" · overridden by {}", r.lost_to)
                                          : fmt::format(" · {} of them overridden by {}", r.lost, r.lost_to);
+            if (r.counted && !r.needs.empty() && r.mod.enabled)
+                warn += " · needs Slot Expansion";
             if (!r.mod.unsupported.empty())
                 warn += std::string(" · ") + (r.mod.unsupported.size() == 1 ? "1 part" : fmt::format("{} parts", r.mod.unsupported.size())) +
                         " not supported here (cheats / other parts)";
             if (!warn.empty()) {
                 ImGui::PushClipRect(ImVec2(sx, a.y), ImVec2(b.x - right_w - U(110), b.y), true);
-                ldl->AddText(ImVec2(sx, sy), r.mod.unsupported.empty() ? col::yellow : col::amber, warn.c_str());
+                ldl->AddText(ImVec2(sx, sy), r.mod.unsupported.empty() && r.needs.empty() ? col::yellow : col::amber, warn.c_str());
                 ImGui::PopClipRect();
             }
-            if (!r.mod.unsupported.empty() || r.lost > 0) { // the full text on hover
+            if (!r.mod.unsupported.empty() || r.lost > 0 || (r.counted && !r.needs.empty())) { // the full text on hover
                 ImGui::SetCursorScreenPos(ImVec2(tx, sy));
                 ImGui::InvisibleButton("why", ImVec2(std::max(U(10), b.x - right_w - U(110) - tx), U(18)));
                 if (ImGui::IsItemHovered()) {
@@ -1118,6 +1143,9 @@ void ModsSection(ImDrawList* dl, const Layout& L) {
                                     r.lost_to.c_str());
                     for (auto& u : r.mod.unsupported)
                         ImGui::Text("Not supported: %s", u.c_str());
+                    if (r.counted && r.mod.enabled)
+                        for (auto& n : r.needs)
+                            ImGui::TextWrapped("Needs %s.", n.c_str());
                     ImGui::PopTextWrapPos();
                     ImGui::EndTooltip();
                 }

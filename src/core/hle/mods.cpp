@@ -358,6 +358,25 @@ void SetLoaded(std::vector<Mod> mods) {
     g_launch_set = true;
 }
 
+std::vector<std::string> Needs(const std::vector<Mod>& mods, const Mod& m) {
+    std::vector<std::string> out;
+    // New characters (Nova, Character Creator heroes) are a SLOTS\<n> folder, a folder the game does not have: only
+    // TheChrisYouKnow's Slot Expansion mod (its code patch) reads it. Without it they are never seen.
+    if (!m.romfs.empty() && !Child(m.romfs, "SLOTS").empty()) {
+        const bool self = Lower(m.name).find("slot expansion") != std::string::npos;
+        auto it = std::find_if(mods.begin(), mods.end(), [](const Mod& o) {
+            return Lower(o.name).find("slot expansion") != std::string::npos && !o.ips.empty();
+        });
+        if (!self && it == mods.end())
+            out.push_back("the Slot Expansion mod: this mod adds a new character (a SLOTS folder), which only shows "
+                          "up with Slot Expansion installed and on. Add it too");
+        else if (!self && !it->enabled)
+            out.push_back("the Slot Expansion mod, which is off: this mod adds a new character (a SLOTS folder), "
+                          "which only shows up with Slot Expansion on. Turn it on");
+    }
+    return out;
+}
+
 void WriteLog(const std::vector<Mod>& mods, const std::vector<std::string>& lines) {
     std::ofstream f(ModsDir() / kLogFile, std::ios::binary);
     if (!f)
@@ -375,6 +394,9 @@ void WriteLog(const std::vector<Mod>& mods, const std::vector<std::string>& line
         f << "\r\n";
         for (const std::string& u : m.unsupported)
             f << "      not supported: " << u << "\r\n";
+        if (m.enabled)
+            for (const std::string& n : Needs(mods, m))
+                f << "      needs: " << n << "\r\n";
     }
     f << "\r\n";
     std::vector<std::string> exefs;

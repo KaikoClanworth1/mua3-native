@@ -328,24 +328,51 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
         SetExefsResult({}, std::move(log));
         return;
     }
-    // overlaps between mods (the later one wins, as in RomFS)
+    // overlaps between mods (the later one wins, as in RomFS). Bytes two mods write with the same value are no conflict
+    // (a mod that has another one built in: Slot Expansion holds No ISO Lock's whole patch).
     {
-        std::map<u64, std::string> owner; // byte -> mod
+        struct Owner {
+            std::string mod;
+            u8 value;
+        };
+        std::map<u64, Owner> owner; // byte -> mod, value
         std::set<std::string> said;
+        std::map<std::string, std::pair<u64, u64>> same; // "A|B" -> bytes B writes as A did, bytes B writes in all
+        std::map<std::string, u64> total;
         for (const Item& it : items)
             for (const ips::Record& r : it.patch.records)
                 for (u64 a = r.offset; a < r.offset + r.bytes.size(); a++) {
-                    auto [o, fresh] = owner.try_emplace(a, it.mod);
-                    if (!fresh && o->second != it.mod) {
-                        const std::string k = o->second + "|" + it.mod;
+                    const u8 b = r.bytes[size_t(a - r.offset)];
+                    total[it.mod]++;
+                    auto [o, fresh] = owner.try_emplace(a, Owner{it.mod, b});
+                    if (fresh || o->second.mod == it.mod) {
+                        o->second.value = b;
+                        continue;
+                    }
+                    if (o->second.value == b) {
+                        same[o->second.mod + "|" + it.mod].first++;
+                    } else {
+                        const std::string k = o->second.mod + "|" + it.mod;
                         if (said.insert(k).second) {
                             log.push_back(fmt::format("conflict: {} and {} patch the same code (main+{:#x}): {} wins",
-                                                      o->second, it.mod, a, it.mod));
+                                                      o->second.mod, it.mod, a, it.mod));
                             LOG_WARN("Mods", "{}", log.back());
                         }
-                        o->second = it.mod;
                     }
+                    o->second = Owner{it.mod, b};
                 }
+        for (auto& [k, v] : same) {
+            const std::string a = k.substr(0, k.find('|')), b = k.substr(k.find('|') + 1);
+            const u64 n = v.first;
+            if (n == total[a] || n == total[b]) { // one holds the other's whole patch
+                const std::string& small = n == total[a] ? a : b;
+                log.push_back(fmt::format("{}: its code patch is already in {} (the same {} bytes): it changes nothing "
+                                          "more and can be turned off", small, small == a ? b : a, n));
+            } else {
+                log.push_back(fmt::format("{} and {} both make {} byte(s) of the same change: no conflict", a, b, n));
+            }
+            LOG_INFO("Mods", "{}", log.back());
+        }
     }
     // code patches need the patch module of exactly this set of patches
     bool any_code = false;
