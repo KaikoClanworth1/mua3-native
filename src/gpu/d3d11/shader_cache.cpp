@@ -17,6 +17,7 @@
 #include "gpu/shader/known_programs.h"
 #include "gpu/shader/maxwell_isa.h"
 #include "loader/formats.h"
+#include "platform/gpu_pick.h"
 
 #include <cctype>
 #include <cstdlib>
@@ -2539,6 +2540,12 @@ void ShaderCache::StartDriverRewarm() {
         LOG_INFO("Shader", "graphics driver {}: {} shaders recorded as prepared (driver.txt)", version, blobs.size());
         return;
     }
+    // Intel's Windows driver holds the device while it compiles, minutes for some shaders, and can crash on them: the
+    // game stood still behind this hand-over. There each shader is compiled when it is first drawn instead.
+    if (version.rfind("8086 ", 0) == 0 && !UnderWine()) {
+        LOG_INFO("Shader", "graphics driver {}: Intel, {} shaders left until they are drawn", version, blobs.size());
+        return;
+    }
     std::sort(blobs.begin(), blobs.end(), [](const WarmBlob& a, const WarmBlob& b) { return a.offset < b.offset; });
     LOG_INFO("Shader", "graphics driver {}: handing it {} shaders it has not had ({} it has), until the first level "
              "loads", version, blobs.size(), warmed.size());
@@ -3806,8 +3813,12 @@ int BuildShadersAhead(const fs::path& game_dir) {
     // 4. translate and compile all of it into the pack
     ComPtr<ID3D11Device> dev;
     D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
-    const bool hardware = SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1,
-                                                      D3D11_SDK_VERSION, &dev, nullptr, nullptr));
+    const auto card = platform::PickAdapter(); // (the card the game will run on)
+    const bool hardware =
+        (card && SUCCEEDED(D3D11CreateDevice(card.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, &fl, 1, D3D11_SDK_VERSION,
+                                             &dev, nullptr, nullptr))) ||
+        SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1, D3D11_SDK_VERSION, &dev,
+                                    nullptr, nullptr));
     if (!hardware && FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl, 1, D3D11_SDK_VERSION,
                                               &dev, nullptr, nullptr))) {
         say("could not create a Direct3D 11 device");
@@ -3881,8 +3892,9 @@ int BenchShaders(unsigned build_workers) {
     };
     ComPtr<ID3D11Device> dev;
     D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
-    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1, D3D11_SDK_VERSION, &dev,
-                                 nullptr, nullptr))) {
+    const auto card = platform::PickAdapter();
+    if (FAILED(D3D11CreateDevice(card.Get(), platform::DriverTypeFor(card.Get()), nullptr, 0, &fl, 1, D3D11_SDK_VERSION,
+                                 &dev, nullptr, nullptr))) {
         say("could not create a Direct3D 11 device");
         return 1;
     }

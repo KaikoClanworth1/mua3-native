@@ -14,6 +14,7 @@
 #include <imgui_impl_sdl3.h>
 
 #include "platform/bug_capture.h"
+#include "platform/gpu_pick.h"
 #include "platform/platform.h"
 
 #pragma comment(lib, "d3d11.lib")
@@ -120,8 +121,15 @@ bool Display::CreateDevice() {
     UINT dflags = 0;
     if (std::getenv("MUA3_D3D_DEBUG"))
         dflags |= D3D11_CREATE_DEVICE_DEBUG;
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, dflags, levels, 2,
+    // The high-performance card on a PC with two (gpu_pick.h); Windows' default should that one fail.
+    const auto card = PickAdapter();
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(card.Get(), DriverTypeFor(card.Get()), nullptr, dflags, levels, 2,
                                                D3D11_SDK_VERSION, &sd, &swapchain_, &device_, nullptr, &ctx_);
+    if (FAILED(hr) && card) {
+        LOG_WARN("Display", "no device on the high-performance graphics card ({:#x}): using the default one", u32(hr));
+        hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, dflags, levels, 2,
+                                           D3D11_SDK_VERSION, &sd, &swapchain_, &device_, nullptr, &ctx_);
+    }
     if (FAILED(hr) && (dflags & D3D11_CREATE_DEVICE_DEBUG))
         hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2,
                                            D3D11_SDK_VERSION, &sd, &swapchain_, &device_, nullptr, &ctx_);
