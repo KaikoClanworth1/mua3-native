@@ -63,6 +63,11 @@ constexpr u64 kShopOrNotice = 0x6e57c0;      // (a, b): the eShop, or a notice i
 // return addresses: the title menu's "Nintendo eShop" item calls StartShop (or, without a usable account,
 // ShopOrNotice); a 0 result leaves the menu as it is
 constexpr u64 kTitleShopRet = 0x720f38, kTitleNoticeRet = 0x721000;
+// the same item, with the same label, of the title menu's three sister classes (main menus of other game modes; a
+// player got there after INFINITY), which share main+0x726130 (this, action) for it
+constexpr u64 kModeShopRet = 0x7263cc, kModeNoticeRet = 0x726544;
+constexpr u64 kModeExecute = 0x7260d0; // vfunc +0x4a8 (this, slot) of the first of them
+constexpr u32 kModeShop = 9, kTitleShop = 10; // the item's slot there / in the title menu
 constexpr u64 kQuitCallback = 0x6e2c30;      // dialog callback (button): 0 = OKAY
 constexpr u64 kShowDialog = 0x628940;        // (dialog manager, const params[0x60], owner)
 constexpr u64 kGetString = 0x1d6290;         // (string table, label hash) -> const char16_t*
@@ -309,16 +314,16 @@ void QuitCallback(State& s) {
     Return(s, 0);
 }
 
-// The title menu's "Nintendo eShop" item (no use on a PC) is QUIT GAME: it asks to quit to the desktop. Other
-// callers get the game's own function.
+// The title menu's "Nintendo eShop" item (no use on a PC) is QUIT GAME, there and in the menus of the other modes: it
+// asks to quit to the desktop. Other callers get the game's own function (the shop applet, closed at once: am.cpp).
 void StartShop(State& s) {
-    if (s.x[30] != g_main + kTitleShopRet)
+    if (s.x[30] != g_main + kTitleShopRet && s.x[30] != g_main + kModeShopRet)
         return Original(s, kHShop);
     ShowQuitDialog(s, 0);
     Return(s, 0);
 }
 void ShopOrNotice(State& s) {
-    if (s.x[30] != g_main + kTitleNoticeRet)
+    if (s.x[30] != g_main + kTitleNoticeRet && s.x[30] != g_main + kModeNoticeRet)
         return Original(s, kHNotice);
     ShowQuitDialog(s, 0);
     Return(s, 0);
@@ -429,6 +434,13 @@ void TitleAppearance(State& s) {
 }
 // Execute(this, slot): GRAPHICS opens the OPTIONS screen as the GRAPHICS page.
 void TitleExecute(State& s) {
+    // MUA3_TEST_MODE_QUIT=1 (test aid): the title's QUIT GAME through the sister classes' code
+    static const bool mode_quit = [] { const char* e = std::getenv("MUA3_TEST_MODE_QUIT"); return e && e[0] == '1'; }();
+    if (mode_quit && u32(s.x[1]) == kTitleShop) {
+        LOG_INFO("Menu", "test: QUIT GAME through main+{:#x}", kModeExecute);
+        Call(s, g_main + kModeExecute, {s.x[0], kModeShop});
+        return Return(s, 0);
+    }
     if (TitleBorrowed(s.x[0]) != u32(s.x[1]))
         return Original(s, kHTExecute);
     LOG_INFO("Menu", "GRAPHICS chosen in the title menu");
@@ -595,6 +607,7 @@ void Install(core::Memory& mem, kernel::Kernel& kernel, u64 main_base) {
         {kTexOn, 14},               {kStartShop, 0xf81e0ff3},   {kShopOrNotice, 0xd101c3ff},
         {kTitleRefresh, 0xd10203ff}, {kTitleState, 0xa9bc5ff8}, {kTitleAppearance, 0xfc1c0fe8},
         {kTitleIsSystem, 0x51002c28}, {kTitleExecute, 0xd10243ff}, {kTitleUpdate, 0xd102c3ff},
+        {kModeShopRet - 4, 0x94046922}, {kModeNoticeRet - 4, 0x97fefca0},
         {kTitleTexOff + 4 * kTitleOptions, 36}, {kTitleSysCursor, 42}, {kTitleSysText, 63},
     };
     for (auto [off, word] : kExpect)

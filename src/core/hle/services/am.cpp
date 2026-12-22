@@ -320,6 +320,8 @@ private:
         } else if (id_ == 0x11) { // Software keyboard: cancelled
             std::vector<u8> res(0x7D8);
             out_.push_back(std::move(res));
+        } else if (id_ == 0x14) { // eShop: closed by the player (nn::ec aborts the game when there is no result)
+            out_.push_back(std::vector<u8>(0x1010)); // exit reason, last URL [0x1000], its length
         }
         completed_ = true;
         kernel::K().SignalEvent(*pop_event_);

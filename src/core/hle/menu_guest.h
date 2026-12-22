@@ -35,13 +35,14 @@ inline u64 GuestCall(recomp::State& s, u64 pc, std::initializer_list<u64> args,
         if (s.pc == at)
             break;
     }
-    const bool done = s.pc == kHostReturn;
+    const u64 stop = s.pc;
+    const bool done = stop == kHostReturn;
     const u64 r = s.x[0];
     const u64 icount = s.icount;
     std::memcpy(&s, &saved, sizeof(recomp::State));
     s.icount = icount;
     if (!done)
-        LOG_ERROR("Menu", "guest call to {} did not return (stopped at {:#x})", core::Sys().Symbolize(pc), saved.pc);
+        LOG_ERROR("Menu", "guest call to {} did not return (stopped at {:#x})", core::Sys().Symbolize(pc), stop);
     return r;
 }
 

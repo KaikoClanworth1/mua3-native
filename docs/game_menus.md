@@ -148,6 +148,9 @@ new option:
   worker thread) from main+0x720f34, or, without a usable account, main+0x6e57c0 (eShop or a notice) from
   main+0x720ffc. Both get direct overrides that, for those return addresses only, open the quit dialog (owner 0)
   and return 0 (the menu stays as it is); every other caller runs the game's function.
+  Three sister classes (vtables main+0x210f3a0, +0x210f8f0, +0x210fe40: main menus of other game modes) have the
+  same item and label; their shared code (main+0x726130) calls the two from main+0x7263c8 and main+0x726540, which
+  are redirected as well. A shop opened from anywhere else reports that the player closed it.
 - **Label**: the new label is drawn at start-up with Windows fonts in the game's lettering style (menu_label.cpp:
   heavy italic capitals, slanted a little further, soft drop shadow; white, or the yellow gradient for `_on`;
   CJK labels use Yu Gothic / Malgun Gothic / JhengHei / YaHei) and BC3-encoded. RomFS reads of the nine packs are
