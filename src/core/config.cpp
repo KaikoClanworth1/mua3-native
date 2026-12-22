@@ -1,4 +1,5 @@
 #include "core/config.h"
+#include "core/hle/hud.h"
 
 #include <fstream>
 #include <algorithm>
@@ -33,8 +34,8 @@ bool Config::Load(const fs::path& ini) {
             continue;
         if (section == "keys") // [keys]: as they are (hle::keybinds reads them)
             keys[Trim(line.substr(0, eq))] = Trim(line.substr(eq + 1));
-        else // keys are flat, except [mods] (mods.enabled)
-            kv[(section == "mods" ? "mods." : "") + Trim(line.substr(0, eq))] = Trim(line.substr(eq + 1));
+        else // keys are flat, except [mods] (mods.enabled) and [hud] (hud.minimap)
+            kv[(section == "mods" ? "mods." : section == "hud" ? "hud." : "") + Trim(line.substr(0, eq))] = Trim(line.substr(eq + 1));
     }
     auto get_i = [&](const char* k, int& v) {
         if (kv.count(k))
@@ -108,6 +109,12 @@ bool Config::Load(const fs::path& ini) {
     get_i("gmem_narrow", gmem_narrow);
     gmem_narrow = std::clamp(gmem_narrow, -1, 1);
     get_b("mods.enabled", mods_enabled);
+    hud_off = 0;
+    for (u32 p = 0; p < hle::hud::kPartCount; p++) {
+        bool on = true;
+        get_b(("hud." + std::string(hle::hud::kPartKeys[p])).c_str(), on);
+        hud_off |= on ? 0 : 1u << p;
+    }
     return true;
 }
 
@@ -128,6 +135,9 @@ bool Config::Save(const fs::path& ini) const {
       << "\n[audio]\naudio_backend=" << int(audio) << "\nvolume=" << volume << "\nmute=" << mute << "\n[input]\ninput_backend="
       << int(input) << "\ncamera_speed=" << camera_speed << "\nbutton_layout=" << button_layout << "\nleft_deadzone=" << left_deadzone << "\nright_deadzone=" << right_deadzone << "\nmouse_camera=" << mouse_camera << "\nmouse_sensitivity=" << mouse_sensitivity << "\nkeyboard_own_player=" << keyboard_own_player << "\n[system]\ndocked=" << docked << "\nlanguage=" << language << "\nlog_level=" << log_level
       << "\n[mods]\nenabled=" << mods_enabled << "\n";
+    f << "[hud]\n";
+    for (u32 p = 0; p < hle::hud::kPartCount; p++)
+        f << hle::hud::kPartKeys[p] << "=" << !(hud_off >> p & 1) << "\n";
     if (!keys.empty()) {
         f << "[keys]\n";
         for (const auto& [k, v] : keys)

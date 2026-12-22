@@ -73,6 +73,8 @@ struct Config {
     bool mods_enabled = true;  // [mods] enabled: master switch for the mods folder (core/hle/mods.h, docs/mods.md)
     // [keys]: keyboard / mouse bindings that differ from the defaults, action -> "KEY[, MOUSE BUTTON]" (hle::keybinds)
     std::map<std::string, std::string> keys;
+    // [hud]: parts of the in-play display left out of the picture (read live): bits of hle::hud::Part
+    u32 hud_off = 0;
     // Not stored: set while --chapter plays from its own save folder; Save() writes this as save_dir instead.
     fs::path user_save_dir;
 

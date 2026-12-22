@@ -289,17 +289,22 @@ The title screen's SYSTEM submenu (SAVE, LOAD, OPTIONS, TIPS, GALLERY; title men
   read back, or taken as the arrow's wrapped step when the game stores it later; then the other row is set and drawn
   with ShowValue main+0x7c8970, a hook on which is not reached from the game's direct calls; A and Y run the same
   check). The cursor skips the greyed row.
-- **PC SETTINGS**: FPS LIMIT and SHOW FPS (live; here because a page holds 8 rows), MASTER VOLUME (0-100%, live, on
+- **PC SETTINGS**: FPS LIMIT (live; here because a page holds 8 rows), HUD (a button row, below), MASTER VOLUME (0-100%, live, on
   top of the SOUND tab's volumes), MUTE (live, mua3.ini `mute`), AUDIO OUTPUT (XAudio2 / SDL / off, after a restart),
   SHADER COMPILING (AUTO / ON DEMAND / BACKGROUND, `[video] shader_compile` 0 / 1 / 2, the shader cache's field,
   read at launch: AUTO is ON DEMAND under Wine / Proton or on 8 logical CPUs or fewer, BACKGROUND otherwise; ON DEMAND has no
   prewarm and no compile threads, only what a draw waits on; the log line `shader compiling: …` names the active mode,
-  wired in dfc3b27), and two button rows that open their own page in the same slot: **CONTROLS** and **MODS**. No language row: the
+  wired in dfc3b27), and two more button rows that open their own page in the same slot: **CONTROLS** and **MODS**. No language row: the
   INTERFACE tab's LANGUAGE SELECTION is the game's own. Hidden test instances apply volume changes to the ini only
   (they stay muted).
-- **Sub pages** (CONTROLS, MODS): A on the row shows the page in tab 2's slot, tab 2's header named after it (GetString
+- **HUD** (from PC SETTINGS): SHOW FPS, then MINIMAP, BOSS HEALTH BARS, ENEMY HEALTH BARS, TEAM PANEL, CHARACTER RINGS and
+  CO-OP OUTLINES, all live, saved in `mua3.ini` under `[hud]` (1 shown, 0 hidden; also in the older `MUA3Launcher`'s
+  settings). Only the drawing is left out (`src/core/hle/hud.cpp`). White outlines stay with CO-OP OUTLINES off (the
+  game's highlights; its own PLAYER-CHARACTER CONTOUR LINES is about single player), and CHARACTER RINGS matches
+  the ring + arrow pair by its shape, so other ground decals stay. Damage numbers and ability icons have the game's own rows in OPTIONS > INTERFACE.
+- **Sub pages** (HUD, CONTROLS, MODS): A on the row shows the page in tab 2's slot, tab 2's header named after it (GetString
   hook) and tab 3's hidden; B goes back to PC SETTINGS with the cursor on the top row, as after a tab switch. L / R do
-  nothing on CONTROLS and turn the MODS pages. A page laid out again with the cursor elsewhere (MODS: picking up and
+  nothing on HUD and CONTROLS and turn the MODS pages. A page laid out again with the cursor elsewhere (MODS: picking up and
   moving a mod) sets only the cursor's index (its vfunc +0x60, main+0x6bad00): the row highlight and info line stay
   on row 0 (kCursorShow main+0x7cc0d0 called from a hook crashes in the row layout, main+0x7cd420; vfunc +0x1d8 does
   not move them).

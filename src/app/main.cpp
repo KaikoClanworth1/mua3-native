@@ -24,6 +24,7 @@
 #include "core/system.h"
 #include "core/hle/audio_output.h"
 #include "core/hle/camera_speed.h"
+#include "core/hle/hud.h"
 #include "core/hle/hid.h"
 #include "core/hle/keybinds.h"
 #include "core/hle/menu_graphics.h"
@@ -84,6 +85,8 @@ void ApplyGameSettings(const core::Config& n, core::Config& cfg, platform::Displ
     input.SetMouseCamera(n.mouse_camera, n.mouse_sensitivity);
     cfg.mouse_camera = n.mouse_camera;
     cfg.mouse_sensitivity = n.mouse_sensitivity;
+    hle::hud::Set(n.hud_off);
+    cfg.hud_off = n.hud_off;
     LOG_INFO("Main", "settings from the game: {} {}x{}, fps limit {}, show fps {}", n.fullscreen ? "fullscreen" : "window",
              n.width, n.height, n.fps_limit, n.show_fps);
     if (keep_window)

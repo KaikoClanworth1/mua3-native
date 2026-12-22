@@ -35,6 +35,7 @@
 #include <tuple>
 #include <vector>
 
+#include "core/hle/hud.h"
 #include "core/hle/keybinds.h"
 #include "core/hle/menu_guest.h"
 #include "core/hle/mods.h"
@@ -98,11 +99,13 @@ constexpr int kRates[] = {30, 60, 72, 90, 120, 144, 165, 240}; // as the launche
 constexpr int kLimits[] = {0, 30, 60, 72, 90, 120, 144, 165, 240};
 
 constexpr u32 kMaxRows = 8; // tab 2's row-type table has room for 8 (the next table is tab 0's)
-// A page shows at most 8 rows (FillRows lays out 8 and does not scroll), so FPS LIMIT and SHOW FPS live on PC SETTINGS.
+// A page shows at most 8 rows (FillRows lays out 8 and does not scroll), so FPS LIMIT lives on PC SETTINGS.
 enum GraphicsRows {
     kRowMode, kRowResolution, kRowScale, kRowUpscaler, kRowSharpness, kRowAa, kRowRate, kRowVsync, kGraphicsRows
 };
-enum PcRows { kRowLimit, kRowShowFps, kRowVolume, kRowMute, kRowAudio, kRowShaders, kRowControls, kRowMods, kPcRows };
+enum PcRows { kRowLimit, kRowHud, kRowVolume, kRowMute, kRowAudio, kRowShaders, kRowControls, kRowMods, kPcRows };
+// HUD (opened from PC SETTINGS' HUD row): SHOW FPS, then hle::hud's parts in their order
+enum HudRows { kRowShowFps, kRowHudParts, kHudRows = kRowHudParts + hle::hud::kPartCount };
 // CONTROLS (opened from PC SETTINGS' CONTROLS row); room for more rows (stick deadzones, #17)
 enum ControlsRows {
     kRowController, kRowButtons, kRowCamera, kRowLeftDead, kRowRightDead, kRowKeys, kRowMouseCam, kRowMouseSens,
@@ -119,7 +122,7 @@ std::vector<int> g_kinds{core::kUpscalerFsr1}; // the upscalers the row shows (S
 int UpscalerOf(u8 v) { return v >= 1 && v <= kQualities * g_kinds.size() ? g_kinds[(v - 1) / kQualities] : 0; }
 // FSR SHARPNESS applies to the FSR upscalers
 bool Sharpened(int upscaler) { return upscaler == core::kUpscalerFsr1 || upscaler == core::kUpscalerFsr3; }
-static_assert(kGraphicsRows <= kMaxRows && kPcRows <= kMaxRows && kControlsRows <= kMaxRows);
+static_assert(kGraphicsRows <= kMaxRows && kPcRows <= kMaxRows && kControlsRows <= kMaxRows && kHudRows <= kMaxRows);
 constexpr int kMouseSens[] = {25, 50, 75, 100, 125, 150, 175, 200, 250, 300, 400, 500};
 constexpr int kCameraSpeeds[] = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200};
 const char16_t* const kControllerNames[] = {u"AUTO", u"SDL ONLY"};
@@ -150,10 +153,11 @@ struct Page {
     void (*to)(const core::Config&, u8* v) = nullptr;
     void (*from)(core::Config&, bool running, const u8* v) = nullptr;
 };
-Page g_pages[5];
+Page g_pages[6];
 constexpr int kPageMods = 2;     // MODS, opened from PC SETTINGS' MODS row
 constexpr int kPageControls = 3; // CONTROLS, opened from PC SETTINGS' CONTROLS row
 constexpr int kPageKeys = 4;     // KEY BINDINGS, opened from CONTROLS' KEY BINDINGS row
+constexpr int kPageHud = 5;      // HUD, opened from PC SETTINGS' HUD row
 int g_cur = 0; // the page shown
 bool SubPage() { return g_cur >= kPageMods; } // a page opened from a PC SETTINGS row: one header, B goes back
 Page& Cur() { return g_pages[g_cur]; }
@@ -272,6 +276,8 @@ void ShowUpscalers() {
 }
 void FromGraphics(core::Config& c, bool running, const u8* v);
 void ToPc(const core::Config& c, u8* v);
+void ToHud(const core::Config& c, u8* v);
+void FromHud(core::Config& c, bool running, const u8* v);
 void FromPc(core::Config& c, bool running, const u8* v);
 void ToMods(const core::Config& c, u8* v);
 void FromMods(core::Config& c, bool running, const u8* v);
@@ -345,8 +351,8 @@ void BuildPages() {
     g_custom_limit = Text(u"", 8);
     limits.push_back(g_custom_limit);
     add(Text(u"FPS LIMIT"), Text(u"Caps how fast frames are shown. OFF = no cap."), kArrows, limits);
-    add(Text(u"SHOW FPS"), Text(u"Shows the frame rate in the corner of the screen."), kTwoChoices,
-        {kStrOn, kStrOff});
+    const u32 open = Text(u"OPEN");
+    add(Text(u"HUD"), Text(u"Hide parts of the screen display for a cleaner picture, and the FPS counter."), kButton, {open});
     std::vector<u32> volumes;
     for (int v = 0; v <= 100; v += 10)
         volumes.push_back(Text(U16(fmt::format("{}%", v))));
@@ -364,11 +370,26 @@ void BuildPages() {
     g_shader_info = Text(kShaderInfo, kInfoRoom);
     add(Text(u"SHADER COMPILING"), g_shader_info, kArrows,
         {Text(kShaderNames[0]), Text(kShaderNames[1]), Text(kShaderNames[2])});
-    const u32 open = Text(u"OPEN");
     add(Text(u"CONTROLS"), Text(u"Controller, buttons, camera speed, deadzones, key bindings and the mouse camera."),
         kButton, {open});
     add(Text(u"MODS"), Text(u"Turn mods on or off and set their load order. Mods apply after a restart."), kButton,
         {open});
+    Finish(*page);
+    // HUD
+    page = &g_pages[kPageHud];
+    page->title = Text(u"HUD");
+    page->to = ToHud;
+    page->from = FromHud;
+    add(Text(u"SHOW FPS"), Text(u"Shows the frame rate in the corner of the screen."), kTwoChoices,
+        {kStrOn, kStrOff});
+    for (auto [label, info] : std::initializer_list<std::pair<const char16_t*, const char16_t*>>{
+             {u"MINIMAP", u"The map in the corner of the screen."},
+             {u"BOSS HEALTH BARS", u"The health and stun bars of bosses."},
+             {u"ENEMY HEALTH BARS", u"The bars over enemies' heads."},
+             {u"TEAM PANEL", u"Your heroes' portraits, health and energy."},
+             {u"CHARACTER RINGS", u"The rings on the ground under your heroes."},
+             {u"CO-OP OUTLINES", u"The coloured outline around each player's hero in co-op."}})
+        add(Text(label), Text(info), kTwoChoices, {kStrOn, kStrOff});
     Finish(*page);
     // CONTROLS
     page = &g_pages[kPageControls];
@@ -485,12 +506,16 @@ void ToGraphics(const core::Config& c, u8* v) {
 void ToPc(const core::Config& c, u8* v) {
     PutString(g_custom_limit, U16(std::to_string(c.fps_limit)), 8);
     v[kRowLimit] = u8(IndexOf(kLimits, c.fps_limit, int(std::size(kLimits))));
-    v[kRowShowFps] = c.show_fps ? 0 : 1;
     PutString(g_custom_volume, U16(fmt::format("{}%", c.volume)), 8);
     v[kRowVolume] = u8(c.volume % 10 == 0 ? std::clamp(c.volume, 0, 100) / 10 : 11);
     v[kRowMute] = c.mute ? 0 : 1;
     v[kRowAudio] = u8(std::clamp(int(c.audio), 0, 2));
     v[kRowShaders] = u8(std::clamp(int(c.shader_compile), 0, 2));
+}
+void ToHud(const core::Config& c, u8* v) {
+    v[kRowShowFps] = c.show_fps ? 0 : 1;
+    for (u32 p = 0; p < hle::hud::kPartCount; p++)
+        v[kRowHudParts + p] = c.hud_off >> p & 1;
 }
 void ToControls(const core::Config& c, u8* v) {
     v[kRowMouseCam] = u8(c.mouse_camera == 0 ? 2 : c.mouse_camera == 2 ? 1 : 0);
@@ -532,7 +557,6 @@ void FromGraphics(core::Config& c, bool running, const u8* v) {
 void FromPc(core::Config& c, bool running, const u8* v) {
     if (v[kRowLimit] < std::size(kLimits))
         c.fps_limit = kLimits[v[kRowLimit]];
-    c.show_fps = v[kRowShowFps] == 0;
     if (v[kRowVolume] <= 10)
         c.volume = v[kRowVolume] * 10;
     c.mute = v[kRowMute] == 0;
@@ -540,6 +564,12 @@ void FromPc(core::Config& c, bool running, const u8* v) {
         return;
     c.audio = core::AudioBackend(std::min<int>(v[kRowAudio], 2));
     c.shader_compile = u8(std::min<int>(v[kRowShaders], 2)); // (read at launch)
+}
+void FromHud(core::Config& c, bool, const u8* v) { // all live
+    c.show_fps = v[kRowShowFps] == 0;
+    c.hud_off = 0;
+    for (u32 p = 0; p < hle::hud::kPartCount; p++)
+        c.hud_off |= v[kRowHudParts + p] ? 1u << p : 0;
 }
 void FromControls(core::Config& c, bool running, const u8* v) {
     c.button_layout = std::min<int>(v[kRowButtons], 1); // live
@@ -1053,7 +1083,7 @@ void EnterSub(State& s, u64 opt, int sub) {
     if (sub == kPageMods)
         LOG_INFO("Menu", "MODS page shown ({} mods)", g_mods.size());
     else
-        LOG_INFO("Menu", "{} page shown", sub == kPageKeys ? "KEY BINDINGS" : "CONTROLS");
+        LOG_INFO("Menu", "{} page shown", sub == kPageKeys ? "KEY BINDINGS" : sub == kPageHud ? "HUD" : "CONTROLS");
 }
 // B on MODS or CONTROLS: back to PC SETTINGS; on KEY BINDINGS: back to CONTROLS.
 void LeaveSub(State& s, u64 opt) {
@@ -1089,7 +1119,7 @@ void LeaveSub(State& s, u64 opt) {
     GuestCall(s, g_main + kTabNames, {opt});
     Layout(s, opt, -1); // (the cursor on the top row, highlight and all, as after a tab switch)
     PlaySound(s, kSoundBack);
-    LOG_INFO("Menu", "{} page closed, back to PC SETTINGS", sub == kPageMods ? "MODS" : "CONTROLS");
+    LOG_INFO("Menu", "{} page closed, back to PC SETTINGS", sub == kPageMods ? "MODS" : sub == kPageHud ? "HUD" : "CONTROLS");
 }
 // L / R on MODS: the previous / next 7 mods.
 void ModsPage(State& s, u64 opt, int dir) {
@@ -1223,8 +1253,8 @@ void Decide(State& s) {
         return GuestReturn(s, 0);
     }
     if (R32(opt + kObjState) == kStateIdle) {
-        if (g_cur == 1 && (row == kRowMods || row == kRowControls)) {
-            EnterSub(s, opt, row == kRowMods ? kPageMods : kPageControls);
+        if (g_cur == 1 && (row == kRowMods || row == kRowControls || row == kRowHud)) {
+            EnterSub(s, opt, row == kRowMods ? kPageMods : row == kRowHud ? kPageHud : kPageControls);
             return GuestReturn(s, 0);
         }
         if (g_cur == kPageControls && row == kRowKeys) {

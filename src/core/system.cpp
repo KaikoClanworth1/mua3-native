@@ -10,6 +10,7 @@
 #include "core/hle/camera_shake.h"
 #include "core/hle/menu_repeat.h"
 #include "core/hle/camera_speed.h"
+#include "core/hle/hud.h"
 #include "core/hle/menu_mods.h"
 #include "core/hle/coop_menu.h"
 #include "core/hle/mods_exefs.h"
@@ -187,6 +188,7 @@ bool System::Load(std::string& error) {
             hle::camera::Install(*memory_, *kernel_, mod.base, cfg_);
             hle::menu::repeat::Install(*memory_, *kernel_, mod.base, cfg_);
             hle::camera_speed::Install(*memory_, *kernel_, mod.base, cfg_.camera_speed);
+            hle::hud::Install(*memory_, *kernel_, mod.base, cfg_.hud_off);
         }
     hle::trace::Install(*kernel_, modules_);
 

@@ -81,6 +81,14 @@ public:
     void ClearColor(u32 rt, const float color[4]) override;
     void ClearDepthStencil(bool depth, bool stencil, float depth_value, u8 stencil_value) override;
     void Draw() override;
+    // HUD option "character rings" off
+    struct RingTable {
+        ComPtr<ID3D11Buffer> buf;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        u64 frame = 0;
+    };
+    std::unordered_map<u64, RingTable> ring_tables_;
+    ID3D11ShaderResourceView* DecalsWithoutRings(u64 addr, ID3D11ShaderResourceView* table);
     void Dispatch(const ComputeLaunch& l) override;
     // Internal resolution multiplier for screen-sized render targets (1 = native).
     // The render scale for screen-sized targets, in thirds (3 = 1x, 4 = 4/3: native 1440p from 1080p targets, 6 = 2x);

@@ -21,6 +21,7 @@
 #include <dxgi1_4.h>
 #include <d3dcompiler.h>
 
+#include "core/hle/hud.h"
 #include "core/memory.h"
 #include "core/system.h"
 #include "core/upscalers.h"
@@ -3064,6 +3065,37 @@ void D3D11Renderer::EmulateCullingGs() {
     g.WriteGpu(counter_va, &counter, 4);
 }
 
+// A copy of the decal table at `addr` with the characters' rings transparent (once a frame each: the game fills two or
+// three in turn). The table itself stays as the game wrote it.
+ID3D11ShaderResourceView* D3D11Renderer::DecalsWithoutRings(u64 addr, ID3D11ShaderResourceView* table) {
+    RingTable& r = ring_tables_[addr];
+    if (r.srv && r.frame == frame_counter_)
+        return r.srv.Get();
+    constexpr u32 kFloats = hle::hud::kDecals * hle::hud::kDecalRows * 4;
+    static std::vector<float> data(kFloats);
+    G().ReadGpuPartial(addr, data.data(), kFloats * 4);
+    if (hle::hud::HideRings(data.data()) == 0)
+        return table;
+    if (!r.srv) {
+        if (ring_tables_.size() > 16) { // (tables of earlier stages)
+            ring_tables_.clear();
+            return DecalsWithoutRings(addr, table);
+        }
+        D3D11_BUFFER_DESC bd{kFloats * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0, 0};
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        sd.Buffer.NumElements = kFloats / 4;
+        if (FAILED(dev_->CreateBuffer(&bd, nullptr, &r.buf)) || FAILED(dev_->CreateShaderResourceView(r.buf.Get(), &sd, &r.srv))) {
+            r = {};
+            return table;
+        }
+    }
+    ctx_->UpdateSubresource(r.buf.Get(), 0, nullptr, data.data(), 0, 0);
+    r.frame = frame_counter_;
+    return r.srv.Get();
+}
+
 void D3D11Renderer::Draw() {
     std::lock_guard ctx_lock(ContextMutex());
     const CpuSpan cpu_span(0);
@@ -3296,6 +3328,13 @@ void D3D11Renderer::Draw() {
             vs = vvs, ps = vps;
             vel = true;
         }
+    }
+    if (ps_base && ps_base->hash == hle::hud::kOutlinePs && hle::hud::Off(hle::hud::kOutlines)) {
+        // c3[0] is the colour: the player's in co-op, white for the game's highlights (those stay)
+        float c[3] = {1, 1, 1};
+        G().ReadGpu(m.cb[4][3].address, c, sizeof(c));
+        if (c[0] != c[1] || c[1] != c[2])
+            return;
     }
     // Debug: MUA3_SKIP_PS=<hash>,<hash>... drops every draw using one of those pixel shaders.
     static const std::string skip_ps = [] {
@@ -4184,6 +4223,10 @@ void D3D11Renderer::Draw() {
             u32 swz = 0xB1A;
             const u64 tg0 = g_prof_timing ? ProfNow() : 0;
             srvs[t.slot] = textures_->Get(tic, t, swz);
+            // (option: no character rings) the lighting pass's unlit ground decals, without them
+            if (!is_vs && hle::hud::Off(hle::hud::kRings) && tic.IsBuffer() && tic.Format() == 1 &&
+                tic.Width() == hle::hud::kDecals * hle::hud::kDecalRows)
+                srvs[t.slot] = DecalsWithoutRings(tic.Address(), srvs[t.slot]);
             if (g_prof_timing)
                 g_prof_tex_get_ns += ProfNow() - tg0;
             if (g_profile)

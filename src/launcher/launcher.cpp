@@ -13,6 +13,7 @@
 #include <imgui.h>
 
 #include "core/config.h"
+#include "core/hle/hud.h"
 #include "common/crash.h"
 #include "launcher/game_builder.h"
 #include "launcher/report.h"
@@ -964,6 +965,17 @@ void SettingsTab(LauncherState& st) {
     if (ImGui::CollapsingHeader("Display", ImGuiTreeNodeFlags_DefaultOpen)) {
         DisplaySettings(st);
         FrameRateSettings(st);
+    }
+    if (ImGui::CollapsingHeader("Screen display (HUD)")) {
+        static constexpr const char* kNames[hle::hud::kPartCount] = {
+            "Minimap",        "Boss health bars", "Enemy health bars", "Team panel (portraits, health, energy)",
+            "Character rings", "Co-op outlines"};
+        for (u32 p = 0; p < hle::hud::kPartCount; p++) {
+            bool on = !(c.hud_off >> p & 1);
+            if (ImGui::Checkbox(kNames[p], &on))
+                c.hud_off ^= 1u << p;
+        }
+        Help("Untick a part to hide it while you play. In the game: PC SETTINGS > HUD, where changes show at once.");
     }
     if (ImGui::CollapsingHeader("Controls", ImGuiTreeNodeFlags_DefaultOpen)) {
         int i = int(c.input);
