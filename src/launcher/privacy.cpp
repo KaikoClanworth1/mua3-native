@@ -89,9 +89,13 @@ std::vector<std::string> LocalNames() {
         wide.push_back(b);
     if (const DWORD k = GetEnvironmentVariableW(L"USERPROFILE", b, 512); k && k < 512)
         wide.push_back(fs::path(b).filename().wstring());
+    // (CP_ACP is UTF-8 in our programs, utf8.manifest; logs of older versions are in the PC's own code page)
+    DWORD ansi = CP_ACP;
+    GetLocaleInfoW(LOCALE_SYSTEM_DEFAULT, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER, reinterpret_cast<LPWSTR>(&ansi),
+                   sizeof(ansi) / sizeof(wchar_t));
     std::vector<std::string> out;
     for (auto& w : wide)
-        for (const UINT cp : {UINT(CP_UTF8), UINT(CP_ACP)}) { // (the logs have both)
+        for (const UINT cp : {UINT(CP_UTF8), UINT(ansi)}) { // (the logs have both)
             const std::string s = Narrow(w, cp);
             if (w.size() >= 3 && std::find(out.begin(), out.end(), s) == out.end())
                 out.push_back(s);

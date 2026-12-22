@@ -81,7 +81,7 @@ Your dump is only read, never changed. To update, repair or uninstall, run `MUA3
 
 ## What works today
 
-- ✅ **The story**: every chapter has been loaded and played in test runs. DLC you own is installed with the game.
+- ✅ **The story**: every chapter has been loaded and played in test runs. DLC you own is installed with the game, or added later: drop its `.nsp` on the launcher's MODS page.
 - ✅ **PC options in the game's own menu**: *Options → Graphics* and *PC Settings*, and *Quit Game* on the main menu.
 - ✅ **Sharp picture**: up to 4K at your screen's real resolution, with render scale, anti-aliasing and AMD FSR.
 - ✅ **60 fps**, or the original 30. 120 fps and more are there to try, and still experimental.

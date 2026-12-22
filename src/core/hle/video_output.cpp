@@ -1,11 +1,14 @@
 #include "core/hle/video_output.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <thread>
 
 #include <windows.h>
 #include <mfapi.h>
@@ -48,16 +51,34 @@ struct Movie {
 #endif
     u32 width = 0, height = 0;
     LONG stride = 0;
-    // last decoded picture: Media Foundation B G R X per pixel, rows top-down; FFmpeg (yuv) I420: the Y plane
-    // (width x height), then U and V ((width+1)/2 x (height+1)/2 each)
+    // last decoded picture: the Y plane (width x height), then the colour: FFmpeg (I420) U and V, (width+1)/2 x
+    // (height+1)/2 each; Media Foundation (nv12) U V U V..., rows of ((width+1)/2)*2 bytes. When Media Foundation
+    // gives no NV12: B G R X per pixel, rows top-down (yuv off).
     std::vector<u8> frame;
-    bool yuv = false;
+    bool yuv = false, nv12 = false;
+    u32 coded_height = 0; // Media Foundation NV12: rows of the decoder's Y plane (1088 for 1080p); the UV rows follow
     bool eof = false;
     u64 frames = 0;
+    // The decoder's own thread keeps a few pictures ready: decoding on the game's movie thread made slow PCs show the
+    // movie in slow motion (each picture took longer than its 1/30 s there).
+    struct Picture {
+        std::vector<u8> data;
+        u32 width = 0, height = 0;
+    };
+    static constexpr size_t kAhead = 4;
+    std::thread worker;
+    std::mutex qm;
+    std::condition_variable qcv;
+    std::vector<Picture> ready; // oldest first
+    std::vector<std::vector<u8>> spare;
+    std::atomic<bool> stop{false};
+    bool ended = false;
+    double decode_ms = 0, wait_ms = 0; // since the last log line
+    u32 decoded = 0, shown = 0;
 };
 
 Movie& M() {
-    static Movie m;
+    static Movie& m = *new Movie; // (never destroyed: its thread may still run at exit)
     return m;
 }
 
@@ -192,6 +213,7 @@ bool OpenFf(Movie& m, const fs::path& path) {
     m.width = u32(m.dec->width);
     m.height = u32(m.dec->height);
     m.yuv = true;
+    m.nv12 = false;
     LOG_INFO("Video", "playing {} ({}x{}, FFmpeg)", path.filename().string(), m.width, m.height);
     return true;
 }
@@ -243,14 +265,6 @@ bool NextFrameFf(Movie& m) {
 }
 #endif
 
-bool Decoding(const Movie& m) {
-#ifdef MUA3_HAVE_FFMPEG
-    if (m.dec)
-        return true;
-#endif
-    return m.reader != nullptr;
-}
-
 bool StartMf() {
     thread_local bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     (void)com;
@@ -258,10 +272,28 @@ bool StartMf() {
     return ok;
 }
 
-bool Open(Movie& m, const fs::path& path) {
+// The output format's picture size and row layout (again when the decoder changes it: 1088 coded rows, 1080 shown).
+void ReadFormat(Movie& m, IMFMediaType* t, bool nv12) {
+    UINT32 w = 0, h = 0;
+    MFGetAttributeSize(t, MF_MT_FRAME_SIZE, &w, &h);
+    m.yuv = m.nv12 = nv12;
+    m.stride = LONG(MFGetAttributeUINT32(t, MF_MT_DEFAULT_STRIDE, nv12 ? w : w * 4));
+    m.coded_height = h;
+    m.width = w;
+    m.height = h;
+    MFVideoArea area{};
+    if (nv12 && SUCCEEDED(t->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&area), sizeof(area), nullptr)) &&
+        area.Area.cx > 0 && area.Area.cy > 0 && UINT32(area.Area.cx) <= w && UINT32(area.Area.cy) <= h &&
+        !area.OffsetX.value && !area.OffsetY.value) {
+        m.width = UINT32(area.Area.cx);
+        m.height = UINT32(area.Area.cy);
+    }
+}
+
+bool OpenDecoder(Movie& m, const fs::path& path) {
     m.reader.Reset();
     m.frame.clear();
-    m.yuv = false;
+    m.yuv = m.nv12 = false;
     m.eof = false;
     m.frames = 0;
     m.path = path;
@@ -281,11 +313,21 @@ bool Open(Movie& m, const fs::path& path) {
     }
     m.reader->SetStreamSelection(DWORD(MF_SOURCE_READER_ALL_STREAMS), FALSE);
     m.reader->SetStreamSelection(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), TRUE);
-    ComPtr<IMFMediaType> mt;
-    MFCreateMediaType(&mt);
-    mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    mt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-    if (FAILED(m.reader->SetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, mt.Get()))) {
+    // NV12 is what the H.264 decoder makes and what the game's surface holds: no colour conversion at all. RGB32 is the
+    // old way (MUA3_VIDEO=rgb, or a decoder without NV12).
+    auto set_type = [&](const GUID& sub) {
+        ComPtr<IMFMediaType> mt;
+        MFCreateMediaType(&mt);
+        mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        mt->SetGUID(MF_MT_SUBTYPE, sub);
+        return SUCCEEDED(m.reader->SetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, mt.Get()));
+    };
+    static const bool want_rgb = [] {
+        const char* v = std::getenv("MUA3_VIDEO");
+        return v && !_stricmp(v, "rgb");
+    }();
+    const bool nv12 = !want_rgb && !UnderWine() && set_type(MFVideoFormat_NV12);
+    if (!nv12 && !set_type(MFVideoFormat_RGB32)) {
         LOG_WARN("Video", "{}: no RGB32 output", path.string());
         m.reader.Reset();
         return false;
@@ -307,14 +349,12 @@ bool Open(Movie& m, const fs::path& path) {
         m.eof = true;
         return false;
     }
-    m.width = w;
-    m.height = h;
-    m.stride = LONG(MFGetAttributeUINT32(cur.Get(), MF_MT_DEFAULT_STRIDE, w * 4));
-    LOG_INFO("Video", "playing {} ({}x{})", path.filename().string(), w, h);
+    ReadFormat(m, cur.Get(), nv12);
+    LOG_INFO("Video", "playing {} ({}x{}, {})", path.filename().string(), m.width, m.height, nv12 ? "NV12" : "RGB");
     return true;
 }
 
-bool NextFrame(Movie& m) {
+bool DecodeFrame(Movie& m) {
 #ifdef MUA3_HAVE_FFMPEG
     if (m.dec)
         return !m.eof && NextFrameFf(m);
@@ -331,6 +371,11 @@ bool NextFrame(Movie& m) {
             m.eof = true;
             return false;
         }
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+            ComPtr<IMFMediaType> cur;
+            if (SUCCEEDED(m.reader->GetCurrentMediaType(DWORD(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &cur)))
+                ReadFormat(m, cur.Get(), m.nv12);
+        }
         if (!sample)
             continue; // stream tick / format change
         ComPtr<IMFMediaBuffer> buf;
@@ -340,6 +385,28 @@ bool NextFrame(Movie& m) {
         DWORD len = 0;
         if (FAILED(buf->Lock(&data, nullptr, &len)))
             return false;
+        if (m.nv12) {
+            const u32 w = m.width, h = m.height, cw2 = (w + 1) / 2 * 2, ch = (h + 1) / 2;
+            const size_t pitch = m.stride > 0 ? size_t(m.stride) : w;
+            const size_t uv = pitch * m.coded_height;
+            m.frame.resize(size_t(w) * h + size_t(cw2) * ch);
+            const bool fits = uv + pitch * (ch - 1) + cw2 <= len;
+            if (fits) {
+                for (u32 y = 0; y < h; y++)
+                    std::memcpy(&m.frame[size_t(y) * w], data + y * pitch, w);
+                for (u32 y = 0; y < ch; y++)
+                    std::memcpy(&m.frame[size_t(w) * h + size_t(y) * cw2], data + uv + y * pitch, cw2);
+            }
+            buf->Unlock();
+            if (!fits) {
+                LOG_WARN("Video", "{}: NV12 picture of {} bytes is too small ({}x{}, pitch {}, {} rows)",
+                         m.path.filename().string(), len, w, h, pitch, m.coded_height);
+                m.eof = true;
+                return false;
+            }
+            m.frames++;
+            return true;
+        }
         const u32 row = m.width * 4;
         m.frame.resize(size_t(row) * m.height);
         const LONG stride = m.stride ? m.stride : LONG(row);
@@ -354,6 +421,103 @@ bool NextFrame(Movie& m) {
         return true;
     }
     return false;
+}
+
+void StopWorker(Movie& m) {
+    {
+        std::lock_guard lk(m.qm);
+        m.stop = true;
+    }
+    m.qcv.notify_all();
+    if (m.worker.joinable())
+        m.worker.join();
+    m.stop = false;
+    for (auto& p : m.ready)
+        m.spare.push_back(std::move(p.data));
+    m.ready.clear();
+    m.ended = false;
+}
+
+// Decodes ahead, on its own thread: owns the decoder (reader, dec, eof, frames) while it runs.
+void Worker(Movie& m, Movie& d) {
+    SetThreadDescription(GetCurrentThread(), L"movie decoder");
+    StartMf(); // (COM for this thread)
+    for (;;) {
+        {
+            std::unique_lock lk(m.qm);
+            m.qcv.wait(lk, [&] { return m.stop || m.ready.size() < Movie::kAhead; });
+            if (m.stop)
+                return;
+            if (!m.spare.empty())
+                d.frame = std::move(m.spare.back()), m.spare.pop_back();
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = DecodeFrame(d);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::lock_guard lk(m.qm);
+        if (ok) {
+            m.ready.push_back({std::move(d.frame), d.width, d.height});
+            m.decode_ms += ms;
+            m.decoded++;
+        } else {
+            m.ended = true;
+        }
+        m.qcv.notify_all();
+        if (!ok)
+            return;
+    }
+}
+
+// The decoder's side of a movie: only the worker (or Open, with no worker running) touches it.
+Movie& Decoder() {
+    static Movie& d = *new Movie;
+    return d;
+}
+
+bool Open(Movie& m, const fs::path& path) {
+    StopWorker(m);
+    Movie& d = Decoder();
+    m.frame.clear();
+    m.frames = 0;
+    m.path = path;
+    m.decode_ms = m.wait_ms = 0;
+    m.decoded = m.shown = 0;
+    const bool ok = OpenDecoder(d, path);
+    m.width = d.width, m.height = d.height;
+    m.yuv = d.yuv, m.nv12 = d.nv12;
+    if (!ok) {
+        m.frame = d.frame; // (black stand-in picture, or none)
+        return false;
+    }
+    m.worker = std::thread([&m, &d] { Worker(m, d); });
+    return true;
+}
+
+// The next picture into m.frame (waits for the decoder when it is behind); false at the end of the movie.
+bool NextFrame(Movie& m) {
+    if (!m.worker.joinable())
+        return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::unique_lock lk(m.qm);
+    m.qcv.wait(lk, [&] { return !m.ready.empty() || m.ended; });
+    m.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (m.ready.empty())
+        return false;
+    if (!m.frame.empty())
+        m.spare.push_back(std::move(m.frame));
+    m.frame = std::move(m.ready.front().data);
+    m.width = m.ready.front().width, m.height = m.ready.front().height;
+    m.ready.erase(m.ready.begin());
+    m.frames++;
+    if (++m.shown == 300) {
+        LOG_INFO("Video", "{}: {} pictures, decoding {:.1f} ms each, the game waited {:.1f} ms each",
+                 m.path.filename().string(), m.frames, m.decode_ms / std::max(1u, m.decoded), m.wait_ms / m.shown);
+        m.decode_ms = m.wait_ms = 0;
+        m.decoded = m.shown = 0;
+    }
+    lk.unlock();
+    m.qcv.notify_all();
+    return true;
 }
 
 // Block-linear (GOB 64x8) store of a linear 2D image.
@@ -407,11 +571,11 @@ void VicExecute(const VicState& s, const std::function<u64(u64)>& translate) {
         LOG_INFO("Video", "VIC output {}x{} format {:#x} block-linear {} (height log2 {}) <- {}x{} frames; luma gpu {:#x} "
                           "chroma gpu {:#x} (cpu {:#x} / {:#x})", sw, sh, fmt, bl_kind, bh, m.width, m.height, s.luma, s.chroma,
                  luma, s.chroma ? translate(s.chroma) : 0);
-        if (!Decoding(m))
+        if (!m.worker.joinable())
             m.frames = 2; // black stand-in frame (no decoder): note the planes and log once
     }
 
-    // FFmpeg's I420 picture: straight into the YUV surface (the game converts it as it does the console's decoder
+    // A YUV picture: straight into the YUV surface (the game converts it as it does the console's decoder
     // output, no RGB round trip), or to BGRX (BT.601, limited range) for the RGBA surfaces below.
     thread_local std::vector<u8> bgrx; // (reused frame to frame)
     const std::vector<u8>* rgb = &m.frame;
@@ -419,7 +583,8 @@ void VicExecute(const VicState& s, const std::function<u64(u64)>& translate) {
         const u32 w = m.width, h = m.height, cw = (w + 1) / 2, ch = (h + 1) / 2;
         const u8* Y = m.frame.data();
         const u8* U = Y + size_t(w) * h;
-        const u8* V = U + size_t(cw) * ch;
+        const u8* V = m.nv12 ? U + 1 : U + size_t(cw) * ch;
+        const u32 cstep = m.nv12 ? 2 : 1, cpitch = cw * cstep; // (NV12: U and V side by side)
         if (fmt == 0x44) {
             const u64 chroma = s.chroma ? translate(s.chroma) : 0;
             const u32 pitch = (sw + 255) & ~255u, sch = (sh + 1) / 2, scw = (sw + 1) / 2;
@@ -436,10 +601,14 @@ void VicExecute(const VicState& s, const std::function<u64(u64)>& translate) {
                         d[x] = srow[u64(x) * w / sw];
             }
             for (u32 y = 0; y < sch; y++) {
-                const size_t sy = size_t(u64(y) * ch / sch) * cw;
+                const size_t sy = size_t(u64(y) * ch / sch) * cpitch;
                 u8* d = &uv[size_t(y) * pitch];
+                if (m.nv12 && scw == cw) {
+                    std::memcpy(d, U + sy, cpitch);
+                    continue;
+                }
                 for (u32 x = 0; x < scw; x++) {
-                    const size_t sx = sy + u64(x) * cw / scw;
+                    const size_t sx = sy + size_t(u64(x) * cw / scw) * cstep;
                     d[x * 2] = U[sx], d[x * 2 + 1] = V[sx];
                 }
             }
@@ -453,7 +622,8 @@ void VicExecute(const VicState& s, const std::function<u64(u64)>& translate) {
         for (u32 y = 0; y < h; y++)
             for (u32 x = 0; x < w; x++) {
                 const int c = 298 * (Y[size_t(y) * w + x] - 16) + 128;
-                const int u = U[size_t(y / 2) * cw + x / 2] - 128, v = V[size_t(y / 2) * cw + x / 2] - 128;
+                const size_t ci = size_t(y / 2) * cpitch + size_t(x / 2) * cstep;
+                const int u = U[ci] - 128, v = V[ci] - 128;
                 u8* p = &bgrx[(size_t(y) * w + x) * 4];
                 p[0] = u8(std::clamp((c + 516 * u) >> 8, 0, 255));
                 p[1] = u8(std::clamp((c - 100 * u - 208 * v) >> 8, 0, 255));

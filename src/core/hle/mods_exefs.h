@@ -18,7 +18,7 @@ namespace hle::mods {
 // text = [0, text_size)), and when any record changes code, loads the patch module for exactly this set of patches
 // (mods\.exefs\<key>\module.dll, built first if missing: recomp.exe --module and the C++ tools) and hands its table to
 // `cpu`. A set whose code cannot be built is not applied (its mods' RomFS files still load). Results: mods.log.
-void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_size, std::span<const u8> build_id,
+void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_size, u64 image_size, std::span<const u8> build_id,
                 const fs::path& game_dir);
 
 } // namespace hle::mods

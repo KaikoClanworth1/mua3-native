@@ -38,6 +38,11 @@ struct InstallOptions {
 // Scans the dumps, decrypts and extracts ExeFS, RomFS (with the update applied), control data and DLC.
 bool InstallGame(const InstallOptions& opts, InstallProgress& progress, std::string& error);
 
+// Adds the DLC in `file` (.nsp) to an installed game: aoc\ and install.json only, nothing is built again. Base games,
+// updates and other games are refused. `ids` gets the DLC's ids.
+bool InstallDlc(const fs::path& file, const fs::path& keys_file, const fs::path& game_dir, std::vector<std::string>& ids,
+                std::string& error);
+
 // What one dump is (from its ticket / content meta names, without keys).
 struct DumpInfo {
     fs::path path;

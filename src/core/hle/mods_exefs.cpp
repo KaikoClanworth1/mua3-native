@@ -210,7 +210,7 @@ bool BuildModule(const std::vector<fs::path>& ips, const fs::path& game_dir, con
     {
         std::ofstream b(bat);
         // (a short PATH: vcvars64.bat stops when the PC's is very long or has quotes in it)
-        b << "@echo off\r\nset \"PATH=%SystemRoot%\\System32;%SystemRoot%;%SystemRoot%\\System32\\Wbem\"\r\n";
+        b << "@echo off\r\nchcp 65001 >nul 2>&1\r\nset \"PATH=%SystemRoot%\\System32;%SystemRoot%;%SystemRoot%\\System32\\Wbem\"\r\n";
         b << "call \"" << U8(tools.vcvars) << "\" >nul\r\ncd /d \"" << U8(fs::absolute(dir)) << "\"\r\n";
         if (!tools.clang.empty())
             // (the setup's flags for the game's code, launcher/game_builder.cpp kClangFlags / kCompileFlags)
@@ -276,10 +276,35 @@ struct Item {
     size_t code = 0, data = 0, refused = 0;
 };
 
+// The names and symbols main's imports are linked by (.dynsym and .dynstr), as offsets in main; empty when not found.
+// A patch there breaks the game's link to the system library: the import has no address and the game stops at boot
+// (seen with a "Loose Files Reader" patch: nn::fs::OpenFile's name damaged).
+std::pair<u64, u64> ImportTables(const core::Memory& mem, u64 base, u64 size) {
+    const u64 mod0 = mem.Read<u32>(base + 4);
+    if (mod0 + 8 > size || mem.Read<u32>(base + mod0) != 0x30444F4D) // "MOD0"
+        return {};
+    u64 symtab = 0, strtab = 0, strsz = 0;
+    for (u64 p = mod0 + s64(s32(mem.Read<u32>(base + mod0 + 4))); p + 16 <= size; p += 16) {
+        const s64 tag = mem.Read<s64>(base + p);
+        const u64 val = mem.Read<u64>(base + p + 8);
+        if (tag == 0)
+            break;
+        if (tag == 6)
+            symtab = val;
+        else if (tag == 5)
+            strtab = val;
+        else if (tag == 10)
+            strsz = val;
+    }
+    if (!symtab || strtab <= symtab || strtab + strsz > size)
+        return {};
+    return {symtab, strtab + strsz};
+}
+
 } // namespace
 
-void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_size, std::span<const u8> build_id,
-                const fs::path& game_dir) {
+void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_size, u64 image_size,
+                std::span<const u8> build_id, const fs::path& game_dir) {
     std::vector<std::string> log;
     if (!Enabled()) {
         SetExefsResult({}, {});
@@ -289,6 +314,7 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
     std::string bid;
     for (u8 b : build_id)
         bid += fmt::format("{:02X}", b);
+    const std::pair<u64, u64> imports = ImportTables(mem, base, image_size);
     // every enabled mod's patches of this build of main, in load order
     std::vector<Item> items;
     for (Mod& m : mods) {
@@ -310,6 +336,14 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
             it.patch = ips::Parse(it.bytes);
             if (!it.patch.error.empty()) {
                 log.push_back(fmt::format("{}: exefs\\{}: {}: skipped", m.name, U8(f.filename()), it.patch.error));
+                LOG_WARN("Mods", "{}", log.back());
+                continue;
+            }
+            if (std::any_of(it.patch.records.begin(), it.patch.records.end(), [&](const ips::Record& r) {
+                    return r.offset < imports.second && r.offset + r.bytes.size() > imports.first;
+                })) {
+                log.push_back(fmt::format("{}: exefs\\{} overwrites the game's table of system functions, which stops the "
+                                          "game at start: left out", m.name, U8(f.filename())));
                 LOG_WARN("Mods", "{}", log.back());
                 continue;
             }

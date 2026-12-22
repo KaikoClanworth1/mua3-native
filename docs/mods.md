@@ -6,7 +6,7 @@ The native port loads MUA3 mods made for the Switch version: mods that replace o
 ## Installing a mod
 
 The easiest way: drop the mod's download (`.zip`, `.7z`, `.rar`, or its folder) on the launcher's **MODS** page, or
-press **ADD MOD**. The launcher unpacks it into `mods\` under the name of the mod's own folder (a download
+press **ADD MOD OR DLC**. The launcher unpacks it into `mods\` under the name of the mod's own folder (a download
 `nova_10_9a80f.zip` holding `Nova\` and a `README.txt` becomes `mods\Nova`, with the README inside), so installing a
 newer version of the same mod replaces the old one (the old copy goes to the Recycle Bin). Restart the game if it
 is running.
@@ -102,6 +102,8 @@ come, and turn on and off with `order.txt` like any mod.
   stops there with a log line, as for any code the port has no native version of).
 - The port's own changes to a function a patch also changes (camera speed and mouse look on the camera update, for a
   camera mod) wrap the patched version, so both work.
+- A patch that overwrites the game's table of system functions (its import names) would stop the game at start. It is
+  left out, and `mods.log` says so.
 - Text patches (`.pchtxt`), other files in `exefs\` (replacing the program itself) and cheats are not supported.
 
 ## New characters (Slot Expansion)

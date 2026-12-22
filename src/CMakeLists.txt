@@ -208,13 +208,19 @@ if(MUA3_GAME_ICON AND EXISTS "${MUA3_ICON}")
     target_sources(MUA3Launcher PRIVATE "${CMAKE_BINARY_DIR}/mua3_icon.rc")
 endif()
 
+# Paths as UTF-8 in every char string (issue #51: file names in Chinese etc. on an English Windows stopped the setup).
+# mua3.exe built by the setup gets the same manifest from launcher/game_builder.cpp.
+target_sources(mua3 PRIVATE utf8.manifest)
+target_sources(MUA3Setup PRIVATE utf8.manifest)
+target_sources(MUA3Launcher PRIVATE utf8.manifest)
+
 add_executable(shadertool tools/shadertool.cpp)
 target_link_libraries(shadertool PRIVATE nxcore d3dcompiler)
 
 add_executable(stackdump tools/stackdump.cpp)
 add_executable(threadprof tools/threadprof.cpp)
 
-add_executable(recomp tools/recomp.cpp)
+add_executable(recomp tools/recomp.cpp utf8.manifest)
 target_link_libraries(recomp PRIVATE dynarmic Boost::boost merry::mcl)
 target_include_directories(recomp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 

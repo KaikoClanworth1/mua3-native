@@ -781,25 +781,42 @@ bool BuildGame(const Paths& p, int jobs, Progress& prog) {
     stage("Linking mua3.exe");
     // the icon, as a resource (rc.exe from the Windows SDK that vcvars64 set up); without it the exe keeps the default
     fs::path res;
-    if (!p.icon.empty() && fs::exists(p.icon)) {
+    {
         std::wstring sdk_bin;
         for (const wchar_t* e = env.data(); *e; e += wcslen(e) + 1)
             if (_wcsnicmp(e, L"WindowsSdkVerBinPath=", 21) == 0)
                 sdk_bin = e + 21;
         const fs::path rc = fs::path(sdk_bin) / "x64" / "rc.exe";
         const fs::path rc_src = p.work_dir / "mua3_icon.rc";
-        std::ofstream(rc_src) << "1 ICON \"" << fs::absolute(p.icon).generic_string() << "\"\n";
+        // (files beside the .rc, by name only: rc.exe reads it in the PC's code page, whatever the folder is called)
+        std::error_code rec;
+        std::ofstream rcf(rc_src);
+        if (!p.icon.empty() && fs::exists(p.icon) &&
+            fs::copy_file(p.icon, p.work_dir / "mua3_icon.ico", fs::copy_options::overwrite_existing, rec))
+            rcf << "1 ICON \"mua3_icon.ico\"\n";
+        // paths as UTF-8 in the game too (src/utf8.manifest)
+        std::ofstream(p.work_dir / "mua3_utf8.manifest")
+            << "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+               "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+               "<trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\"><security><requestedPrivileges>"
+               "<requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/></requestedPrivileges></security></trustInfo>\n"
+               "<application xmlns=\"urn:schemas-microsoft-com:asm.v3\"><windowsSettings><activeCodePage "
+               "xmlns=\"http://schemas.microsoft.com/SMI/2019/WindowsSettings\">UTF-8</activeCodePage>"
+               "</windowsSettings></application>\n</assembly>\n";
+        rcf << "1 24 \"mua3_utf8.manifest\"\n";
+        rcf.close();
         res = p.work_dir / "mua3_icon.res";
         if (sdk_bin.empty() || !fs::exists(rc) ||
             Run(W(Q(rc) + " /nologo /fo " + Q(res) + " " + Q(rc_src)), &env, log, BELOW_NORMAL_PRIORITY_CLASS) != 0) {
-            note("Could not compile the icon resource: mua3.exe keeps the default icon.");
+            note("Could not compile the icon and manifest resource: mua3.exe keeps the default icon.");
             res.clear();
         }
     }
     const fs::path rsp = p.work_dir / "link.rsp";
     {
-        std::ofstream r(rsp);
-        r << "/NOLOGO /MACHINE:X64 " << (p.windowed ? "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup" : "/SUBSYSTEM:CONSOLE")
+        std::ofstream r(rsp, std::ios::binary);
+        r << "\xEF\xBB\xBF"; // (UTF-8: link.exe reads the PC's code page without the mark)
+        r << "/MANIFEST:NO /NOLOGO /MACHINE:X64 " << (p.windowed ? "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup" : "/SUBSYSTEM:CONSOLE")
           << " /INCREMENTAL:NO /OPT:REF /OPT:NOICF\n"
           << "/DELAYLOAD:d3dcompiler_47.dll delayimp.lib\n"; // (the HLSL compiler next to mua3.exe first: shader_cache.cpp)
         if (!res.empty())

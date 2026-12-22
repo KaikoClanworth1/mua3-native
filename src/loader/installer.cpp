@@ -430,4 +430,98 @@ bool InstallGame(const InstallOptions& opts, InstallProgress& prog, std::string&
     return true;
 }
 
+bool InstallDlc(const fs::path& file, const fs::path& keys_file, const fs::path& game_dir, std::vector<std::string>& ids,
+                std::string& error) {
+    ids.clear();
+    crypto::KeySet keys;
+    if (!keys.LoadProdKeys(keys_file)) {
+        error = "Could not read prod.keys.";
+        return false;
+    }
+    keys.LoadTitleKeys(keys_file.parent_path() / "title.keys");
+    auto c = OpenContainer(file);
+    if (!c) {
+        error = "This file could not be read: it may be damaged or not finished downloading.";
+        return false;
+    }
+    for (auto& e : c->entries)
+        if (EndsWith(e.name, ".tik"))
+            if (auto t = ParseTicket(SubStorage(c->storage, e.offset, e.size)))
+                keys.AddTitleKey(t->rights_id, t->title_key);
+    const fs::path aoc = game_dir / "aoc", tmp = game_dir / "aoc.new";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    InstallProgress prog;
+    std::string why;
+    for (auto& e : c->entries) {
+        if (!EndsWith(e.name, ".nca") || EndsWith(e.name, ".cnmt.nca"))
+            continue;
+        std::string err;
+        auto nca = Nca::Open(std::make_shared<SubStorage>(c->storage, e.offset, e.size), keys, nullptr, &err);
+        if (!nca) {
+            why = err;
+            LOG_WARN("Install", "{} ({}): {}", e.name, file.filename().string(), err);
+            continue;
+        }
+        const auto type = nca->ContentType();
+        const u64 id = nca->ProgramId();
+        if ((type != NcaContentType::Data && type != NcaContentType::PublicData) || (id & 0xF000) == 0 ||
+            (id >> 16) != 0x010060700AC5ull)
+            continue;
+        const int si = nca->FindSection(0);
+        auto r = si >= 0 ? nca->RomfsStorage(si) : nullptr;
+        if (!r || !ParseRomfs(*r)) { // (a wrong key decrypts to garbage)
+            why = "its content did not decrypt: prod.keys may be too old for it";
+            continue;
+        }
+        const std::string name = fmt::format("{:016x}", id);
+        if (std::find(ids.begin(), ids.end(), name) != ids.end())
+            continue;
+        fs::create_directories(tmp, ec);
+        if (!ExtractFile(*r, 0, r->Size(), tmp / (name + ".romfs"), prog) || !ExtractRomfs(r, tmp / name, prog, error)) {
+            fs::remove_all(tmp, ec);
+            error = "Could not write the DLC into the game's folder (disk full or read-only?).";
+            return false;
+        }
+        ids.push_back(name);
+    }
+    if (ids.empty()) {
+        error = why.empty() ? "No Marvel Ultimate Alliance 3 DLC in this file." : "The DLC could not be opened: " + why + ".";
+        return false;
+    }
+    fs::create_directories(aoc, ec);
+    for (auto& id : ids)
+        for (const std::string& n : {id + ".romfs", id}) {
+            if (!fs::exists(tmp / n, ec))
+                continue; // (a DLC without files has no folder)
+            fs::remove_all(aoc / n, ec);
+            fs::rename(tmp / n, aoc / n, ec);
+            if (ec) {
+                error = "Could not put the DLC into the game's folder: " + ec.message() + ". Close the game and try again.";
+                fs::remove_all(tmp, ec);
+                return false;
+            }
+        }
+    fs::remove_all(tmp, ec);
+    // install.json's list: what is in aoc\ now
+    const auto old = common::ReadFile(game_dir / "install.json");
+    std::string info(old.begin(), old.end());
+    const auto at = info.find("\"aoc\"");
+    const auto open = at == std::string::npos ? at : info.find('[', at);
+    const auto close = open == std::string::npos ? open : info.find(']', open);
+    if (close != std::string::npos) {
+        std::vector<std::string> all;
+        for (auto& e : fs::directory_iterator(aoc, ec))
+            if (e.path().extension() == ".romfs")
+                all.push_back(e.path().stem().string());
+        std::sort(all.begin(), all.end());
+        std::string list;
+        for (auto& id : all)
+            list += (list.empty() ? "\"" : ", \"") + id + "\"";
+        info.replace(open + 1, close - open - 1, list);
+        std::ofstream(game_dir / "install.json", std::ios::binary) << info;
+    }
+    return true;
+}
+
 } // namespace loader

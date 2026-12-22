@@ -1734,6 +1734,8 @@ void EnterLauncher(Wizard& w) {
 }
 
 void StartRepair(Wizard& w) {
+    if (auto now = setup::LoadInstalled(w.installed->dir)) // (DLC added in the launcher since it opened)
+        w.installed = std::move(now);
     const auto& in = *w.installed;
     w.repair = true;
     w.install_dir = in.dir;

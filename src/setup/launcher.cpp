@@ -20,6 +20,7 @@
 #include "core/config.h"
 #include "core/hle/mods.h"
 #include "launcher/report.h"
+#include "loader/installer.h"
 #include "setup/diagnostics.h"
 #include "setup/ui_util.h"
 #include "setup/updater.h"
@@ -190,6 +191,7 @@ struct State {
     std::thread install;
     std::atomic<bool> installing{false};
     std::string install_name, install_result, installed_mod;
+    std::vector<fs::path> install_queue; // dropped or added, not installed yet (mutex)
     bool install_done = false;
     int confirm_remove = -1;
 
@@ -239,7 +241,7 @@ void ProbeGame() {
     if (g.probe.joinable())
         g.probe.join();
     g.probed = false;
-    g.probe = std::thread([files = g.host->installed.files, keys = g.host->installed.keys] {
+    g.probe = std::thread([files = g.host->installed.files, keys = g.host->installed.keys, aoc = g.dir / "game" / "aoc"] {
         std::string version = "Base game only", dlc;
         int dlcs = 0;
         for (auto& f : files) {
@@ -254,6 +256,11 @@ void ProbeGame() {
             else if (gf.kind == setup::FileKind::Dlc)
                 dlcs++;
         }
+        int installed = 0; // (what the game sees, whatever became of the player's files)
+        std::error_code dec;
+        for (auto& e : fs::directory_iterator(aoc, dec))
+            installed += e.path().extension() == ".romfs";
+        dlcs = std::max(dlcs, installed);
         dlc = dlcs == 0 ? "None" : dlcs == 1 ? "1 pack" : fmt::format("{} packs", dlcs);
         std::lock_guard lk(g.mutex);
         g.game_version = version;
@@ -524,7 +531,7 @@ std::string InstallMod(const fs::path& src, bool& ok) {
         }
     } else {
         fs::remove_all(tmp, ec);
-        return "Not a mod: drop a .zip, .7z or .rar archive, or a mod's folder.";
+        return "Not a mod or DLC: drop a .zip, .7z or .rar archive, a mod's folder, or a DLC .nsp.";
     }
     // An archive that holds one folder (Mod Name\..., maybe with a README beside it): that folder is the mod, not a
     // wrapper around it, and its name (the one the mod's author gave it, "Nova", "Slot Expansion") is the mod's name, so
@@ -615,22 +622,117 @@ std::string InstallMod(const fs::path& src, bool& ok) {
     return msg + " Applies the next time the game starts.";
 }
 
+bool IsGameFile(const fs::path& p) {
+    const std::string e = Lower(p.extension().string());
+    return e == ".nsp" || e == ".xci";
+}
+
+// DLC (.nsp) into the installed game: data only, nothing is built again.
+std::string InstallDlcFile(const fs::path& src, bool& ok) {
+    ok = false;
+    std::error_code ec;
+    const std::string name = src.filename().string();
+    fs::path keys = g.host->installed.keys;
+    if (keys.empty() || !fs::exists(keys, ec)) {
+        const auto found = setup::FindKeys();
+        keys = found.empty() ? fs::path() : found.front();
+    }
+    if (keys.empty())
+        return "prod.keys was not found where it was when the game was installed. Put it back there and add the DLC again.";
+    const setup::GameFile gf = setup::Probe(src, keys);
+    if (gf.kind == setup::FileKind::OtherGame)
+        return name + " belongs to another game.";
+    if (gf.kind == setup::FileKind::Base || gf.kind == setup::FileKind::Update)
+        return std::string("This is the ") + (gf.kind == setup::FileKind::Base ? "base game" : "game's update") + ", not DLC. " +
+               (setup::RecompLauncher() ? "Set the game up again in RecompLauncher to use it."
+                                        : "Use SETTINGS > UPDATE OR REPAIR for it.");
+    std::vector<std::string> ids;
+    std::string err;
+    if (!loader::InstallDlc(src, keys, g.dir / "game", ids, err))
+        return err;
+    // the next rebuild takes it along (RecompLauncher passes its own list of files)
+    if (!setup::RecompLauncher()) {
+        if (auto in = setup::LoadInstalled(g.dir)) {
+            if (std::none_of(in->files.begin(), in->files.end(), [&](const fs::path& f) { return fs::equivalent(f, src, ec); })) {
+                in->files.push_back(src);
+                setup::SaveInstalled(*in);
+            }
+        }
+    }
+    ok = true;
+    return "DLC installed. It is in the game the next time it starts.";
+}
+
+// One dropped or added file or folder: DLC, or a mod. A folder with game files in it: its DLC.
+std::string InstallAny(const fs::path& src, bool& ok) {
+    try {
+        std::error_code ec;
+        if (IsGameFile(src))
+            return InstallDlcFile(src, ok);
+        if (fs::is_directory(src, ec)) {
+            std::vector<fs::path> games;
+            for (auto& e : fs::directory_iterator(src, ec))
+                if (e.is_regular_file(ec) && IsGameFile(e.path()))
+                    games.push_back(e.path());
+            if (!games.empty()) {
+                std::string first_bad;
+                int good = 0;
+                for (auto& p : games) {
+                    bool one = false;
+                    const std::string m = InstallDlcFile(p, one);
+                    LOG_INFO("Launcher", "{}: {}", p.filename().string(), m);
+                    good += one;
+                    if (!one && first_bad.empty())
+                        first_bad = m;
+                }
+                ok = good > 0;
+                return good ? "DLC installed. It is in the game the next time it starts." : first_bad;
+            }
+        }
+        return InstallMod(src, ok);
+    } catch (const std::exception& e) {
+        ok = false;
+        return std::string("Could not install it: ") + e.what();
+    }
+}
+
+// Installs on a thread, one after the other (several files can be dropped at once).
 void StartInstall(const fs::path& src) {
-    if (g.installing)
-        return;
+    {
+        std::lock_guard lk(g.mutex);
+        g.install_queue.push_back(src);
+        if (g.installing)
+            return;
+        g.installing = true;
+        g.install_name = src.filename().string();
+    }
     if (g.install.joinable())
         g.install.join();
-    g.installing = true;
-    g.install_name = src.filename().string();
-    g.install = std::thread([src] {
-        bool ok = false;
-        const std::string msg = InstallMod(src, ok);
-        LOG_INFO("Launcher", "mod install {}: {}", src.filename().string(), msg);
-        std::lock_guard lk(g.mutex);
-        g.install_result = msg;
-        g.mods_note_col = ok ? col::green : col::red;
-        g.install_done = true;
-        g.installing = false;
+    g.install = std::thread([] {
+        std::string all;
+        bool good = true;
+        for (;;) {
+            fs::path src;
+            {
+                std::lock_guard lk(g.mutex);
+                if (g.install_queue.empty()) {
+                    g.install_result = all;
+                    g.mods_note_col = good ? col::green : col::red;
+                    g.install_done = true;
+                    g.installing = false;
+                    return;
+                }
+                src = g.install_queue.front();
+                g.install_queue.erase(g.install_queue.begin());
+                g.install_name = src.filename().string();
+            }
+            bool ok = false;
+            const std::string msg = InstallAny(src, ok);
+            LOG_INFO("Launcher", "install {}: {}", src.filename().string(), msg);
+            good &= ok;
+            if (all.find(msg) == std::string::npos) // (two DLC files: said once)
+                all += (all.empty() ? "" : "  ") + msg;
+        }
     });
 }
 
@@ -939,9 +1041,9 @@ void ArrowGlyph(ImDrawList* dl, ImVec2 c, bool up, ImU32 col) {
 }
 
 void AddModDialog() {
-    const auto files = ui::FileDialog(false, true, L"Add a mod", {{L"Mod archives (.zip, .7z, .rar)", L"*.zip;*.7z;*.rar"}, {L"All files", L"*.*"}}, {});
-    if (!files.empty())
-        StartInstall(files[0]); // (one at a time; the others: drop them)
+    const auto files = ui::FileDialog(false, true, L"Add mods or DLC", {{L"Mods (.zip, .7z, .rar) and DLC (.nsp)", L"*.zip;*.7z;*.rar;*.nsp"}, {L"All files", L"*.*"}}, {});
+    for (auto& f : files)
+        StartInstall(f);
 }
 
 void ModsSection(ImDrawList* dl, const Layout& L) {
@@ -960,6 +1062,9 @@ void ModsSection(ImDrawList* dl, const Layout& L) {
             g.install.join();
         ScanMods();
         SelectInstalled();
+        if (auto in = setup::LoadInstalled(g.dir)) // (a DLC file joined the list)
+            g.host->installed.files = in->files;
+        ProbeGame();
     }
     const float x0 = L.x0, x1 = L.x1;
     float y = L.y0;
@@ -983,16 +1088,21 @@ void ModsSection(ImDrawList* dl, const Layout& L) {
     dl->AddRectFilled(za, zb, IM_COL32(255, 214, 10, 12));
     Dashed(dl, za, zb, IM_COL32(255, 214, 10, 140));
     if (g.installing) {
+        std::string installing;
+        {
+            std::lock_guard lk(g.mutex);
+            installing = g.install_name;
+        }
         Font f(g_body, 14);
         const float t = g.t * 6;
         const ImVec2 c(za.x + U(26), (za.y + zb.y) * 0.5f);
         dl->PathArcTo(c, U(8), t, t + 4.4f, 20);
         dl->PathStroke(col::yellow, 0, U(2.5f));
-        dl->AddText(ImVec2(c.x + U(20), c.y - ImGui::GetFontSize() * 0.5f), col::text, ("Installing " + g.install_name + "...").c_str());
+        dl->AddText(ImVec2(c.x + U(20), c.y - ImGui::GetFontSize() * 0.5f), col::text, ("Installing " + installing + "...").c_str());
     } else {
         Font f(g_body, 14);
-        const char* t1 = "Drop a mod (.zip / .7z / .rar or a folder) here   ·   ";
-        const char* l1 = "ADD MOD...";
+        const char* t1 = "Drop a mod (.zip / .7z / .rar / folder) or DLC (.nsp) here   ·   ";
+        const char* l1 = "ADD MOD OR DLC...";
         const char* l2 = "OPEN MODS FOLDER";
         float w = ImGui::CalcTextSize(t1).x + U(14) + ImGui::CalcTextSize("   ·   ").x;
         {
@@ -1038,7 +1148,7 @@ void ModsSection(ImDrawList* dl, const Layout& L) {
         Font f(g_body, 15);
         ImGui::SetCursorPos(ImVec2(U(8), U(10)));
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(col::dim));
-        ImGui::TextWrapped("No mods yet. Drop a mod's archive or folder on this window, or press ADD MOD. Mods made for the "
+        ImGui::TextWrapped("No mods yet. Drop a mod's archive or folder on this window, or press ADD MOD OR DLC. Mods made for the "
                            "Switch version (retextures, data and UI files) work as they come.");
         ImGui::PopStyleColor();
     }
@@ -1769,7 +1879,7 @@ void OpenDiagnostics(const fs::path& sample_log) {
 
 std::string InstallNow(const fs::path& path) {
     bool ok = false;
-    const std::string msg = InstallMod(path, ok);
+    const std::string msg = InstallAny(path, ok);
     ScanMods();
     SelectInstalled();
     g.mods_note = msg;
