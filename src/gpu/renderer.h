@@ -18,6 +18,8 @@ public:
     virtual void InvalidateRegion(u64 gpu_va, u64 size) {}
     // Bumped whenever shader code the renderer has seen was rewritten: caches keyed by a program's address go stale.
     virtual u64 CodeGeneration() const { return 0; }
+    // Start of a submit: forgets the shaders found by address when the CPU wrote other code there.
+    virtual void CheckShaderCode() {}
     // 2D engine surface copy (Fermi 0x902D); returns false if unsupported.
     virtual bool Blit2D(const u32* regs) { return false; }
     virtual void Dispatch(const ComputeLaunch& l) {}

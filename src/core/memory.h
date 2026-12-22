@@ -105,9 +105,9 @@ public:
 
     // Write tracking (used to invalidate host copies of guest textures written by the CPU).
     // Pages are write-protected until the first write, which marks them dirty.
-    // Each consumer has its own channel of dirty bits (0: texture cache, 1: compute buffers, 2: index/vertex buffers), so one re-tracking
-    // a page does not hide the write from the other.
-    static constexpr u32 kDirtyChannels = 3;
+    // Each consumer has its own channel of dirty bits (0: texture cache, 1: compute buffers, 2: index/vertex buffers,
+    // 3: shader code), so one re-tracking a page does not hide the write from the others.
+    static constexpr u32 kDirtyChannels = 4;
     void TrackWrites(u64 addr, u64 size, u32 channel = 0);
     // True if any page in the range was written since it was last tracked on this channel.
     bool ConsumeDirty(u64 addr, u64 size, u32 channel = 0);

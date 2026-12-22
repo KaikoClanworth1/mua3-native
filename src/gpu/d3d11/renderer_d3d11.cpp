@@ -2593,9 +2593,11 @@ void D3D11Renderer::Dispatch(const ComputeLaunch& l) {
     } else {
         // Compute programs have no SPH: put them behind a zeroed one like the graphics stages expect.
         std::vector<u8> buf(0x50 + 0x40000, 0);
-        const size_t got = g.ReadGpuPartial(prog, buf.data() + 0x50, 0x40000);
+        size_t got = g.ReadGpuPartial(prog, buf.data() + 0x50, 0x40000);
         if (got < 0x10)
             return;
+        const size_t whole = shader::ProgramSize(buf.data(), 0x50 + got); // (with the header in front)
+        got = WatchCode(prog, whole > 0x50 ? whole - 0x50 : got, buf.data() + 0x50, 0x40000);
         std::vector<u8> cb1;
         if (l.cb_size[1]) { // jump tables for BRX
             cb1.assign(l.cb_size[1], 0);
@@ -3142,9 +3144,10 @@ void D3D11Renderer::Draw() {
             return cached->second;
         static thread_local std::vector<u8> buf;
         buf.assign(0x10000, 0);
-        const size_t got = g.ReadGpuPartial(addr, buf.data(), buf.size());
+        size_t got = g.ReadGpuPartial(addr, buf.data(), buf.size());
         if (got < 0x60)
             return nullptr;
+        got = WatchCode(addr, shader::ProgramSize(buf.data(), got), buf.data(), buf.size());
         // An indirect branch (BRX) finds its jump table in the stage's constant buffer 1 (the program's constants).
         shader::TranslateOptions opt;
         static thread_local std::vector<u8> cb1;
@@ -3174,8 +3177,11 @@ void D3D11Renderer::Draw() {
         auto it = gs_emits_.find(addr);
         if (it == gs_emits_.end()) {
             std::vector<u8> buf(0x10000, 0);
-            const size_t got = g.ReadGpuPartial(addr, buf.data(), buf.size());
+            size_t got = g.ReadGpuPartial(addr, buf.data(), buf.size());
+            got = WatchCode(addr, shader::ProgramSize(buf.data(), got), buf.data(), buf.size());
             const size_t size = shader::ProgramSize(buf.data(), got);
+            code_lo_ = std::min(code_lo_, addr);
+            code_hi_ = std::max(code_hi_, addr + size);
             bool emits = false;
             for (size_t off = 0x50 + 8; off + 8 <= size; off += 8) {
                 if (((off - 0x50) % 32) == 0)
@@ -5023,16 +5029,67 @@ ID3D11ShaderResourceView* D3D11Renderer::LatestFrame(u32& w, u32& h) {
     return v;
 }
 
+// Tracks a program's code for CPU writes, then reads it again into `out`: a write in between is not missed.
+size_t D3D11Renderer::WatchCode(u64 gpu_va, size_t size, u8* out, size_t out_size) {
+    auto& g = G();
+    WatchedCode w;
+    w.size = size;
+    for (u64 off = 0; off < size;) {
+        u64 run = 0;
+        const u64 cpu = g.As().TranslateRun(gpu_va + off, run);
+        if (!cpu || !run)
+            break;
+        const u64 n = std::min<u64>(run, size - off);
+        w.cpu.push_back({cpu, n});
+        g.Mem().TrackWrites(cpu, n, 3);
+        off += n;
+    }
+    std::memset(out, 0, out_size);
+    const size_t got = g.ReadGpuPartial(gpu_va, out, out_size);
+    w.hash = Hash64(out, std::min(size, out_size));
+    watched_code_[gpu_va] = std::move(w);
+    return got;
+}
+
+void D3D11Renderer::ForgetCode() {
+    shader_by_addr_.clear();
+    compute_by_key_.clear();
+    gs_emits_.clear();
+    watched_code_.clear();
+    code_generation_++; // (the encoder's per-program caches: constant buffer 1, compute launch info)
+    code_lo_ = ~0ull;
+    code_hi_ = 0;
+}
+
+void D3D11Renderer::CheckShaderCode() {
+    std::lock_guard ctx_lock(ContextMutex());
+    auto& g = G();
+    static thread_local std::vector<u8> now;
+    for (auto& [va, w] : watched_code_) {
+        bool written = false;
+        for (auto& [cpu, n] : w.cpu)
+            written |= g.Mem().ConsumeDirty(cpu, n, 3);
+        if (!written)
+            continue;
+        for (auto& [cpu, n] : w.cpu)
+            g.Mem().TrackWrites(cpu, n, 3);
+        now.assign(w.size, 0);
+        g.ReadGpuPartial(va, now.data(), now.size());
+        if (Hash64(now.data(), now.size()) == w.hash)
+            continue; // (something else on the page)
+        static u32 logged = 0;
+        if (logged++ < 50)
+            LOG_INFO("Renderer", "the game wrote other shader code at {:#x}: {} programs looked up again", va, watched_code_.size());
+        ForgetCode();
+        return;
+    }
+}
+
 void D3D11Renderer::InvalidateRegion(u64 gpu_va, u64 size) {
     std::lock_guard ctx_lock(ContextMutex());
     textures_->Invalidate(gpu_va, size);
-    if (gpu_va < code_hi_ && code_lo_ < gpu_va + size) {
-        shader_by_addr_.clear();
-        compute_by_key_.clear();
-        code_generation_++; // (the encoder's per-program caches: constant buffer 1, compute launch info)
-        code_lo_ = ~0ull;
-        code_hi_ = 0;
-    }
+    if (gpu_va < code_hi_ && code_lo_ < gpu_va + size)
+        ForgetCode();
 }
 
 bool D3D11Renderer::Blit2D(const u32* regs) { return false; }

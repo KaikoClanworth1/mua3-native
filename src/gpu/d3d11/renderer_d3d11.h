@@ -216,10 +216,20 @@ private:
     common::U64Map<bool> gs_emits_; // geometry program address -> has OUT instructions
     common::U64Map<HostShader*> shader_by_addr_; // code address ^ stage -> shader
     u64 code_lo_ = ~0ull, code_hi_ = 0;                   // range of code those addresses cover
+    // The code behind shader_by_addr_, compute_by_key_ and gs_emits_, tracked for CPU writes (#52: a new level's programs
+    // are written by the CPU where the last level's were, and its ground was drawn with the old ones).
+    struct WatchedCode {
+        std::vector<std::pair<u64, u64>> cpu; // (address, size)
+        u64 size = 0, hash = 0;
+    };
+    common::U64Map<WatchedCode> watched_code_; // by GPU address
+    size_t WatchCode(u64 gpu_va, size_t size, u8* out, size_t out_size);
+    void ForgetCode();
     u64 code_generation_ = 1;                             // CodeGeneration(): bumped when that code is rewritten
 
 public:
     u64 CodeGeneration() const override { return code_generation_; }
+    void CheckShaderCode() override;
     // MUA3_MEM_BREAKDOWN=1 (debug): where the process's committed memory is, every 30 s (Steam Deck footprint)
     void LogMemoryBreakdown();
     // MUA3_VRAM_BREAKDOWN=1 (debug): video memory by kind (textures, render targets, buffers, shaders) every 10 s

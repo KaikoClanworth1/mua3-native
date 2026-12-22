@@ -221,6 +221,8 @@ public:
     void Run(const Frame& cmds) {
         g_.BumpMemEpoch(); // (a new submit: guest memory may have changed since the last one)
         g_.Mem().SubmitTick(); // (hot pages whose bytes changed: dirty)
+        if (Renderer* r = g_.GetRenderer())
+            r->CheckShaderCode();
         for (size_t i = 0; i < cmds.size(); i++)
             Encode(cmds[i]);
     }
