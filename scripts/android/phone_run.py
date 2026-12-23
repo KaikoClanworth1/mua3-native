@@ -204,6 +204,7 @@ def measure(lines, samples, t_start, t_end):
     r['fight_pct'] = round(100.0 * len(fps) / (len(fps) + skipped))
     r['fps_avg'] = round(statistics.mean(fps), 1)
     r['fps_worst_5s'] = min(fps)
+    r['fps_last_min'] = round(statistics.mean(fps[-12:]), 1)  # (a line every 5 s) 60 has to hold on a warm phone
     r['ms_p50'] = round(statistics.median(p50), 2)
     r['ms_p99'] = round(statistics.median(p99), 2)
     r['ms_p99_worst'] = max(p99)
@@ -423,7 +424,7 @@ def finish(g, r, samples, folder, a):
         json.dump(r, f, indent=1)
     with open(os.path.join(OUT, 'results.jsonl'), 'a') as f:
         f.write(json.dumps(r) + '\n')
-    keys = ('stage', 'fight_pct', 'start_skin', 'skin_end', 'charger', 'watts', 'cpu_cores_busy', 'swapchain', 'fps_avg', 'fps_worst_5s', 'ms_p50', 'ms_p99', 'late_pct', 'gpu_busy', 'gpu_mhz', 'thermal', 'temp_skin',
+    keys = ('stage', 'fight_pct', 'start_skin', 'skin_end', 'charger', 'watts', 'cpu_cores_busy', 'swapchain', 'fps_avg', 'fps_worst_5s', 'fps_last_min', 'ms_p50', 'ms_p99', 'late_pct', 'gpu_busy', 'gpu_mhz', 'thermal', 'temp_skin',
             'gpu_thread_busy_pct', 'gpu_thread_ms', 'cpu_ms_per_frame_all', 'stuck', 'crash', 'stopped', 'error')
     say(f"{r['name']}: " + ', '.join(f'{k} {r[k]}' for k in keys if k in r))
     for t in r.get('cpu_ms_per_frame', [])[:6]:
