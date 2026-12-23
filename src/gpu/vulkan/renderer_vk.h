@@ -141,6 +141,10 @@ private:
         // Sampled by a later pass after being drawn into (the usual life of a scene target): made readable as soon as
         // its own pass ends, so the pass that samples it is not ended for the layout change.
         bool read_after_draw = false;
+        // A depth target that draws sample while it is bound (soft particles between draws that write depth): kept in
+        // the general layout, attachment and texture at once, so those draws do not cut the pass in two each time.
+        // Only with MUA3_VK_DEPTH_GENERAL (see Draw).
+        bool general = false, want_general = false;
         bool clear_color = false, clear_depth = false, clear_stencil = false;
         VkClearColorValue clear_color_value{};
         VkClearDepthStencilValue clear_ds_value{};
@@ -540,9 +544,17 @@ private:
     struct GpuCost {
         std::string name;
         u64 ticks = 0, spans = 0, draws = 0;
+        u64 use[4]{}; // draws that test depth, write depth, test stencil, sample the depth target in place
     };
     std::unordered_map<u64, GpuCost> gpu_costs_;
     u64 gpu_cost_frames_ = 0, gpu_span_key_ = 0, gpu_time_mask_ = 0;
+    bool depth_general_ = false; // MUA3_VK_DEPTH_GENERAL
+    VkImageLayout view_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; // of the view SurfaceView returned last
+    u64 general_draws_ = 0;
+    bool gpu_pieces_ = false; // MUA3_VK_GPU_TIMES=2: every piece of a pass listed on its own
+    std::unordered_map<u64, u32> gpu_piece_count_;
+    std::string gpu_mark_suffix_;
+    u32 pass_use_[4]{};
     void GpuMark(u64 key, const char* kind = nullptr, const Surface* target = nullptr, VkCommandBuffer into = VK_NULL_HANDLE);
     void ReadGpuTimes(Frame& f);
     void LogGpuTimes();
