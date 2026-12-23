@@ -192,3 +192,38 @@ Every instruction word in the code sections of the five modules (9.2 million wor
   instructions. All of these run as they are in an Android process.
 - Exclusive loads and stores (5,605) run natively: the exclusive monitor is not needed.
 - x18 is in ordinary use in every module, which confirms the x18 swap in the stubs.
+
+## Status, 2026-12-23 (evening)
+
+Done and seen on the Fold 7: direct execution boots the game, the Vulkan renderer shows the title screen and menus at
+60 frames a second, touch and controller input work, a save is written, the first level loads (sky, heroes, HUD; level
+geometry was still missing in that build).
+
+Built and checked on the PC only, waiting for the phone: the on-screen controls' own look
+(`scripts\android\touch_preview.ps1` draws them), sound through SDL, the culling pass that supplies level geometry, a
+pause while the app is off the screen.
+
+Shader generator: `scripts\android\corpus_check.ps1` runs it over every shader of the installed game. All 3745
+vertex/pixel programs and the 30 known compute kernels compile and pass `spirv-val` (49 s for all of them on the PC,
+slowest 400 ms). Double precision appears only in bytes decoded past a program's end, so those lines give zero.
+
+Next, with the phone: check controls, sound and level geometry; then compute dispatch (physics, particles, lights),
+texel buffers, integer texture variants, a target sampled while bound, texture eviction; then fold/unfold, the launcher,
+install from the player's own dump, movies.
+
+## Status, 2026-12-23 (later)
+
+Seen on the Fold 7 since the last note:
+- On-screen controls work (buttons, left stick, camera drag); the D-pad sits in the left side bar, clear of the HUD.
+- Sound plays (owner confirmed).
+- The first level shows its geometry (culling pass), about 45 frames a second until the phone gets hot (thermal status 3:
+  about 22).
+- Home and back: the game waits and resumes (SDL's life cycle events only reach an event watcher).
+- Unfolding: a new swapchain at the inner screen's size. The picture stays centred there (owner's choice).
+- The launcher: home screen, Check the game files, Play; the game runs in its own process.
+
+The Vulkan renderer and the SPIR-V generator now belong to the Vulkan chat (branch claude/vulkan-119cc6); this branch
+merges it for renderer updates.
+
+Open here: the install from a dump on the phone (built, being tested), settings, report a problem, updates, movies,
+menu label text, the heat in levels, the controls' fade with a controller, one unexplained pause menu.

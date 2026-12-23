@@ -123,6 +123,9 @@ def main():
 
     with zipfile.ZipFile(OUT / 'base.apk', 'a', zipfile.ZIP_DEFLATED) as apk:
         apk.write(OUT / 'classes.dex', 'classes.dex')
+        # The font of the on-screen controls and the launcher (Exo 2, SIL OFL 1.1), with its licence
+        for f in sorted((REPO / 'third_party' / 'fonts' / 'exo2').iterdir()):
+            apk.write(f, f'assets/fonts/{f.name}')
         for name in libs:
             apk.write(OUT / 'lib' / name, f'lib/arm64-v8a/{name}')
     run(BUILD_TOOLS / 'zipalign.exe', '-f', '-P', '16', '4', OUT / 'base.apk', OUT / 'aligned.apk')

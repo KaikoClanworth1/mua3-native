@@ -54,9 +54,10 @@ add_library(main SHARED
     ${CORE_SOURCES}
     ${SRC}/core/cpu/direct/direct_stubs.S
     ${SRC}/platform/input.cpp
+    ${SRC}/platform/audio.cpp
     ${ANDROID_SOURCES})
 # src/android/compat first: its windows.h and friends stand in for the few small Win32 calls shared code makes.
-target_include_directories(main PRIVATE ${SRC}/android/compat ${SRC})
+target_include_directories(main PRIVATE ${SRC}/android/compat ${SRC} ${EXT}/imgui)
 target_compile_definitions(main PRIVATE MUA3_VERSION="${MUA3_VERSION}" MUA3_WITH_JIT=0 NOMINMAX)
 set_source_files_properties(${SRC}/core/cpu/direct/direct_stubs.S PROPERTIES COMPILE_OPTIONS "")
 target_compile_options(main PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-include${SRC}/android/compat/crt_names.h>)

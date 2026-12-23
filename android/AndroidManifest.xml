@@ -27,7 +27,7 @@
         <!-- SDL reads SDL_ENV.* into its environment: landscape only. -->
         <meta-data android:name="SDL_ENV.SDL_ORIENTATIONS" android:value="LandscapeLeft LandscapeRight" />
 
-        <!-- The entry until the launcher exists: checks for the game's files, then starts the game. -->
+        <!-- The launcher: play, install the game from the player's own dump, check or remove its files. -->
         <activity
             android:name=".BootActivity"
             android:exported="true"
@@ -39,10 +39,12 @@
             </intent-filter>
         </activity>
 
-        <!-- The game (SDL's activity). It handles every configuration change itself: folding or unfolding the
+        <!-- The game (SDL's activity), in a process of its own: it reserves the game's whole address space, and when
+             it ends or fails the launcher is still there. It handles every configuration change itself: folding or unfolding the
              phone must not restart it. -->
         <activity
             android:name=".GameActivity"
+            android:process=":game"
             android:exported="false"
             android:launchMode="singleInstance"
             android:screenOrientation="sensorLandscape"

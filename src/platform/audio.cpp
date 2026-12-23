@@ -2,7 +2,9 @@
 #include <thread>
 
 #include <windows.h>
+#ifdef _WIN32
 #include <xaudio2.h>
+#endif
 
 #include <SDL3/SDL.h>
 
@@ -32,10 +34,12 @@ struct AudioOut::Impl {
     std::atomic<bool> running{false};
     std::thread feeder;
 
+#ifdef _WIN32
     // XAudio2
     IXAudio2* xa = nullptr;
     IXAudio2MasteringVoice* master = nullptr;
     IXAudio2SourceVoice* voice = nullptr;
+#endif
     std::vector<std::vector<s16>> ring = std::vector<std::vector<s16>>(8);
     size_t ring_pos = 0;
 
@@ -69,12 +73,14 @@ struct AudioOut::Impl {
         running = false;
         if (feeder.joinable())
             feeder.join();
+#ifdef _WIN32
         if (voice)
             voice->DestroyVoice();
         if (master)
             master->DestroyVoice();
         if (xa)
             xa->Release();
+#endif
         if (stream)
             SDL_DestroyAudioStream(stream);
     }
@@ -90,6 +96,10 @@ bool AudioOut::Init(core::AudioBackend backend, int volume) {
     if (backend == core::AudioBackend::Null)
         return true;
 
+#ifndef _WIN32
+    if (backend == core::AudioBackend::XAudio2) // (Windows only: SDL's output here)
+        backend_ = core::AudioBackend::SDL;
+#else
     if (backend == core::AudioBackend::XAudio2) {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         WAVEFORMATEX wf{};
@@ -131,6 +141,7 @@ bool AudioOut::Init(core::AudioBackend backend, int volume) {
             return true;
         }
     }
+#endif
 
     SDL_AudioSpec spec{SDL_AUDIO_S16LE, int(kChannels), int(kRate)};
     impl_->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
