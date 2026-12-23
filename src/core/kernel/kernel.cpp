@@ -7,8 +7,13 @@
 #include <memory>
 #include <random>
 #include <windows.h>
+#ifdef _WIN32
 #include <dbghelp.h>
 #pragma comment(lib, "dbghelp.lib")
+#else
+#include <sys/resource.h>
+#include <thread>
+#endif
 
 #include "core/hle/service.h"
 #include "core/system.h"
@@ -132,6 +137,27 @@ void Kernel::StartThread(const ThreadPtr& t) {
         ThreadPtr thread;
     };
     auto* start = new Start{this, t};
+#ifndef _WIN32
+    // (the game's code runs on its own guest stacks here; the host stack carries only the port's own code)
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 2u << 20);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t thread;
+    const int err = pthread_create(
+        &thread, &attr,
+        [](void* p) -> void* {
+            std::unique_ptr<Start> s(static_cast<Start*>(p));
+            s->kernel->ThreadMain(s->thread);
+            return nullptr;
+        },
+        start);
+    pthread_attr_destroy(&attr);
+    if (err) {
+        delete start;
+        PANIC("pthread_create failed for guest thread {} ({})", t->id, err);
+    }
+#else
     const HANDLE h = ::CreateThread(
         nullptr, 32u << 20,
         [](LPVOID p) -> DWORD {
@@ -145,6 +171,7 @@ void Kernel::StartThread(const ThreadPtr& t) {
         PANIC("CreateThread failed for guest thread {} ({})", t->id, GetLastError());
     }
     CloseHandle(h);
+#endif
 }
 
 ThreadPtr Kernel::GetThread(Handle h) {
@@ -153,6 +180,12 @@ ThreadPtr Kernel::GetThread(Handle h) {
     return handles_.GetAs<Thread>(h);
 }
 
+#ifndef _WIN32
+// Guest priority as a nice value (lowering below 0 needs a privilege apps lack: those calls fail and are ignored).
+static int MapPriority(s32 guest) {
+    return guest <= 20 ? -8 : guest <= 30 ? -4 : guest <= 44 ? 0 : guest <= 54 ? 4 : 8;
+}
+#else
 static int MapPriority(s32 guest) {
     // Guest: 0 (highest) .. 63 (lowest); games mostly use 16..59.
     if (guest <= 20)
@@ -165,9 +198,18 @@ static int MapPriority(s32 guest) {
         return THREAD_PRIORITY_BELOW_NORMAL;
     return THREAD_PRIORITY_LOWEST;
 }
+#endif
 
 void Kernel::ThreadMain(ThreadPtr t) {
     t_current = t.get();
+#ifndef _WIN32
+    t->host_handle = GetCurrentThread();
+    {
+        std::wstring wname(t->name.begin(), t->name.end());
+        SetThreadDescription(GetCurrentThread(), (L"g:" + wname).c_str());
+        setpriority(PRIO_PROCESS, id_t(gettid()), MapPriority(t->priority));
+    }
+#else
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &t->host_handle, 0, FALSE,
                     DUPLICATE_SAME_ACCESS);
     {
@@ -175,6 +217,7 @@ void Kernel::ThreadMain(ThreadPtr t) {
         SetThreadDescription(GetCurrentThread(), (L"guest:" + wname).c_str());
         SetThreadPriority(GetCurrentThread(), MapPriority(t->priority));
     }
+#endif
     LOG_DEBUG("Kernel", "Thread {} ({}) started at {:#x}", t->id, t->name, t->entry);
     if (t->id == 1) // the others are logged at their CreateThread
         LogThreadPlacement(t.get(), "start");
@@ -198,8 +241,10 @@ void Kernel::ThreadMain(ThreadPtr t) {
         std::lock_guard lk(tls_mutex_);
         tls_free_.push_back(t->tls);
     }
+#ifdef _WIN32
     if (t->host_handle)
         CloseHandle((HANDLE)t->host_handle);
+#endif
     t->host_handle = nullptr;
 }
 
@@ -309,10 +354,19 @@ void Kernel::StartThreadStats() {
                     for (auto& t : threads_) {
                         if (!t->host_handle)
                             continue;
+#ifndef _WIN32
+                        clockid_t clock;
+                        timespec ts{};
+                        if (pthread_getcpuclockid(reinterpret_cast<pthread_t>(t->host_handle), &clock) != 0 ||
+                            clock_gettime(clock, &ts) != 0)
+                            continue;
+                        const u64 now = u64(ts.tv_sec) * 10'000'000ull + u64(ts.tv_nsec) / 100; // 100 ns units
+#else
                         FILETIME c, e, k, u;
                         if (!GetThreadTimes((HANDLE)t->host_handle, &c, &e, &k, &u))
                             continue;
                         const u64 now = (u64(k.dwHighDateTime) << 32 | k.dwLowDateTime) + (u64(u.dwHighDateTime) << 32 | u.dwLowDateTime);
+#endif
                         const u64 d = now - last[t->id];
                         last[t->id] = now;
                         rows.push_back({d, fmt::format(" {} (core {} mask {:#x} prio {}): {:.0f}%, {} core-number calls", t->id, t->core,
@@ -351,7 +405,11 @@ void Kernel::ExitProcess(int code) {
     exiting_ = true;
     LOG_INFO("Kernel", "Process exit requested ({})", code);
     std::fflush(stderr);
+#ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), code);
+#else
+    _exit(code);
+#endif
     std::abort();
 }
 
@@ -488,6 +546,12 @@ void Kernel::DumpThreadState(Thread* t, bool error) {
         LOG_INFO("Kernel", "{}", s);
 }
 
+#ifndef _WIN32
+// (host stacks of other threads: not on Android yet; simpleperf shows them)
+static void DumpHostStack(Thread* t, const char* why = "not in guest code", int = 20) {
+    LOG_INFO("Kernel", "Thread {} ({}) {}", t->id, t->name, why);
+}
+#else
 // Samples the host thread backing a guest thread (for hangs outside guest code).
 static void DumpHostStack(Thread* t, const char* why = "not in guest code", int depth = 20) {
     static bool sym_init = [] {
@@ -542,6 +606,8 @@ static void DumpHostStack(Thread* t, const char* why = "not in guest code", int 
     }
     LOG_INFO("Kernel", "{}", s);
 }
+
+#endif
 
 // Freeze watchdog (MUA3_FREEZE_MS=<ms>): when no frame was presented for that long, the host stacks of the guest
 // threads that are running (not parked in an SVC) say what holds the game up. A few samples per freeze.

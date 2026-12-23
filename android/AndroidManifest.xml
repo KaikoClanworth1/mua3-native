@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MUA3 Native: the Android app (scripts/android/build_apk.py builds it and sets the version). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.kaikoclanworth1.mua3"
+    android:installLocation="auto">
+
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
+
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <application
+        android:label="MUA3 Native"
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:hardwareAccelerated="true"
+        android:appCategory="game"
+        android:isGame="true"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+        <!-- CPU profiles over adb (simpleperf), as for any shipped app: sampling only, no debugging access. -->
+        <profileable android:shell="true" />
+
+        <!-- Step 1 of docs/android_plan.md: starts the runtime and shows its log. The launcher and the game's own
+             activity replace it. -->
+        <activity
+            android:name=".BootActivity"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="density|orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

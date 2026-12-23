@@ -3,6 +3,9 @@
 #include "core/hle/frame_limit.h"
 
 #include <algorithm>
+#ifndef _WIN32
+#include <windows.h> // (src/android/compat: the few Win32 calls below)
+#endif
 #include <intrin.h>
 #include <array>
 #include <chrono>
@@ -750,8 +753,12 @@ void EvictOldHandles(Recording& rec) {
     }
 }
 std::atomic<std::function<void(std::vector<ReplaySpan>&&)>*> g_sink{nullptr};
+#ifdef _WIN32
 extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread();
+#endif
+#ifdef _WIN32
 extern "C" __declspec(dllimport) unsigned long __stdcall GetCurrentThreadId();
+#endif
 std::atomic<u64> g_submit_ns{0}, g_record_cycles{0}; // recorder cost diagnostics
 inline u64 NowNs() {
     return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -1702,12 +1709,22 @@ const Entry kHostFunctions[] = {
 // on; the decode thread records them into the same lists and hands submits, fence completions and presents to the GPU
 // thread in that order. Calls that return values, run the driver or set state objects stay on the game's thread
 // after the ring has drained. Anything wrong on the decode side is logged once and the session goes back to direct.
+#ifdef _WIN32
 extern "C" __declspec(dllimport) long __stdcall SetThreadDescription(void*, const wchar_t*);
+#endif
+#ifdef _WIN32
 extern "C" __declspec(dllimport) int __stdcall GetThreadPriority(void*);
+#endif
+#ifdef _WIN32
 extern "C" __declspec(dllimport) int __stdcall SetThreadPriority(void*, int);
+#endif
 constexpr auto kDecodeTimeout = std::chrono::seconds(10); // (decode thread stuck: go back to direct, never hang)
+#ifdef _WIN32
 extern "C" __declspec(dllimport) int __stdcall GetProcessAffinityMask(void*, unsigned long long*, unsigned long long*);
+#endif
+#ifdef _WIN32
 extern "C" __declspec(dllimport) void* __stdcall GetCurrentProcess();
+#endif
 // Logical CPUs the process may run on (its affinity mask at startup).
 int ProcessCpus() {
     unsigned long long proc = 0, sys = 0;

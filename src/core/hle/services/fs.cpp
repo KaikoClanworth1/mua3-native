@@ -6,6 +6,11 @@
 #include <unordered_map>
 
 #include <windows.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "core/hle/menu_mods.h"
 #include "core/hle/coop_menu.h"
@@ -27,6 +32,68 @@ constexpr Result kPathAlreadyExists = 0x402;
 constexpr Result kOutOfRange = 0xD402; // fs 0xD402-ish: invalid offset
 
 // ---------------------------------------------------------------- host file cache
+#ifndef _WIN32
+// (file descriptors; -1: could not open)
+class HostFileCache {
+public:
+    int Get(const fs::path& p) {
+        std::lock_guard lk(mutex_);
+        const auto& key = p.native();
+        auto it = map_.find(key);
+        if (it != map_.end()) {
+            lru_.splice(lru_.begin(), lru_, it->second);
+            return it->second->second;
+        }
+        const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
+            return -1;
+        lru_.emplace_front(key, fd);
+        map_[key] = lru_.begin();
+        if (lru_.size() > 256) {
+            ::close(lru_.back().second);
+            map_.erase(lru_.back().first);
+            lru_.pop_back();
+        }
+        return fd;
+    }
+
+private:
+    std::mutex mutex_;
+    std::list<std::pair<std::string, int>> lru_;
+    std::unordered_map<std::string, std::list<std::pair<std::string, int>>::iterator> map_;
+};
+
+HostFileCache& FileCache() {
+    static HostFileCache c;
+    return c;
+}
+
+bool HostRead(const fs::path& p, u64 off, void* dst, size_t size) {
+    const int fd = FileCache().Get(p);
+    if (fd < 0)
+        return false;
+    size_t got = 0;
+    while (got < size) {
+        ssize_t n = ::pread64(fd, static_cast<u8*>(dst) + got, size - got, off64_t(off + got));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && errno == EFAULT) {
+            // The kernel refuses to write into write-tracked (read-only) guest pages; a host memcpy faults and is
+            // handled by the tracking handler instead.
+            std::vector<u8> tmp(std::min<size_t>(size - got, 1u << 20));
+            n = ::pread64(fd, tmp.data(), tmp.size(), off64_t(off + got));
+            if (n > 0)
+                std::memcpy(static_cast<u8*>(dst) + got, tmp.data(), size_t(n));
+        }
+        if (n <= 0)
+            break;
+        got += size_t(n);
+    }
+    if (got < size)
+        std::memset(static_cast<u8*>(dst) + got, 0, size - got);
+    return true;
+}
+#else
 class HostFileCache {
 public:
     HANDLE Get(const fs::path& p) {
@@ -82,6 +149,7 @@ bool HostRead(const fs::path& p, u64 off, void* dst, size_t size) {
         std::memset(static_cast<u8*>(dst) + got, 0, size - got);
     return true;
 }
+#endif // _WIN32
 
 // ---------------------------------------------------------------- virtual RomFS
 u32 RomfsHash(u32 parent, const std::string& name) {
@@ -522,10 +590,17 @@ public:
         return std::string(s.begin(), s.end());
     }
     static u64 RootStamp(const fs::path& root) {
+#ifndef _WIN32
+        struct stat st {};
+        if (::stat(root.c_str(), &st) != 0)
+            return 0;
+        return u64(st.st_mtim.tv_sec) * 1'000'000'000ull + u64(st.st_mtim.tv_nsec);
+#else
         WIN32_FILE_ATTRIBUTE_DATA a{};
         if (!GetFileAttributesExW(root.c_str(), GetFileExInfoStandard, &a))
             return 0;
         return (u64(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime;
+#endif
     }
     static constexpr u32 kIndexMagic = 0x58444652, kIndexVersion = 1; // 'RFDX'
     void Save(const fs::path& root) const {
@@ -634,9 +709,15 @@ public:
                 if (trace_open && e.host.generic_string().find(trace_open) != std::string::npos)
                     if (kernel::Thread* t = kernel::CurrentThread())
                         core::Sys().Kern().DumpThreadState(t, true);
+#ifndef _WIN32
+                struct stat st {};
+                const bool found = ::stat(e.host.c_str(), &st) == 0;
+                const u64 real = u64(st.st_size);
+#else
                 WIN32_FILE_ATTRIBUTE_DATA a{};
                 const bool found = GetFileAttributesExW(e.host.c_str(), GetFileExInfoStandard, &a) != 0;
                 const u64 real = (u64(a.nFileSizeHigh) << 32) | a.nFileSizeLow;
+#endif
                 if (!found || real != e.size) { // the files changed under a saved index: rebuild it next launch
                     LOG_ERROR("fs", "RomFS file {} is {} bytes, the index says {}: {} removed, restart the game",
                               e.host.string(), found ? real : 0, e.size, kIndexFile);

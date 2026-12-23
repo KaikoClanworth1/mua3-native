@@ -66,7 +66,7 @@ public:
 
     void SetRenderer(Renderer* r);
     // Native handle of the GPU command thread (profiling).
-    void* NativeThread() { return thread_.native_handle(); }
+    void* NativeThread() { return (void*)thread_.native_handle(); }
     Renderer* GetRenderer() const { return renderer_; }
 
     // ---- syncpoints
@@ -89,7 +89,7 @@ public:
     // DMA copy engine LAUNCH (0xB0B5 method 0xC0) with its registers; GPU thread.
     void RunDma(const u32* regs, u32 launch);
     void WaitIdle();
-    void* NativeThreadHandle() { return thread_.native_handle(); }
+    void* NativeThreadHandle() { return (void*)thread_.native_handle(); }
 
     // Called on the GPU thread after a frame has been presented (for stats / UI).
     std::function<void(const PresentInfo&)> on_present;

@@ -6,13 +6,54 @@
 #include <cstring>
 #include <iterator>
 #include <string>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <csetjmp>
+#include <sys/mman.h>
+#include <unistd.h>
+#include "core/cpu/direct/direct_core.h"
+#endif
 
 namespace core {
 
 static Memory* g_tracking_memory = nullptr;
 static const auto g_start = std::chrono::steady_clock::now(); // unmap times in DescribeHost
 
+#ifndef _WIN32
+// ---- host pages (Android). Guest addresses are host addresses: base_ is null.
+template <typename T>
+void LazyArray<T>::Reset(size_t count) {
+    static_assert(std::is_trivially_destructible_v<T>);
+    void* p = mmap(nullptr, count * sizeof(T), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED)
+        PANIC("Failed to reserve {} MB for a page bitmap", count * sizeof(T) >> 20);
+    data_ = static_cast<T*>(p); // (zero pages are valid atomics)
+    count_ = count;
+}
+template <typename T>
+LazyArray<T>::~LazyArray() {
+    if (data_)
+        munmap(data_, count_ * sizeof(T));
+}
+template class LazyArray<std::atomic<u64>>;
+
+namespace {
+// A read of guest memory that may fault (a page unmapped meanwhile): the fault handler jumps back here.
+thread_local sigjmp_buf* t_probe = nullptr;
+
+bool OnFault(std::uintptr_t address, bool write) {
+    if (t_probe)
+        siglongjmp(*t_probe, 1);
+    return write && g_tracking_memory && g_tracking_memory->HandleWriteFault(address);
+}
+
+void HostProtect(u8* p, u64 size, int prot) {
+    if (mprotect(p, size, prot) != 0)
+        LOG_ERROR("Memory", "mprotect({:p}, {:#x}, {}) failed: {}", static_cast<void*>(p), size, prot, std::strerror(errno));
+}
+} // namespace
+#else
 // First write to a write-tracked page: mark it dirty, make it writable again and retry the instruction.
 // Works for JIT code and host code alike (vectored handlers run before dynarmic's own fault handling).
 static LONG CALLBACK WriteTrackingHandler(EXCEPTION_POINTERS* ep) {
@@ -23,8 +64,47 @@ static LONG CALLBACK WriteTrackingHandler(EXCEPTION_POINTERS* ep) {
     const auto host = static_cast<uintptr_t>(ep->ExceptionRecord->ExceptionInformation[1]);
     return g_tracking_memory->HandleWriteFault(host) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
+#endif // _WIN32
 
 Memory::Memory() {
+#ifndef _WIN32
+    if (sysconf(_SC_PAGESIZE) != 0x1000)
+        PANIC("This device uses {} KB memory pages; this build supports 4 KB only", sysconf(_SC_PAGESIZE) >> 10);
+    // One block for everything the guest can address: code, the kernel's own mappings, alias, stack and heap
+    // regions, then free space the game's system library maps into by itself (it asks for the "ASLR region").
+    constexpr u64 kUsed = layout::kCodeSize + layout::kKernelMapSize + layout::kAliasSize + layout::kStackSize + layout::kHeapSize;
+    u8* block = nullptr;
+    u64 total = 0;
+    for (const u64 extra : {16ull << 30, 4ull << 30, 1ull << 30}) {
+        total = kUsed + extra;
+        // (the hint keeps it low on kernels with a larger address space: the bitmaps cover 512 GB)
+        void* p = mmap(reinterpret_cast<void*>(0x1000000000ull), total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p != MAP_FAILED) {
+            block = static_cast<u8*>(p);
+            break;
+        }
+    }
+    if (!block)
+        PANIC("Failed to reserve address space for the game");
+    reserve_begin_ = reinterpret_cast<u64>(block);
+    reserve_end_ = reserve_begin_ + total;
+    if (reserve_end_ > layout::kSpaceEnd)
+        PANIC("The game's address block is at {:#x}, above what this build supports", reserve_begin_);
+    layout::kCodeBase = reserve_begin_;
+    layout::kKernelMapBase = layout::kCodeBase + layout::kCodeSize;
+    layout::kAliasBase = layout::kKernelMapBase + layout::kKernelMapSize;
+    layout::kStackBase = layout::kAliasBase + layout::kAliasSize;
+    layout::kHeapBase = layout::kStackBase + layout::kStackSize;
+    layout::kAslrBase = reserve_begin_;
+    layout::kAslrSize = total;
+    base_ = nullptr;
+    page_bits_.Reset(size_t(layout::kSpaceEnd >> 12 >> 6));
+    tracked_bits_.Reset(page_bits_.size());
+    for (auto& d : dirty_bits_)
+        d.Reset(page_bits_.size());
+    g_tracking_memory = this;
+    cpu::direct::SetFaultHandler(&OnFault);
+#else
     base_ = static_cast<u8*>(VirtualAlloc(nullptr, layout::kSpaceEnd, MEM_RESERVE, PAGE_NOACCESS));
     if (!base_)
         PANIC("Failed to reserve {} GB of address space for the guest", layout::kSpaceEnd >> 30);
@@ -34,21 +114,37 @@ Memory::Memory() {
         d = std::vector<std::atomic<u64>>(page_bits_.size());
     g_tracking_memory = this;
     AddVectoredExceptionHandler(1, WriteTrackingHandler);
+#endif
     if (std::getenv("MUA3_FAULT_STATS")) {
         fault_stats_ = true;
         owner_.assign(size_t(layout::kSpaceEnd >> 12), 0);
     }
     if (const char* e = std::getenv("MUA3_HOT_PAGES"); !e || *e != '0') { // on unless MUA3_HOT_PAGES=0
         hot_mode_ = true;
+#ifdef _WIN32
         hot_bits_ = std::vector<std::atomic<u64>>(page_bits_.size());
+#else
+        hot_bits_.Reset(page_bits_.size());
+#endif
     }
+#ifdef _WIN32
     LOG_INFO("Memory", "Guest address space reserved at host {:p}", (void*)base_);
+#else
+    LOG_INFO("Memory", "Game address block {:#x}-{:#x} ({} GB): code {:#x}, kernel map {:#x}, alias {:#x}, stack {:#x}, heap {:#x}",
+             reserve_begin_, reserve_end_, (reserve_end_ - reserve_begin_) >> 30, layout::kCodeBase, layout::kKernelMapBase,
+             layout::kAliasBase, layout::kStackBase, layout::kHeapBase);
+#endif
 }
 
 bool Memory::HandleWriteFault(uintptr_t host_addr) {
     const uintptr_t b = reinterpret_cast<uintptr_t>(base_);
+#ifdef _WIN32
     if (host_addr < b || host_addr >= b + layout::kSpaceEnd)
         return false;
+#else
+    if (host_addr < reserve_begin_ || host_addr >= reserve_end_)
+        return false;
+#endif
     const u64 page = (host_addr - b) >> 12;
     const u64 bit = 1ull << (page & 63);
     auto& tw = tracked_bits_[size_t(page >> 6)];
@@ -60,6 +156,7 @@ bool Memory::HandleWriteFault(uintptr_t host_addr) {
     // memory, so it can't fault here.
     std::lock_guard lk(track_mutex_);
     if (!(tw.load() & bit)) {
+#ifdef _WIN32
         // Another thread may have just unprotected it; if the page is writable now, retry.
         MEMORY_BASIC_INFORMATION mbi{};
         VirtualQuery(base_ + (page << 12), &mbi, sizeof(mbi));
@@ -68,6 +165,19 @@ bool Memory::HandleWriteFault(uintptr_t host_addr) {
         LOG_ERROR("Memory", "write fault at guest {:#x}: page {} and not write-tracked", host_addr - b,
                   mbi.State == MEM_COMMIT ? "read-only" : "not committed");
         return false;
+#else
+        // Another thread may have just unprotected it: a committed page that is not tracked is writable (nothing
+        // else here makes one read-only), so the write is retried. A page that keeps faulting is a real fault.
+        static thread_local u64 last_page = ~0ull;
+        static thread_local u32 repeats = 0;
+        repeats = last_page == page ? repeats + 1 : 0;
+        last_page = page;
+        if (IsValid(page << 12) && repeats < 64)
+            return true;
+        LOG_ERROR("Memory", "write fault at guest {:#x}: page {} and not write-tracked", host_addr - b,
+                  IsValid(page << 12) ? "not writable" : "not committed");
+        return false;
+#endif
     }
     for (auto& d : dirty_bits_)
         d[size_t(page >> 6)].fetch_or(bit);
@@ -87,8 +197,12 @@ bool Memory::HandleWriteFault(uintptr_t host_addr) {
             hot_promoted_++;
         }
     }
+#ifdef _WIN32
     DWORD old;
     VirtualProtect(base_ + (page << 12), 0x1000, PAGE_READWRITE, &old);
+#else
+    HostProtect(base_ + (page << 12), 0x1000, PROT_READ | PROT_WRITE);
+#endif
     tw.fetch_and(~bit);
     return true;
 }
@@ -116,8 +230,12 @@ void Memory::TrackWrites(u64 addr, u64 size, u32 channel) {
             run_start = p;
             in_run = true;
         } else if (!need && in_run) {
+#ifdef _WIN32
             DWORD old;
             VirtualProtect(base_ + (run_start << 12), (p - run_start) << 12, PAGE_READONLY, &old);
+#else
+            HostProtect(base_ + (run_start << 12), (p - run_start) << 12, PROT_READ);
+#endif
             in_run = false;
         }
     }
@@ -144,6 +262,22 @@ bool Memory::ConsumeDirty(u64 addr, u64 size, u32 channel) {
 
 // Compares a hot page with its copy and refreshes the copy: true if the bytes changed. Under SEH: the guest may have
 // unmapped the page (then: unchanged, and the copy is dropped).
+#ifndef _WIN32
+static bool __attribute__((noinline)) HotPageChanged(const u8* page, u8* copy, bool have_copy, bool& unmapped) {
+    sigjmp_buf probe;
+    if (sigsetjmp(probe, 1) != 0) { // the fault handler came back here
+        t_probe = nullptr;
+        unmapped = true;
+        return false;
+    }
+    t_probe = &probe;
+    const bool same = have_copy && std::memcmp(page, copy, 0x1000) == 0;
+    if (!same)
+        std::memcpy(copy, page, 0x1000);
+    t_probe = nullptr;
+    return !same;
+}
+#else
 static bool __declspec(noinline) HotPageChanged(const u8* page, u8* copy, bool have_copy, bool& unmapped) {
     __try {
         if (have_copy && std::memcmp(page, copy, 0x1000) == 0)
@@ -156,6 +290,7 @@ static bool __declspec(noinline) HotPageChanged(const u8* page, u8* copy, bool h
         return false;
     }
 }
+#endif
 
 void Memory::SubmitTick() {
     if (hot_mode_)
@@ -276,8 +411,13 @@ void Memory::MarkPages(u64 addr, u64 size, bool committed) {
 
 std::string Memory::DescribeHost(uintptr_t host) const {
     const uintptr_t b = reinterpret_cast<uintptr_t>(base_);
+#ifdef _WIN32
     if (host < b || host >= b + layout::kSpaceEnd)
         return {};
+#else
+    if (host < reserve_begin_ || host >= reserve_end_)
+        return {};
+#endif
     const u64 g = host - b;
     const char* region = g >= layout::kKernelMapBase                                      ? "kernel map"
                          : g >= layout::kStackBase                                        ? "stack"
@@ -306,8 +446,13 @@ std::string Memory::DescribeHost(uintptr_t host) const {
 }
 
 Memory::~Memory() {
+#ifdef _WIN32
     if (base_)
         VirtualFree(base_, 0, MEM_RELEASE);
+#else
+    if (reserve_begin_)
+        munmap(reinterpret_cast<void*>(reserve_begin_), reserve_end_ - reserve_begin_);
+#endif
 }
 
 bool Memory::IsValid(u64 addr, u64 size) const {
@@ -360,10 +505,20 @@ bool Memory::Map(u64 addr, u64 size, u32 state, u32 perm) {
         return true;
     if (addr + size > layout::kSpaceEnd || (addr & 0xFFF) || (size & 0xFFF))
         return false;
+#ifdef _WIN32
     if (!VirtualAlloc(base_ + addr, size, MEM_COMMIT, PAGE_READWRITE)) {
         LOG_ERROR("Memory", "Commit failed at {:#x} size {:#x} (err {})", addr, size, GetLastError());
         return false;
     }
+#else
+    // (inside the block only: anything else belongs to the host process. Pages there read as zero until written:
+    // fresh, or dropped by Unmap.)
+    if (addr < reserve_begin_ || addr + size > reserve_end_ || mprotect(base_ + addr, size, PROT_READ | PROT_WRITE) != 0) {
+        LOG_ERROR("Memory", "Commit failed at {:#x} size {:#x} ({})", addr, size,
+                  addr < reserve_begin_ || addr + size > reserve_end_ ? "outside the game's block" : std::strerror(errno));
+        return false;
+    }
+#endif
     Insert(addr, size, state, perm, 0);
     MarkPages(addr, size, true);
     used_ += size;
@@ -385,7 +540,12 @@ bool Memory::Unmap(u64 addr, u64 size) {
         for (auto& d : dirty_bits_)
             d[size_t(p >> 6)].fetch_and(~bit);
     }
+#ifdef _WIN32
     VirtualFree(base_ + addr, size, MEM_DECOMMIT);
+#else
+    if (addr >= reserve_begin_ && addr + size <= reserve_end_) // (drops the pages and makes the range inaccessible)
+        mmap(base_ + addr, common::AlignUp(size, 0x1000), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+#endif
     Insert(addr, size, MS_Free, MP_None, 0);
     used_ = used_ > size ? used_ - size : 0;
     return true;
@@ -394,10 +554,19 @@ bool Memory::Unmap(u64 addr, u64 size) {
 void Memory::SetState(u64 addr, u64 size, u32 state, u32 perm) {
     std::lock_guard lk(vma_mutex_);
     Insert(addr, size, state, perm, 0);
+#ifndef _WIN32
+    // Code runs where it is. It stays writable: the loader patches it, and hooks do later.
+    if ((perm & MP_X) && addr >= reserve_begin_ && addr + size <= reserve_end_)
+        HostProtect(base_ + addr, common::AlignUp(size, 0x1000), PROT_READ | PROT_WRITE | PROT_EXEC);
+#endif
 }
 
 void Memory::SetPerm(u64 addr, u64 size, u32 perm) {
     std::lock_guard lk(vma_mutex_);
+#ifndef _WIN32
+    if ((perm & MP_X) && addr >= reserve_begin_ && addr + size <= reserve_end_)
+        HostProtect(base_ + addr, common::AlignUp(size, 0x1000), PROT_READ | PROT_WRITE | PROT_EXEC);
+#endif
     SplitAt(addr);
     SplitAt(addr + size);
     for (auto it = vmas_.lower_bound(addr); it != vmas_.end() && it->first < addr + size; ++it)
@@ -454,6 +623,10 @@ MemoryInfo Memory::Query(u64 addr) {
 u64 Memory::FindFree(u64 region, u64 region_size, u64 size, u64 align) {
     std::lock_guard lk(vma_mutex_);
     u64 addr = common::AlignUp(region, align);
+#if defined(__ANDROID__)
+    if (region == layout::kKernelMapBase) // (callers ask for the console's 64 GB window)
+        region_size = std::min(region_size, layout::kKernelMapSize);
+#endif
     const u64 end = region + region_size;
     while (addr + size <= end) {
         auto it = vmas_.upper_bound(addr);

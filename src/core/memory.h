@@ -43,6 +43,22 @@ struct MemoryInfo {
 };
 static_assert(sizeof(MemoryInfo) == 0x28);
 
+#if defined(__ANDROID__)
+// Android: the game's code runs directly, so guest addresses are host addresses and the regions are wherever the
+// process had room. Memory's constructor reserves one block and sets these before anything reads them.
+namespace layout {
+constexpr u64 kSpaceBits = 39;
+constexpr u64 kSpaceEnd = 1ull << kSpaceBits; // (the page bitmaps cover this much: the block must end below it)
+inline u64 kCodeBase = 0, kAslrBase = 0, kAslrSize = 0, kAliasBase = 0, kHeapBase = 0, kStackBase = 0;
+inline u64 kKernelMapBase = 0;
+constexpr u64 kCodeSize = 0x0020000000ull;      // modules and the stub pool
+constexpr u64 kKernelMapSize = 0x00E0000000ull; // TLS, stacks, shared memory picked by the "kernel"
+constexpr u64 kAliasSize = 0x0100000000ull;
+constexpr u64 kStackSize = 0x0080000000ull;
+constexpr u64 kHeapSize = 0x0180000000ull;
+constexpr u64 kTotalMemory = 0xCD500000ull;
+} // namespace layout
+#else
 // 39-bit guest address space layout (application, no ASLR).
 namespace layout {
 constexpr u64 kSpaceBits = 39;
@@ -59,6 +75,30 @@ constexpr u64 kStackSize = 0x0080000000ull;
 constexpr u64 kKernelMapBase = 0x4000000000ull; // where the "kernel" picks addresses (TLS, shared memory)
 constexpr u64 kTotalMemory = 0xCD500000ull;     // application pool
 } // namespace layout
+#endif
+
+#if defined(__ANDROID__)
+// A zero-filled array whose pages exist only once touched (the page bitmaps: 16 MB each, mostly never used).
+template <typename T>
+class LazyArray {
+public:
+    LazyArray() = default;
+    LazyArray(const LazyArray&) = delete;
+    LazyArray& operator=(const LazyArray&) = delete;
+    ~LazyArray();
+    void Reset(size_t count);
+    T& operator[](size_t i) { return data_[i]; }
+    const T& operator[](size_t i) const { return data_[i]; }
+    size_t size() const { return count_; }
+
+private:
+    T* data_ = nullptr;
+    size_t count_ = 0;
+};
+using PageBits = LazyArray<std::atomic<u64>>;
+#else
+using PageBits = std::vector<std::atomic<u64>>;
+#endif
 
 class Memory {
 public:
@@ -141,8 +181,11 @@ private:
     void MarkPages(u64 addr, u64 size, bool committed);
 
     u8* base_ = nullptr;
-    std::vector<std::atomic<u64>> page_bits_; // 1 bit per committed 4 KiB page
-    std::vector<std::atomic<u64>> tracked_bits_, dirty_bits_[kDirtyChannels];
+    PageBits page_bits_; // 1 bit per committed 4 KiB page
+    PageBits tracked_bits_, dirty_bits_[kDirtyChannels];
+#if defined(__ANDROID__)
+    u64 reserve_begin_ = 0, reserve_end_ = 0; // the one block every guest address is in
+#endif
     std::mutex track_mutex_;
     // Write-fault statistics (MUA3_FAULT_STATS=1, under track_mutex_): which channels tracked each page (bit per
     // channel), and per faulting page its last fault frame, consecutive-frame streak and faults in the window.
@@ -162,7 +205,7 @@ private:
         u64 epoch = 0;        // the submit it was last compared in
     };
     bool hot_mode_ = false;
-    std::vector<std::atomic<u64>> hot_bits_;
+    PageBits hot_bits_;
     std::unordered_map<u64, HotPage> hot_; // by page
     std::atomic<u64> submit_epoch_{1};
     void CompareHot(u64 first, u64 last); // the hot pages in [first, last] not yet compared in this submit

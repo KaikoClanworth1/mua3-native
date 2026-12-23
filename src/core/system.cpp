@@ -160,6 +160,7 @@ bool System::Load(std::string& error) {
         memory_->SetState(addr + img->text_off, common::AlignUp(img->text_size, 0x1000), MS_Code, MP_RX);
         memory_->SetState(addr + img->ro_off, common::AlignUp(img->ro_size, 0x1000), MS_Code, MP_R);
         memory_->SetState(addr + img->data_off, size - img->data_off, MS_CodeData, MP_RW);
+        kernel_->Cpus().ModuleLoaded(name, addr, addr + img->text_off, img->text_size);
         LoadedModule mod;
         mod.name = name;
         mod.base = addr;

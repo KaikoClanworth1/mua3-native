@@ -1,10 +1,52 @@
 #include "loader/storage.h"
 
 #include <algorithm>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace loader {
 
+#ifndef _WIN32
+// handle_ holds the file descriptor + 1 (0: none).
+std::shared_ptr<FileStorage> FileStorage::Open(const fs::path& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return nullptr;
+    struct stat st {};
+    ::fstat(fd, &st);
+    auto s = std::shared_ptr<FileStorage>(new FileStorage());
+    s->handle_ = reinterpret_cast<void*>(intptr_t(fd) + 1);
+    s->size_ = u64(st.st_size);
+    return s;
+}
+
+FileStorage::~FileStorage() {
+    if (handle_)
+        ::close(int(reinterpret_cast<intptr_t>(handle_) - 1));
+}
+
+void FileStorage::Read(u64 offset, u8* dst, size_t size) const {
+    const int fd = int(reinterpret_cast<intptr_t>(handle_) - 1);
+    while (size) {
+        const ssize_t got = ::pread64(fd, dst, std::min<size_t>(size, 1u << 30), off64_t(offset));
+        if (got <= 0) {
+            if (got < 0 && errno == EINTR)
+                continue;
+            std::memset(dst, 0, size);
+            LOG_ERROR("Storage", "Short read at {:#x} ({} bytes missing)", offset, size);
+            return;
+        }
+        dst += got;
+        offset += u64(got);
+        size -= size_t(got);
+    }
+}
+#else
 std::shared_ptr<FileStorage> FileStorage::Open(const fs::path& path) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
@@ -39,6 +81,7 @@ void FileStorage::Read(u64 offset, u8* dst, size_t size) const {
         size -= chunk;
     }
 }
+#endif // _WIN32
 
 void MemoryStorage::Read(u64 offset, u8* dst, size_t size) const {
     if (offset >= data_.size()) {

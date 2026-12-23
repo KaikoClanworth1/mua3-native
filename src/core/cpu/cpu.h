@@ -7,6 +7,9 @@
 namespace core {
 class Memory;
 }
+#if defined(__aarch64__)
+#include "core/cpu/direct/guest_state.h"
+#endif
 namespace recomp {
 struct State;
 struct Table;
@@ -66,7 +69,15 @@ struct FunctionOverride {
     void (*host)(recomp::State&) = nullptr;
     bool direct = false;
     // Filled when the override is applied (recompiled code is verified lazily, before the first guest instruction).
+#if defined(__aarch64__) // (direct execution: a trampoline in guest memory, set once before the hook is live)
+    struct Original {
+        recomp::Fn fn;
+        recomp::Fn load(std::memory_order = std::memory_order_seq_cst) const { return fn; }
+        void store(recomp::Fn f, std::memory_order = std::memory_order_seq_cst) { fn = f; }
+    } original;
+#else
     std::atomic<void (*)(recomp::State&)> original{nullptr};
+#endif
     u8* ok = nullptr;
 };
 
@@ -83,6 +94,8 @@ public:
     // is ready, each of its functions that matches guest memory takes over its entry and resume points. Logs every
     // pc of a recompiled function the patches turned off that no module function covers.
     virtual void AddPatchModule(const recomp::Table* t, const char* name) {}
+    // A module's code is in guest memory, game patches and code mods applied, before anything runs it.
+    virtual void ModuleLoaded(const char* name, u64 base, u64 text, u64 text_size) {}
 };
 
 std::unique_ptr<CoreFactory> CreateDynarmicFactory(core::Memory& memory, size_t max_cores);
