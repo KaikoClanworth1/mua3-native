@@ -116,6 +116,7 @@ VulkanRenderer::~VulkanRenderer() {
 }
 
 // ---- pipelines built off the GPU thread
+static constexpr u64 kHeavyBuild = 128 << 10; // bytes of SPIR-V from which a compute kernel counts as a long build
 void VulkanRenderer::StartBuilders() {
     build_sync_ = std::getenv("MUA3_VK_SYNC_BUILD") != nullptr;
     // The compute kernels' memory helpers cover 8 windows; cut down to the windows a dispatch binds they are a
@@ -126,18 +127,24 @@ void VulkanRenderer::StartBuilders() {
         narrow_gmem_ = std::atoi(e) != 0;
     if (build_sync_)
         return;
-    const u32 n = display_.UnifiedMemory() ? 2 : 3;
+    const u32 n = display_.UnifiedMemory() ? 3 : 4;
     for (u32 i = 0; i < n; i++)
-        builders_.emplace_back([this] {
+        builders_.emplace_back([this, i] {
+            const bool heavy = i != 0; // (the first worker keeps to the short jobs)
             for (;;) {
                 std::function<void()> job;
                 {
                     std::unique_lock lk(build_mutex_);
-                    build_cv_.wait(lk, [&] { return build_quit_ || !build_jobs_.empty(); });
+                    build_cv_.wait(lk, [&] { return build_quit_ || !build_jobs_.empty() || (heavy && !heavy_jobs_.empty()); });
                     if (build_quit_)
                         return;
-                    job = std::move(build_jobs_.front());
-                    build_jobs_.pop_front();
+                    if (!build_jobs_.empty()) {
+                        job = std::move(build_jobs_.front());
+                        build_jobs_.pop_front();
+                    } else {
+                        job = std::move(heavy_jobs_.begin()->second);
+                        heavy_jobs_.erase(heavy_jobs_.begin());
+                    }
                 }
                 job();
                 {
@@ -149,16 +156,19 @@ void VulkanRenderer::StartBuilders() {
     LOG_INFO("Vulkan", "pipelines are built by {} worker threads{}", n, narrow_gmem_ ? "; compute kernels narrowed to their bound memory windows" : "");
 }
 
-void VulkanRenderer::QueueBuild(std::function<void()> job) {
-    if (build_sync_) {
+void VulkanRenderer::QueueBuild(std::function<void()> job, u64 cost) {
+    if (build_sync_ || build_inline_) {
         job();
         return;
     }
     {
         std::lock_guard lk(build_mutex_);
-        build_jobs_.push_back(std::move(job));
+        if (cost >= kHeavyBuild)
+            heavy_jobs_.emplace(cost, std::move(job));
+        else
+            build_jobs_.push_back(std::move(job));
     }
-    build_cv_.notify_one();
+    build_cv_.notify_all(); // (not _one: the first worker would swallow the news of a big kernel it never takes)
 }
 
 bool VulkanRenderer::AwaitBuild(const std::atomic<int>& state) {
@@ -206,22 +216,28 @@ void VulkanRenderer::LoadPipelineCache() {
     LOG_INFO("Vulkan", "pipeline cache: {} ({} KB)", data.empty() ? "new" : "from an earlier run", data.size() >> 10);
 }
 
-// Written by a thread of its own (the GPU thread only copies the data out): a slow disk never holds a frame up.
+// Written by a thread of its own: neither a slow disk nor a driver busy compiling holds a frame up.
 void VulkanRenderer::SavePipelineCache() {
     if (!pipeline_cache_ || pipelines_built_ == pipelines_saved_ || std::getenv("MUA3_VK_NO_PIPELINE_CACHE"))
         return;
-    pipelines_saved_ = pipelines_built_;
-    size_t size = 0;
-    if (vkGetPipelineCacheData(dev_, pipeline_cache_, &size, nullptr) != VK_SUCCESS || !size)
-        return;
-    auto data = std::make_shared<std::vector<u8>>(size);
-    if (vkGetPipelineCacheData(dev_, pipeline_cache_, &size, data->data()) != VK_SUCCESS)
-        return;
-    data->resize(size);
     static std::atomic<bool> writing{false};
     if (writing.exchange(true))
         return; // (the last save is still on its way to the disk: the next one carries these too)
-    std::thread([data, path = pipeline_cache_path_] {
+    pipelines_saved_ = pipelines_built_;
+    // (the data is fetched there too: a driver may hold the cache while a worker compiles with it)
+    std::thread([dev = dev_, cache = pipeline_cache_, path = pipeline_cache_path_] {
+        size_t size = 0;
+        auto data = std::make_unique<std::vector<u8>>();
+        if (vkGetPipelineCacheData(dev, cache, &size, nullptr) != VK_SUCCESS || !size) {
+            writing = false;
+            return;
+        }
+        data->resize(size);
+        if (vkGetPipelineCacheData(dev, cache, &size, data->data()) != VK_SUCCESS) {
+            writing = false;
+            return;
+        }
+        data->resize(size);
         std::error_code ec;
         fs::create_directories(path.parent_path(), ec);
         const fs::path tmp = path.string() + ".tmp";
@@ -970,6 +986,19 @@ bool VulkanRenderer::Compile(Shader& s, std::string hlsl) {
         LOG_ERROR("Vulkan", "shader {:016x} ({}): SPIR-V generation failed: {}", s.hash, stage_name, err);
         return false;
     }
+    // Debug: shader_override/<hash>.cs.spv replaces a compute kernel's module (same bindings; e.g. the dumped one
+    // put through spirv-opt on a PC, to see what a driver's compiler accepts).
+    static const bool spv_overrides = fs::exists("shader_override");
+    if (spv_overrides && s.stage == shader::Stage::Compute) {
+        const fs::path file = fs::path("shader_override") / fmt::format("{:016x}.cs.spv", s.hash);
+        std::error_code ec;
+        if (fs::exists(file, ec)) {
+            const auto bytes = common::ReadFile(file);
+            words.assign(bytes.size() / 4, 0);
+            std::memcpy(words.data(), bytes.data(), words.size() * 4);
+            LOG_INFO("Vulkan", "shader {:016x}: module from {} ({} KB)", s.hash, file.string(), bytes.size() >> 10);
+        }
+    }
     // One entry per binding (a texture's two samplers can share a register).
     std::sort(s.bindings.begin(), s.bindings.end(), [](auto& a, auto& b) { return a.binding < b.binding; });
     s.bindings.erase(std::unique(s.bindings.begin(), s.bindings.end(), [](auto& a, auto& b) { return a.binding == b.binding; }), s.bindings.end());
@@ -1006,18 +1035,18 @@ bool VulkanRenderer::Compile(Shader& s, std::string hlsl) {
         pli.setLayoutCount = 1;
         pli.pSetLayouts = &s.layout;
         vkCreatePipelineLayout(dev_, &pli, nullptr, &s.pipeline_layout);
-        QueueComputePipeline(s);
+        QueueComputePipeline(s, words.size() * 4);
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (shaders_.size() <= 20 || shaders_.size() % 100 == 0 || ms > 200)
+    if (shaders_.size() <= 20 || shaders_.size() % 100 == 0 || ms > 200 || (s.stage == shader::Stage::Compute && words.size() * 4 >= kHeavyBuild))
         LOG_INFO("Vulkan", "shader {:016x} ({}): {} KB of HLSL -> {} KB of SPIR-V in {:.1f} ms{} ({} shaders so far)", s.hash, stage_name,
                  hlsl.size() >> 10, (words.size() * 4) >> 10, ms, "", shaders_.size());
     return true;
 }
 
-void VulkanRenderer::QueueComputePipeline(Shader& s) {
+void VulkanRenderer::QueueComputePipeline(Shader& s, u64 code_bytes) {
     s.pipe_state = kBuilding;
-    QueueBuild([this, &s] {
+    QueueBuild([this, &s, code_bytes] {
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, s.module, "main", nullptr};
         ci.layout = s.pipeline_layout;
@@ -1027,14 +1056,15 @@ void VulkanRenderer::QueueComputePipeline(Shader& s) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count();
         if (r != VK_SUCCESS) {
             s.pipeline = VK_NULL_HANDLE;
-            LOG_ERROR("Vulkan", "compute shader {:016x}: no pipeline ({}) after {:.0f} ms: what it computes is missing", s.hash, int(r), ms);
+            LOG_ERROR("Vulkan", "compute shader {:016x} ({} KB of SPIR-V): no pipeline ({}) after {:.0f} ms: what it computes is missing", s.hash,
+                      code_bytes >> 10, int(r), ms);
             s.pipe_state.store(kFailed, std::memory_order_release);
             return;
         }
         if (ms > 100)
-            LOG_INFO("Vulkan", "compute shader {:016x}: pipeline built in {:.0f} ms", s.hash, ms);
+            LOG_INFO("Vulkan", "compute shader {:016x} ({} KB of SPIR-V): pipeline built in {:.0f} ms", s.hash, code_bytes >> 10, ms);
         s.pipe_state.store(kReady, std::memory_order_release);
-    });
+    }, code_bytes);
 }
 
 // A compute base program is only compiled when a dispatch runs it as it is.
@@ -1096,6 +1126,7 @@ VulkanRenderer::Shader* VulkanRenderer::BuildShader(shader::Stage stage, const u
     } else {
         s.ok = Compile(s, hlsl);
     }
+    s.big_text = hlsl.size() >= (512u << 10);
     shader_hlsl_[hash] = std::move(hlsl); // (kept: a variant is this text with other declarations)
     return &s;
 }
@@ -1103,12 +1134,15 @@ VulkanRenderer::Shader* VulkanRenderer::BuildShader(shader::Stage stage, const u
 // Integer vertex attributes and integer textures need integer-typed declarations in the shader (a float4
 // declaration would receive converted values): the same text with those declarations changed, as the Direct3D
 // renderer's ShaderCache::GetVariant makes it.
-VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds, u32 tex_uint, u32 tex_sint, u32 gmem_windows) {
+VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds, u32 tex_uint, u32 tex_sint, u32 gmem_windows, u32 fixed_swizzle,
+                                                   const u32* swizzles) {
     if (!base || !base->ok)
         return base;
     if (base->stage != shader::Stage::Compute || gmem_windows >= shader::kGmemWindows)
         gmem_windows = 0;
-    if (!attr_kinds && !tex_uint && !tex_sint && !gmem_windows) {
+    if (base->stage != shader::Stage::Compute || !base->big_text || !swizzles)
+        fixed_swizzle = 0;
+    if (!attr_kinds && !tex_uint && !tex_sint && !gmem_windows && !fixed_swizzle) {
         EnsureCompiled(*base);
         return base;
     }
@@ -1117,6 +1151,9 @@ VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds,
     vh = (vh ^ tex_sint) * 0xBF58476D1CE4E5B9ull;
     if (gmem_windows)
         vh = (vh ^ (0x474D454D00000000ull | gmem_windows)) * 0xBF58476D1CE4E5B9ull;
+    for (u32 t = 0; t < 32; t++)
+        if ((fixed_swizzle >> t) & 1)
+            vh = (vh ^ (0x5357000000000000ull | (u64(t) << 32) | swizzles[t])) * 0x9E3779B97F4A7C15ull;
     auto& slot = shaders_[vh];
     if (slot)
         return slot.get();
@@ -1179,6 +1216,39 @@ VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds,
             at = q + 9;
         }
     }
+    // A big compute kernel reads its table buffers thousands of times, each read through the component-order helper
+    // (inlined by a driver's compiler: a large part of the kernel). The variant has the bound buffers' orders
+    // written out instead: one line per buffer.
+    for (u32 t = 0; t < 32; t++) {
+        if (!((fixed_swizzle >> t) & 1))
+            continue;
+        const std::string tail = fmt::format(", tex_swizzle[{}].x)", t);
+        const std::string fixed = fmt::format("FixedSwizzle{}", t);
+        static const std::string name = "ApplySwizzle";
+        size_t count = 0;
+        for (size_t at = 0; (at = hlsl.find(tail, at)) != std::string::npos;) {
+            size_t open = at;
+            for (int depth = 1; open > 0 && depth;) {
+                open--;
+                depth += hlsl[open] == ')' ? 1 : hlsl[open] == '(' ? -1 : 0;
+            }
+            if (open < name.size() || hlsl.compare(open - name.size(), name.size(), name) != 0) {
+                at += tail.size();
+                continue;
+            }
+            hlsl.replace(at, tail.size(), ")");
+            hlsl.replace(open - name.size(), name.size(), fixed);
+            at += fixed.size() - name.size();
+            count++;
+        }
+        const size_t def = hlsl.find("float4 ApplySwizzle(float4 v, uint s) {");
+        if (!count || def == std::string::npos)
+            continue;
+        static const char* const part[8] = {"0.0f", "0.0f", "v.x", "v.y", "v.z", "v.w", "1.0f", "1.0f"};
+        const u32 sw = swizzles[t];
+        hlsl.insert(def, fmt::format("float4 {}(float4 v) {{ return float4({}, {}, {}, {}); }}\n", fixed, part[sw & 7], part[(sw >> 3) & 7],
+                                     part[(sw >> 6) & 7], part[(sw >> 9) & 7]));
+    }
     // Compute: the global memory helpers over the first `gmem_windows` windows only (the rest are never bound for
     // this dispatch). Only inside the helpers: the program's own code may hold switches too.
     if (gmem_windows) {
@@ -1210,7 +1280,7 @@ VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds,
         }
     }
     s.ok = Compile(s, std::move(hlsl));
-    if (shaders_.size() % 50 == 0 || !s.ok)
+    if (shaders_.size() % 50 == 0 || !s.ok || fixed_swizzle)
         LOG_INFO("Vulkan", "variant {:016x} of {:016x} (attribute kinds {:#x}, textures uint {:#x} sint {:#x}){}", vh, base->hash, attr_kinds, tex_uint,
                  tex_sint, s.ok ? "" : ": failed");
     return &s;
