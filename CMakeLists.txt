@@ -15,7 +15,9 @@ if (MSVC)
 endif()
 
 # ---- externals -------------------------------------------------------------
-set(EXT ${CMAKE_SOURCE_DIR}/external)
+# (MUA3_EXTERNAL_DIR: a git worktree builds against the main checkout's external/ without a copy or a link)
+set(MUA3_EXTERNAL_DIR "${CMAKE_SOURCE_DIR}/external" CACHE PATH "Folder with the fetched dependencies (scripts/fetch-deps.sh)")
+set(EXT ${MUA3_EXTERNAL_DIR})
 
 # Boost (headers only, used by dynarmic)
 add_library(Boost::boost INTERFACE IMPORTED GLOBAL)
@@ -32,14 +34,14 @@ set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
 set(DYNARMIC_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
 set(DYNARMIC_USE_BUNDLED_EXTERNALS ON CACHE BOOL "" FORCE)
 set(DYNARMIC_FRONTENDS "A64" CACHE STRING "" FORCE)
-add_subdirectory(${EXT}/dynarmic EXCLUDE_FROM_ALL)
+add_subdirectory(${EXT}/dynarmic ${CMAKE_BINARY_DIR}/external/dynarmic EXCLUDE_FROM_ALL)
 
 # SDL3 (window, gamepad, optional audio)
 set(SDL_SHARED OFF CACHE BOOL "" FORCE)
 set(SDL_STATIC ON CACHE BOOL "" FORCE)
 set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
 set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
-add_subdirectory(${EXT}/SDL EXCLUDE_FROM_ALL)
+add_subdirectory(${EXT}/SDL ${CMAKE_BINARY_DIR}/external/SDL EXCLUDE_FROM_ALL)
 
 # Dear ImGui (launcher + debug overlay)
 add_library(imgui STATIC

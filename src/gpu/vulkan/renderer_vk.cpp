@@ -266,7 +266,7 @@ bool Replace(std::string& s, const std::string& from, const std::string& to) {
 } // namespace
 
 // ================================================================ device helpers
-VulkanRenderer::VulkanRenderer(android::VkDisplay& display) : display_(display), dev_(display.Device()) {
+VulkanRenderer::VulkanRenderer(VkDisplay& display) : display_(display), dev_(display.Device()) {
     pCmdBeginRendering = reinterpret_cast<PFN_vkCmdBeginRendering>(vkGetDeviceProcAddr(dev_, "vkCmdBeginRendering"));
     pCmdEndRendering = reinterpret_cast<PFN_vkCmdEndRendering>(vkGetDeviceProcAddr(dev_, "vkCmdEndRendering"));
     pCmdSetCullMode = reinterpret_cast<PFN_vkCmdSetCullMode>(vkGetDeviceProcAddr(dev_, "vkCmdSetCullMode"));
@@ -470,6 +470,9 @@ void VulkanRenderer::BeginFrame() {
     for (Buffer& b : f.big_staging)
         DestroyBuffer(b);
     f.big_staging.clear();
+    for (Buffer& b : f.retired_buffers)
+        DestroyBuffer(b);
+    f.retired_buffers.clear();
     vkResetCommandPool(dev_, f.pool, 0);
     vkResetDescriptorPool(dev_, f.descriptors, 0);
     f.uniform.used = f.vertex.used = f.staging.used = 0;
@@ -1634,6 +1637,121 @@ void VulkanRenderer::Draw() {
     drawn_++;
 }
 
+// ================================================================ pictures of targets (tests, debugging)
+void VulkanRenderer::QueueDump(Surface& s, const fs::path& path) {
+    EndPass();
+    VkCommandBuffer cmd = Cur().draw;
+    Dump d;
+    d.path = path;
+    d.format = s.img.format;
+    d.width = s.img.width, d.height = s.img.height;
+    d.depth = s.depth;
+    d.buffer = MakeBuffer(u64(d.width) * d.height * 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    const VkImageLayout before = s.img.layout;
+    Transition(cmd, s.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy r{};
+    r.imageSubresource = {VkImageAspectFlags(s.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 0, 1};
+    r.imageExtent = {d.width, d.height, 1};
+    vkCmdCopyImageToBuffer(cmd, s.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.buffer.buffer, 1, &r);
+    if (before != VK_IMAGE_LAYOUT_UNDEFINED)
+        Transition(cmd, s.img, before);
+    dumps_.push_back(std::move(d));
+}
+
+void VulkanRenderer::WriteDumps() {
+    auto half = [](u16 h) {
+        const u32 e = (h >> 10) & 31, m = h & 1023;
+        float v = e == 0 ? std::ldexp(float(m), -24) : e == 31 ? 65504.0f : std::ldexp(float(m | 1024), int(e) - 25);
+        return (h & 0x8000) ? -v : v;
+    };
+    auto to8 = [](float v) { return u8(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f); };
+    auto small_float = [](u32 bits, u32 mant_bits) { // the 11- and 10-bit floats of B10G11R11
+        const u32 e = bits >> mant_bits, m = bits & ((1u << mant_bits) - 1);
+        return e == 0 ? std::ldexp(float(m), -14 - int(mant_bits)) : std::ldexp(float(m | (1u << mant_bits)), int(e) - 15 - int(mant_bits));
+    };
+    for (Dump& d : dumps_) {
+        const u32 w = d.width, h = d.height;
+        const u32 row = (w * 3 + 3) & ~3u;
+        std::vector<u8> out(54 + size_t(row) * h);
+        u8* hd = out.data();
+        hd[0] = 'B', hd[1] = 'M';
+        const u32 size = u32(out.size()), off = 54, ihs = 40, planes_bpp = 1 | (24 << 16);
+        const s32 sw = s32(w), sh = -s32(h); // (top-down)
+        std::memcpy(hd + 2, &size, 4), std::memcpy(hd + 10, &off, 4), std::memcpy(hd + 14, &ihs, 4);
+        std::memcpy(hd + 18, &sw, 4), std::memcpy(hd + 22, &sh, 4), std::memcpy(hd + 26, &planes_bpp, 4);
+        const u8* src = d.buffer.map;
+        bool known = true;
+        for (u32 y = 0; y < h && known; y++) {
+            u8* o = out.data() + 54 + size_t(y) * row;
+            for (u32 x = 0; x < w; x++, o += 3) {
+                const size_t i = size_t(y) * w + x;
+                u8 r = 0, g = 0, b = 0;
+                switch (d.format) {
+                case VK_FORMAT_R8G8B8A8_UNORM:
+                case VK_FORMAT_R8G8B8A8_SRGB: r = src[i * 4], g = src[i * 4 + 1], b = src[i * 4 + 2]; break;
+                case VK_FORMAT_B8G8R8A8_UNORM:
+                case VK_FORMAT_B8G8R8A8_SRGB: b = src[i * 4], g = src[i * 4 + 1], r = src[i * 4 + 2]; break;
+                case VK_FORMAT_A2B10G10R10_UNORM_PACK32: {
+                    u32 v;
+                    std::memcpy(&v, src + i * 4, 4);
+                    r = u8((v & 1023) >> 2), g = u8(((v >> 10) & 1023) >> 2), b = u8(((v >> 20) & 1023) >> 2);
+                    break;
+                }
+                case VK_FORMAT_B10G11R11_UFLOAT_PACK32: {
+                    u32 v;
+                    std::memcpy(&v, src + i * 4, 4);
+                    r = to8(small_float(v & 2047, 6)), g = to8(small_float((v >> 11) & 2047, 6)), b = to8(small_float(v >> 22, 5));
+                    break;
+                }
+                case VK_FORMAT_R16G16B16A16_SFLOAT: {
+                    u16 v[4];
+                    std::memcpy(v, src + i * 8, 8);
+                    r = to8(half(v[0])), g = to8(half(v[1])), b = to8(half(v[2]));
+                    break;
+                }
+                case VK_FORMAT_R32G32B32A32_SFLOAT: {
+                    float v[4];
+                    std::memcpy(v, src + i * 16, 16);
+                    r = to8(v[0]), g = to8(v[1]), b = to8(v[2]);
+                    break;
+                }
+                case VK_FORMAT_R16G16_SFLOAT: {
+                    u16 v[2];
+                    std::memcpy(v, src + i * 4, 4);
+                    r = to8(half(v[0]) * 0.5f + 0.5f), g = to8(half(v[1]) * 0.5f + 0.5f);
+                    break;
+                }
+                case VK_FORMAT_R8_UNORM: r = g = b = src[i]; break;
+                case VK_FORMAT_R8G8_UNORM: r = src[i * 2], g = src[i * 2 + 1]; break;
+                case VK_FORMAT_R16_SFLOAT: {
+                    u16 v;
+                    std::memcpy(&v, src + i * 2, 2);
+                    r = g = b = to8(half(v));
+                    break;
+                }
+                case VK_FORMAT_R32_SFLOAT:
+                case VK_FORMAT_D32_SFLOAT:
+                case VK_FORMAT_D32_SFLOAT_S8_UINT: { // (the depth aspect copies as 32-bit floats)
+                    float v;
+                    std::memcpy(&v, src + i * 4, 4);
+                    r = g = b = to8(d.depth ? std::pow(v, 64.0f) : v); // (depth: spread the far end out)
+                    break;
+                }
+                case VK_FORMAT_D16_UNORM: r = g = b = src[i * 2 + 1]; break;
+                default: known = false; break;
+                }
+                o[0] = b, o[1] = g, o[2] = r;
+            }
+        }
+        if (!known)
+            LOG_WARN("Vulkan", "no picture of {}: format {} is not written yet", d.path.string(), int(d.format));
+        else if (common::WriteFile(d.path, out))
+            LOG_INFO("Renderer", "Saved frame to {}", d.path.string());
+        DestroyBuffer(d.buffer);
+    }
+    dumps_.clear();
+}
+
 // ================================================================ present
 void VulkanRenderer::Present(const PresentInfo& p) {
     frame_counter_++;
@@ -1690,6 +1808,22 @@ void VulkanRenderer::Present(const PresentInfo& p) {
         b.dstAccessMask = 0;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     }
+    {
+        std::lock_guard lk(shot_mutex_);
+        if (!shot_path_.empty() && shown) {
+            QueueDump(*shown, shot_path_);
+            shot_path_.clear();
+        }
+    }
+    if (dump_surfaces_.exchange(false)) {
+        std::error_code ec;
+        fs::create_directories("rt_dump", ec);
+        u32 n = 0;
+        for (auto& [va, s] : surfaces_)
+            if (s && s->img.image)
+                QueueDump(*s, fmt::format("rt_dump/surf_{:02}_{:x}_{}x{}_{:x}{}{}.bmp", n++, s->gpu_va, s->img.width, s->img.height, s->format,
+                                          s->depth ? "_depth" : "", s.get() == shown ? "_present" : ""));
+    }
     vkEndCommandBuffer(f.upload);
     vkEndCommandBuffer(f.draw);
     const VkCommandBuffer cmds[2] = {f.upload, f.draw};
@@ -1709,6 +1843,10 @@ void VulkanRenderer::Present(const PresentInfo& p) {
         LOG_ERROR("Vulkan", "vkQueueSubmit failed ({})", int(r));
     if (have)
         display_.Present(index, f.rendered);
+    if (!dumps_.empty()) {
+        vkWaitForFences(dev_, 1, &f.fence, VK_TRUE, UINT64_MAX);
+        WriteDumps();
+    }
     f.begun = false;
     frame_index_ = (frame_index_ + 1) % u32(frames_.size());
     if (frame_counter_ % 600 == 0)

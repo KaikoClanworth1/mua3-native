@@ -1,27 +1,29 @@
-// The Vulkan renderer (Android): gpu::Renderer over Vulkan 1.3, mirroring what gpu/d3d11/renderer_d3d11.cpp does
-// for the game's draws. docs/android_plan.md, step 3.
+// The Vulkan renderer (PC and Android): gpu::Renderer over Vulkan 1.3, mirroring what gpu/d3d11/renderer_d3d11.cpp
+// does for the game's draws.
 //
 // Everything here runs on the GPU thread, the swapchain included. One command buffer pair per frame: texture and
 // buffer uploads go into the first, draws into the second, both submitted at Present.
 #pragma once
 #include <array>
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
 #include <vulkan/vulkan.h>
 
-#include "android/vk_display.h"
 #include "gpu/dxbc/spirv.h"
 #include "gpu/gpu.h"
 #include "gpu/renderer.h"
 #include "gpu/shader/translator.h"
+#include "gpu/vulkan/vk_display.h"
 
 namespace gpu {
 
 class VulkanRenderer final : public Renderer {
 public:
-    explicit VulkanRenderer(android::VkDisplay& display);
+    explicit VulkanRenderer(VkDisplay& display);
     ~VulkanRenderer() override;
 
     void ClearColor(u32 rt, const float color[4]) override;
@@ -31,6 +33,16 @@ public:
     void InvalidateRegion(u64 gpu_va, u64 size) override;
     u64 CodeGeneration() const override { return code_generation_; }
     void CheckShaderCode() override;
+
+    // ---- test and debug aids (any thread)
+    // The next presented frame, at the game's own size, as a .bmp (mua3_cmd "shot").
+    void RequestFrameShot(const fs::path& path) {
+        std::lock_guard lk(shot_mutex_);
+        shot_path_ = path;
+    }
+    // Every render target into rt_dump/ at the next present (mua3_cmd "dumprt").
+    std::atomic<bool> dump_surfaces_{false};
+    u64 FramesShown() const { return frame_counter_; }
 
 private:
     struct Buffer {
@@ -86,6 +98,7 @@ private:
         std::vector<Buffer> big_staging;   // uploads too large for the ring: freed when the frame comes round again
         std::vector<Image> retired_images; // replaced surfaces and textures, likewise
         std::vector<VkImageView> retired_views;
+        std::vector<Buffer> retired_buffers;
         bool begun = false;
     };
 
@@ -124,8 +137,21 @@ private:
                           const std::vector<VkVertexInputAttributeDescription>& va, u32 color_count, const VkFormat* color_formats,
                           VkFormat depth_format);
     void ForgetCode();
+    // Copies a target's texels out at the end of this frame's commands; written to `path` once the frame has run.
+    void QueueDump(Surface& s, const fs::path& path);
+    void WriteDumps();
+    struct Dump {
+        Buffer buffer;
+        fs::path path;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        u32 width = 0, height = 0;
+        bool depth = false;
+    };
+    std::vector<Dump> dumps_;
+    std::mutex shot_mutex_;
+    fs::path shot_path_;
 
-    android::VkDisplay& display_;
+    VkDisplay& display_;
     VkDevice dev_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem_props_{};
     VkPhysicalDeviceLimits limits_{};

@@ -39,11 +39,13 @@
 #include "gpu/shader/harvest.h"
 #include "gpu/gpu.h"
 #include "gpu/nvn_encoder.h"
+#include "gpu/vulkan/renderer_vk.h"
 #include "platform/platform.h"
 
 namespace {
 
 gpu::D3D11Renderer* g_renderer = nullptr;
+gpu::VulkanRenderer* g_vk_renderer = nullptr; // (MUA3_RENDERER=vulkan: g_renderer and g_display stay null)
 // "Graphics device was reset" toast after a device-lost recovery (platform::Display::RecoverDevice), until then.
 std::chrono::steady_clock::time_point g_device_toast_until{};
 platform::Display* g_display = nullptr;
@@ -257,6 +259,94 @@ void DrawOverlay(const core::Config& cfg, platform::Input& input, bool& show) {
 }
 
 u64 ParseButtons(const std::string& btns);
+void PollCommandFile(platform::Input* input);
+void RunInputScript(const fs::path& path, bool diagnostics);
+
+// MUA3_RENDERER=vulkan (development, until the GRAPHICS menu offers it): the game drawn by the Vulkan renderer
+// (gpu/vulkan) instead of Direct3D 11. The renderer shows its frames itself, from the GPU thread; this loop only
+// handles the window's events, input and the test command file. No overlay and no in-game window settings yet.
+int RunVulkan(core::Config& cfg, core::System& sys, const fs::path& input_script, bool diagnostics, int watch_seconds) {
+    if (!gpu::VkDisplay::LibraryPresent()) {
+        LOG_ERROR("Main", "MUA3_RENDERER=vulkan, but this PC has no Vulkan library (vulkan-1.dll)");
+        MessageBoxA(nullptr, "This PC has no Vulkan support (vulkan-1.dll is missing). Update the graphics driver, or use Direct3D 11.",
+                    "MUA3 Native", MB_ICONERROR);
+        return 1;
+    }
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {
+        LOG_ERROR("Main", "SDL_Init failed: {}", SDL_GetError());
+        return 1;
+    }
+    const bool test_instance = std::getenv("MUA3_HEADLESS") != nullptr;
+    SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_VULKAN;
+    if (test_instance)
+        flags |= SDL_WINDOW_HIDDEN;
+    SDL_Window* window = SDL_CreateWindow("Marvel Ultimate Alliance 3: The Black Order (Vulkan)", cfg.width, cfg.height, flags);
+    if (!window) {
+        LOG_ERROR("Main", "SDL_CreateWindow failed: {}", SDL_GetError());
+        return 1;
+    }
+    static gpu::VkDisplay display; // (static: the GPU thread uses them until the process ends)
+    std::string error;
+    display.SetVsync(cfg.vsync);
+    if (!display.Init(window, error)) {
+        LOG_ERROR("Main", "Vulkan: {}", error);
+        MessageBoxA(nullptr, ("The Vulkan renderer could not start: " + error).c_str(), "MUA3 Native", MB_ICONERROR);
+        return 1;
+    }
+    if (cfg.fullscreen && !test_instance)
+        SDL_SetWindowFullscreen(window, true);
+    platform::Input input;
+    input.Init(cfg.input, cfg.camera_speed, cfg.button_layout);
+    input.SetMouseCamera(cfg.mouse_camera, cfg.mouse_sensitivity);
+    input.SetDeadzones(cfg.left_deadzone, cfg.right_deadzone);
+    input.SetKeyboardOwnPlayer(cfg.keyboard_own_player);
+    platform::Audio().Init(cfg.audio, cfg.mute ? 0 : cfg.volume);
+    hle::SetAudioOutput([](const s16* pcm, size_t frames) { platform::Audio().Push(pcm, frames); },
+                        [] { return platform::Audio().Queued(); });
+    static gpu::VulkanRenderer renderer(display);
+    gpu::G().SetRenderer(&renderer);
+    gpu::InstallNvnEncoder(gpu::G());
+    g_vk_renderer = &renderer;
+    sys.Start();
+    if (!input_script.empty())
+        std::thread([input_script, diagnostics] { RunInputScript(input_script, diagnostics); }).detach();
+    const bool read_pads = !test_instance || std::getenv("MUA3_TEST_PADS") != nullptr;
+    auto next_dump = std::chrono::steady_clock::now() + std::chrono::seconds(watch_seconds);
+    bool quit = false, focused = true;
+    while (!quit && !sys.ExitRequested()) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            switch (e.type) {
+            case SDL_EVENT_QUIT:
+            case SDL_EVENT_WINDOW_CLOSE_REQUESTED: quit = true; break;
+            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: display.NoteResize(); break;
+            case SDL_EVENT_WINDOW_FOCUS_GAINED: focused = true; break;
+            case SDL_EVENT_WINDOW_FOCUS_LOST: focused = false; break;
+            case SDL_EVENT_KEY_DOWN:
+                if (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))
+                    SDL_SetWindowFullscreen(window, !(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN));
+                break;
+            default: break;
+            }
+        }
+        if (!g_script_active && read_pads && input_script.empty())
+            input.Update(focused);
+        input.MouseCamera(window, focused);
+        PollCommandFile(&input);
+        SDL_Delay(4);
+        if (watch_seconds > 0 && std::chrono::steady_clock::now() >= next_dump) {
+            sys.Kern().DumpAllThreads();
+            next_dump += std::chrono::seconds(watch_seconds);
+        }
+    }
+    LOG_INFO("Main", "{}", sys.ExitRequested() ? "Quit Game chosen in the game menu, exiting" : "Window closed, exiting");
+    if (read_pads)
+        input.StopRumble();
+    platform::Audio().Shutdown();
+    std::fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), 0);
+    return 0;
+}
 
 // Test aid: external control channel. Each line of mua3_cmd.txt is executed then the file is deleted:
 //   press <BUTTON>[+BUTTON...] [hold_ms]     tap buttons on player 1
@@ -392,6 +482,10 @@ void PollCommandFile(platform::Input* input) {
                 g_script_active = false;
             } else if (cmd == "shot" && g_renderer) {
                 g_renderer->RequestFrameShot(fs::u8path(arg));
+            } else if (cmd == "shot" && g_vk_renderer) {
+                g_vk_renderer->RequestFrameShot(fs::u8path(arg));
+            } else if (cmd == "dumprt" && g_vk_renderer) {
+                g_vk_renderer->dump_surfaces_ = true;
             } else if (cmd == "shotui" && g_display) { // the window as shown, overlay included
                 g_display->capture_path = fs::u8path(arg);
             } else if (cmd == "chapter") { // chapter <N> [S:P]: the debug save's next CONTINUE (MUA3_DEBUG_STAGE only)
@@ -1003,6 +1097,9 @@ int main(int argc, char** argv) {
             }
         }
     }
+
+    if (const char* r = std::getenv("MUA3_RENDERER"); r && !_stricmp(r, "vulkan"))
+        return RunVulkan(cfg, sys, input_script, !diag_dir.empty(), watch_seconds);
 
     platform::Display display;
     const bool display_ok = display.Init(cfg, "Marvel Ultimate Alliance 3: The Black Order");
