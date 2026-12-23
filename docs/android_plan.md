@@ -227,3 +227,17 @@ merges it for renderer updates.
 
 Open here: the install from a dump on the phone (built, being tested), settings, report a problem, updates, movies,
 menu label text, the heat in levels, the controls' fade with a controller, one unexplained pause menu.
+
+## Status 2026-12-23, afternoon: the launcher driven through its own screens; the Vulkan chat's first stage on the phone
+
+- **Install, all through the UI** (cover screen, taps only): prod.keys and three dumps picked in Android's file
+  chooser, Install, Check, Remove (saves kept), install from nothing, Cancel, install again. All work. The dumps are
+  read in place through the chooser's descriptors.
+- **Fixed on the way:** an install that was stopped or failed left Play available on a half-written game. An install
+  now leaves a marker (`game/.installing`) until it completes.
+- **Test aid:** `--es pick_folder <folder>` opens the chooser in that folder of the shared storage.
+- **Vulkan stage 6ee483b merged** (f261928): builds unchanged; heroes in colour and lighting right in ST010.
+  First entry into the level is a black screen for about 2.5 minutes while the Adreno driver builds the large compute
+  pipelines; with the pipeline cache from that run the second start is quick. One kernel (dc62beb5216b5e30) fails
+  every run and one hero hangs upside down. 31-36 fps cool, 22-24 fps at thermal status 3. Reported to the Vulkan chat.
+- **Open:** the launcher's settings and report pages, a long first install with the screen off, movies, heat.
