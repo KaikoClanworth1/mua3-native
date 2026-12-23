@@ -649,8 +649,8 @@ extern "C" void mua3_signal_handler(int sig, siginfo_t* info, void* ucv) {
         LOG_ERROR("CPU", "signal {} in guest code at {:#x}, fault address {:#x}", sig, pc, addr);
         CoreOf(c).cb_.exception(pc, sig);
     }
-    LOG_ERROR("CPU", "signal {} at host pc {:#x}, fault address {:#x}", sig, pc, addr);
-    // Not ours: the handler that was there before (the runtime's, then the system's crash reporter).
+    // Not ours: the handler that was there before (the Android runtime's, then the system's crash reporter). The
+    // runtime raises these on purpose in its own threads (null checks, its garbage collector): nothing is logged.
     const KernelSigaction& old = sig == SIGSEGV ? g_old_segv : sig == SIGBUS ? g_old_bus : sig == SIGILL ? g_old_ill : g_old_trap;
     if (old.handler && old.handler != reinterpret_cast<void*>(SIG_DFL) && old.handler != reinterpret_cast<void*>(SIG_IGN)) {
         if (old.flags & SA_SIGINFO)
