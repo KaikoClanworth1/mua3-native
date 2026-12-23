@@ -69,3 +69,34 @@ temperature (37.5 C or less).
 Android's cached list, which only changes when the thermal status changes; they show the last status step, not the
 live sensor. The thermal status itself was right. From here on the script reads the live sensor ("Current temperatures
 from HAL") and starts each run at 33 C or less; an idle phone on its charger sits near 31 C.
+
+## The table-buffer wait, 2026-12-23 night
+
+All rows: cover screen, scene drawn at 1280x720 (render scale 2/3, `MUA3_VK_SCALE3=2`) with the HUD at full size unless
+the row says 1920x1080; on the charger; started at skin 33 C; 150 s of fight to warm up, then 90 s measured. Not yet the
+warm (10 minute) measure the goal asks for.
+
+| Scene | Vulkan stage | Scene size | fps avg / worst 5 s | late % | GPU busy, clock | GPU time a frame | Skin at the end |
+|---|---|---|---|---|---|---|---|
+| ch 2 ST020 | 56a239c | 1280x720 | 20.3 / 13.8 | 95 | clock fell 900 -> 342 MHz | - | 38 C |
+| ch 1 ST010 | 56a239c | 1280x720 | about 52 / 47 in the fight | - | 730-1100 MHz | - | - |
+| ch 9 ST090 | 56a239c | 1280x720 | 43.4 / 21.0 | 32 | - | - | - |
+| ch 11 ST112 | 56a239c | 1280x720 | 29.3 / 13.2 | - | 342 MHz | - | 38 C |
+| ch 2 ST020 | 4964cfd | 1280x720 | 48.4 / 43.0 | 62 | 98 %, 696 MHz | 22.7 ms, 109 passes | 44.8 C (status 2) |
+| ch 2 ST020 | 4964cfd | 1920x1080 | 29.4 / 23.4 | 90 | 96 %, 717 MHz | 40.5 ms, 149 passes | 44.9 C (status 3) |
+| ch 11 ST112 | 4964cfd | 1280x720 | 55.0 / 47.5 | 19 | 86 %, 711 MHz | 16.6 ms, 54 passes | 44.5 C (status 3) |
+
+- **What held ST020 and ST112 back on 56a239c** was a wait, not heat: the renderer waited about 15 ms a frame for a
+  table buffer read from the game's memory. While it waited the GPU idled and Android lowered its clock to 342 MHz,
+  which made every wait longer. Stage 4964cfd serves those tables by a copy on the GPU; the wait reads 0.00 ms.
+- **Now the GPU is the limit**, and heat with it: at 98 % busy the clock settles near 700 MHz and the skin reaches
+  44-45 C (thermal status 2-3) within four minutes from 33 C. The scene's colour + depth pass is 10.8 ms of the
+  22.7 ms, still cut into 9.6 spans.
+- **CPU, ST020 at 1280x720:** renderer thread 11.4 ms a frame, busiest game thread 8.7, the game's main thread 6.8; 1.6
+  cores in all. No thread spins.
+- **Copy-back thinning (`MUA3_VK_COPYBACK_THIN=1`, a measuring switch):** 47.8 fps against 48.4, no gain.
+- **The ch 1 number on 56a239c** first read 53.8: the heroes died and 25 s of the game-over fade were counted. The
+  script now counts only frames of the fight (150 draws or more) and reports the share as `fight_pct`.
+- **A locked phone:** during a cool-down of more than ten minutes the phone locks itself and a game started then gets
+  no surface. Test builds (debuggable) started with `MUA3_OVER_LOCK` show the game above the lock screen; the phone
+  stays locked. Players' builds ignore it.

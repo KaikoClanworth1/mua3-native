@@ -5,6 +5,7 @@
 // Test aids (adb shell am start -n <app>/.BootActivity ...):
 //   --ez play true                       straight into the game (other MUA3_* extras go on to it)
 //   --es pick_folder MUA3Test   the file chooser opens in that folder of the shared storage
+//   --es MUA3_OVER_LOCK 1                (test builds) the game shows above the lock screen
 //   --es install_files a.nsp,b.nsp --es install_keys prod.keys [--es install_out folder]
 //                                        install from files inside the app's folder
 

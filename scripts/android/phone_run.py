@@ -156,7 +156,8 @@ def thread_cpu(pid):
 
 def sample(pid):
     out = sh("cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage /sys/class/kgsl/kgsl-3d0/clock_mhz; "
-             "dumpsys thermalservice | grep -m1 'Thermal Status'; dumpsys thermalservice | sed -n '/Current temperatures from HAL/,/Current cooling/p' | grep -E 'mName=(SKIN|AP|BAT),'", timeout=20)
+             "dumpsys thermalservice | grep -m1 'Thermal Status'; dumpsys thermalservice | sed -n '/Current temperatures from HAL/,/Current cooling/p' | grep -E 'mName=(SKIN|AP|BAT),'; "
+             "dumpsys battery | grep -E '^  (current now|voltage|status|AC powered|USB powered|Wireless powered):'", timeout=20)
     s = {'t': time.time()}
     if m := re.search(r'(\d+) %', out):
         s['gpu_busy'] = int(m[1])
@@ -166,6 +167,11 @@ def sample(pid):
         s['thermal'] = int(m[1])
     for name, value in re.findall(r'mValue=([\d.]+).*?mName=(\w+)', out):
         s.setdefault('temp_' + value.lower(), float(name))
+    if m := re.search(r'current now: (-?\d+)', out):
+        s['battery_ma'] = int(m[1]) / 1000.0  # (this phone reports microamps; near 0 while a charger feeds it)
+    if m := re.search(r'voltage: (\d+)', out):
+        s['battery_mv'] = int(m[1])
+    s['charger'] = 'powered: true' in out
     s['threads'] = thread_cpu(pid)
     return s
 
@@ -174,9 +180,15 @@ def measure(lines, samples, t_start, t_end):
     r = {}
     fps, p50, p99, worst, late, busy, draw = [], [], [], [], [], [], []
     gpu_thread, last_gpu_line = [], None
+    draws, skipped = 999, 0  # only the fight counts: a game-over fade or a menu draws far less and runs fast
     for line in lines:
+        if m := re.search(r'recorded stream, per submit: \d+ commands, (\d+) draws', line):
+            draws = int(m[1])
         t = stamp(line)
         if t is None or t < t_start or t > t_end:
+            continue
+        if draws < 150:
+            skipped += 'Presenting: ' in line
             continue
         if m := re.search(r'Presenting: ([\d.]+) fps.*gpu busy (\d+)% \(draw (\d+)%\).*p50 ([\d.]+) p99 ([\d.]+) max ([\d.]+)(?: late ([\d.]+)%)?', line):
             fps.append(float(m[1])), busy.append(int(m[2])), draw.append(int(m[3]))
@@ -189,6 +201,7 @@ def measure(lines, samples, t_start, t_end):
     if not fps:
         return {'error': 'no frames in the measured part'}
     r['seconds'] = round(t_end - t_start)
+    r['fight_pct'] = round(100.0 * len(fps) / (len(fps) + skipped))
     r['fps_avg'] = round(statistics.mean(fps), 1)
     r['fps_worst_5s'] = min(fps)
     r['ms_p50'] = round(statistics.median(p50), 2)
@@ -201,6 +214,11 @@ def measure(lines, samples, t_start, t_end):
         r['gpu_thread_ms'] = {k: round(statistics.mean(x[i] for x in gpu_thread), 2) for i, k in enumerate(('draws', 'dispatches', 'present'))}
     ss = [s for s in samples if s.get('in_measure')]
     if ss:
+        r['charger'] = any(s.get('charger') for s in ss)
+        if not r['charger'] and all('battery_ma' in s and 'battery_mv' in s for s in ss):
+            r['watts'] = round(statistics.mean(abs(s['battery_ma']) * s['battery_mv'] / 1e6 for s in ss), 2)
+        r['skin_end'] = ss[-1].get('temp_skin')
+        r['gpu_mhz_end'] = ss[-1].get('gpu_mhz')
         for key in ('gpu_busy', 'gpu_mhz', 'thermal', 'temp_skin', 'temp_ap', 'temp_bat'):
             v = [s[key] for s in ss if key in s]
             if v:
@@ -224,8 +242,9 @@ def measure(lines, samples, t_start, t_end):
                 for tid, v in smp['threads'].items():
                     seen.setdefault(tid, []).append(v[2])
             r['cores_seen'] = {f'{n} {t}': ''.join(str(c) for c in seen.get(t, [])) for _, n, t, _ in use[:6]}
-            r['cpu_ms_per_frame'] = [{'thread': n, 'tid': t, 'ms': round(ms, 2), 'pct_of_core': pct} for ms, n, t, pct in use[:10]]
+            r['cpu_ms_per_frame'] = [{'thread': n, 'tid': t, 'ms': round(ms, 2), 'pct_of_core': pct} for ms, n, t, pct in use[:12]]
             r['cpu_ms_per_frame_all'] = round(sum(u[0] for u in use), 2)
+            r['cpu_cores_busy'] = round(sum(u[3] for u in use) / 100.0, 2)  # all the game's threads together, in cores
     if last_gpu_line:
         r['gpu_line'] = last_gpu_line[last_gpu_line.find('GPU thread per frame'):][:200]
     return r
@@ -275,16 +294,17 @@ def run(a):
     for f in ('save00', 'savedatainfo'):
         adb('push', os.path.join(TEMPLATE, f), '/data/local/tmp/mua3tpl/' + f)
     sh('chmod 755 /data/local/tmp/mua3tpl; chmod 644 /data/local/tmp/mua3tpl/*')
-    as_app(f'rm -rf {FILES}/debug_save {FILES}/debug_template {FILES}/shots {FILES}/mua3_cmd.txt; mkdir -p {FILES}/debug_template {FILES}/shots; '
+    as_app(f'rm -rf {FILES}/debug_save {FILES}/debug_template {FILES}/shots {FILES}/mua3_cmd.txt {FILES}/mua3.log; mkdir -p {FILES}/debug_template {FILES}/shots; '
            f'cp /data/local/tmp/mua3tpl/* {FILES}/debug_template/')
     sh('rm -rf /data/local/tmp/mua3tpl')
     if not a.keep_cache and a.cold:
         as_app(f'rm -f {FILES}/shader_cache/vulkan_*.bin')
     extras = {'MUA3_DEBUG_STAGE': '1', 'MUA3_CHAPTER': str(a.chapter), 'MUA3_CHECKPOINT': a.checkpoint, 'MUA3_SAVE_TEMPLATE': 'debug_template',
-              'MUA3_DEBUG_HEROLEVEL': str(a.herolevel or 10 + 6 * a.chapter), 'MUA3_COMMANDS': '1', 'MUA3_MUTE': '1'}
+              'MUA3_DEBUG_HEROLEVEL': str(a.herolevel or 10 + 6 * a.chapter), 'MUA3_COMMANDS': '1', 'MUA3_MUTE': '1', 'MUA3_OVER_LOCK': '1'}
     for e in a.env or []:
         k, _, v = e.partition('=')
         extras[k] = v
+    sh('input keyevent KEYCODE_WAKEUP')  # (the screen only; a locked phone stays locked, the test build shows above the lock)
     sh(f'am start -n {PKG}/.BootActivity --ez play true ' + ' '.join(f'--es {k} {v}' for k, v in extras.items()))
     g = Game()
     for _ in range(20):  # (the game starts a new log)
@@ -403,7 +423,7 @@ def finish(g, r, samples, folder, a):
         json.dump(r, f, indent=1)
     with open(os.path.join(OUT, 'results.jsonl'), 'a') as f:
         f.write(json.dumps(r) + '\n')
-    keys = ('stage', 'start_skin', 'swapchain', 'fps_avg', 'fps_worst_5s', 'ms_p50', 'ms_p99', 'late_pct', 'gpu_busy', 'gpu_mhz', 'thermal', 'temp_skin',
+    keys = ('stage', 'fight_pct', 'start_skin', 'skin_end', 'charger', 'watts', 'cpu_cores_busy', 'swapchain', 'fps_avg', 'fps_worst_5s', 'ms_p50', 'ms_p99', 'late_pct', 'gpu_busy', 'gpu_mhz', 'thermal', 'temp_skin',
             'gpu_thread_busy_pct', 'gpu_thread_ms', 'cpu_ms_per_frame_all', 'stuck', 'crash', 'stopped', 'error')
     say(f"{r['name']}: " + ', '.join(f'{k} {r[k]}' for k in keys if k in r))
     for t in r.get('cpu_ms_per_frame', [])[:6]:
