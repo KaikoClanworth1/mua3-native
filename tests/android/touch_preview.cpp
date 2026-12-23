@@ -87,17 +87,17 @@ int main(int argc, char** argv) {
     for (int i = 5; i < argc; i++, finger++) {
         const std::string n = argv[i];
         if (n == "stick") {
-            down(0.24f * u, float(h) - 0.32f * u);
-            move(0.24f * u + 0.09f * u, float(h) - 0.32f * u - 0.07f * u);
+            down(0.24f * u, float(h) - 0.20f * u);
+            move(0.24f * u + 0.09f * u, float(h) - 0.20f * u - 0.07f * u);
         } else if (n == "camera") {
             down(float(w) - 0.75f * u, float(h) - 0.55f * u);
             move(float(w) - 0.66f * u, float(h) - 0.60f * u);
         } else if (n == "A") {
-            down(float(w) - 0.17f * u, float(h) - 0.34f * u);
+            down(float(w) - 0.13f * u, float(h) - 0.34f * u);
         } else if (n == "ZR") {
             down(float(w) - 0.13f * u, float(h) - 0.85f * u);
         } else if (n == "left") {
-            down(0.51f * u, float(h) - 0.19f * u);
+            down(0.06f * u, float(h) - 0.50f * u);
         }
     }
     std::vector<gpu::OverlayItem> items;

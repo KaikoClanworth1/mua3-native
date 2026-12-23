@@ -16,7 +16,7 @@ using namespace hle::hid;
 
 namespace {
 // The stick areas: a resting left stick is shown here; a finger anywhere else on the left half makes its own.
-constexpr float kStickX = 0.24f, kStickY = 0.68f, kStickReach = 0.14f, kCameraReach = 0.20f;
+constexpr float kStickX = 0.24f, kStickY = 0.80f, kStickReach = 0.14f, kCameraReach = 0.20f;
 // The look: the game's own yellow on dark.
 constexpr float kGold[3] = {1.00f, 0.82f, 0.12f}, kDark[3] = {0.03f, 0.03f, 0.05f}, kWhite[3] = {1.0f, 1.0f, 1.0f};
 constexpr float kOpacity = 0.80f;
@@ -25,20 +25,20 @@ constexpr auto kFadeAfter = std::chrono::seconds(4); // with a controller connec
 
 // (the face buttons as on the console's pad: A right, B bottom, X top, Y left)
 const Touch::Control Touch::kControls[] = {
-    {A, "A", Circle, 1, false, -0.17f, 0.66f, 0.082f, 0.082f},
-    {B, "B", Circle, 1, false, -0.31f, 0.83f, 0.082f, 0.082f},
-    {X, "X", Circle, 1, false, -0.31f, 0.49f, 0.082f, 0.082f},
-    {Y, "Y", Circle, 1, false, -0.45f, 0.66f, 0.082f, 0.082f},
+    {A, "A", Circle, 1, false, -0.13f, 0.66f, 0.082f, 0.082f},
+    {B, "B", Circle, 1, false, -0.27f, 0.83f, 0.082f, 0.082f},
+    {X, "X", Circle, 1, false, -0.27f, 0.49f, 0.082f, 0.082f},
+    {Y, "Y", Circle, 1, false, -0.41f, 0.66f, 0.082f, 0.082f},
     {R, "R", Pill, 1, false, -0.13f, 0.29f, 0.090f, 0.052f},
     {ZR, "ZR", Pill, 1, false, -0.13f, 0.15f, 0.090f, 0.052f},
     {L, "L", Pill, -1, false, 0.13f, 0.29f, 0.090f, 0.052f},
     {ZL, "ZL", Pill, -1, false, 0.13f, 0.15f, 0.090f, 0.052f},
     {Plus, "+", Pill, 0, true, 0.11f, 0.07f, 0.060f, 0.038f},
     {Minus, "-", Pill, 0, true, -0.11f, 0.07f, 0.060f, 0.038f},
-    {Up, "^", Arm, -1, false, 0.60f, 0.72f, 0.046f, 0.050f},
-    {Down, "v", Arm, -1, false, 0.60f, 0.90f, 0.046f, 0.050f},
-    {Left, "<", Arm, -1, false, 0.51f, 0.81f, 0.050f, 0.046f},
-    {Right, ">", Arm, -1, false, 0.69f, 0.81f, 0.050f, 0.046f},
+    {Up, "^", Arm, -1, false, 0.15f, 0.41f, 0.046f, 0.050f},
+    {Down, "v", Arm, -1, false, 0.15f, 0.59f, 0.046f, 0.050f},
+    {Left, "<", Arm, -1, false, 0.06f, 0.50f, 0.050f, 0.046f},
+    {Right, ">", Arm, -1, false, 0.24f, 0.50f, 0.050f, 0.046f},
 };
 
 float Touch::Unit(int width, int height) { return std::min(float(height), float(width) * 9.0f / 16.0f); }
@@ -294,7 +294,7 @@ void Touch::Draw(std::vector<gpu::OverlayItem>& out, u32 width, u32 height) {
     }
     { // the D-pad's centre, joining its four arms
         Item it;
-        it.x = 0.60f * u, it.y = float(h) - (1.0f - 0.81f) * u;
+        it.x = 0.15f * u, it.y = float(h) - (1.0f - 0.50f) * u;
         it.hw = it.hh = 0.040f * u;
         it.radius = 0.008f * u;
         color(it.fill, kDark, 0.34f);
