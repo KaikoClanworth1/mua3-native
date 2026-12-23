@@ -747,7 +747,8 @@ public:
                 gpu::shader::NoteStage(e.host.parent_path().filename().string()); // (STAGE/ST010/ST010_04.pld: ST010)
             if (!e.logged.exchange(true)) {
                 const fs::path rel_path = e.host.lexically_relative(root_); // (empty: a mod's file on another path)
-                LOG_INFO("romfs", "open {} ({} bytes)", U8(rel_path.empty() ? e.host : rel_path), e.size);
+                // (forward slashes on every system: the test scripts wait for lines like "open MOVIE/EV_0101_01.mp4")
+                LOG_INFO("romfs", "open {} ({} bytes)", U8((rel_path.empty() ? e.host : rel_path).generic_u8string()), e.size);
                 // debug aid: MUA3_TRACE_OPEN=<text> logs the guest call stack of the first read of each RomFS file
                 // whose path contains <text>
                 static const char* trace_open = std::getenv("MUA3_TRACE_OPEN");

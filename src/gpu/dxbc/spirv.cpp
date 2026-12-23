@@ -842,8 +842,11 @@ private:
             }
             Fail("unary " + e->op);
         }
-        case Expr::Binary:
-            return Binary(e->op, Eval(e->a[0].get()), Eval(e->a[1].get()));
+        case Expr::Binary: { // (the left operand first, whatever order the host compiler evaluates arguments in)
+            V l = Eval(e->a[0].get());
+            V r = Eval(e->a[1].get());
+            return Binary(e->op, l, r);
+        }
         case Expr::Cond: {
             V c = Eval(e->a[0].get());
             V x = Eval(e->a[1].get()), y = Eval(e->a[2].get());

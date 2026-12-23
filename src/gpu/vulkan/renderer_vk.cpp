@@ -44,14 +44,6 @@ namespace {
 
 constexpr u32 kDefaultAttribBinding = 16; // attributes without a stream read {0, 0, 0, 1} from here
 
-bool Replace(std::string& s, const std::string& from, const std::string& to) {
-    const size_t at = s.find(from);
-    if (at == std::string::npos)
-        return false;
-    s.replace(at, from.size(), to);
-    return true;
-}
-
 // The draw may write its depth target: depth writes, or stencil writes (a stencil test with a write mask).
 bool WritesDepthStencil(const DrawState& m) { return (m.depth_test && m.depth_write) || (m.stencil_test && m.stencil_write_mask); }
 
@@ -992,6 +984,18 @@ VulkanRenderer::Shader* VulkanRenderer::BuildShader(shader::Stage stage, const u
             LOG_WARN("Vulkan", "shader {:016x}: not translated: {}", hash, u);
     std::string hlsl = std::move(s.info.hlsl);
     s.info.hlsl.clear();
+    // Debug: shader_override/<hash>.<vs|ps|cs>.hlsl replaces the translated text (the same folder and names as the
+    // Direct3D renderer's overrides; MUA3_VK_DUMP writes the texts to start from).
+    static const bool overrides = fs::exists("shader_override");
+    if (overrides) {
+        const fs::path file = fs::path("shader_override") / fmt::format("{:016x}.{}.hlsl", hash, stage == shader::Stage::Vertex ? "vs" : stage == shader::Stage::Compute ? "cs" : "ps");
+        std::error_code ec;
+        if (fs::exists(file, ec)) {
+            const auto text = common::ReadFile(file);
+            hlsl.assign(text.begin(), text.end());
+            LOG_INFO("Vulkan", "shader {:016x}: text from {}", hash, file.string());
+        }
+    }
     s.ok = Compile(s, hlsl);
     shader_hlsl_[hash] = std::move(hlsl); // (kept: a variant is this text with other declarations)
     return &s;
@@ -1019,25 +1023,31 @@ VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds,
     if (it == shader_hlsl_.end())
         return &s;
     std::string hlsl = it->second;
-    if (base->stage == shader::Stage::Vertex) {
-        for (u32 i = 0; i < 21; i++) {
-            const u32 kind = (attr_kinds >> (i * 3)) & 7;
-            if (!kind || !(s.info.attrib_in_mask & (1u << i)))
-                continue;
-            const bool is_signed = kind == 2 || kind == 4;
-            Replace(hlsl, fmt::format("    float4 a{} : ATTR{};", i, i), fmt::format("    {} a{} : ATTR{};", is_signed ? "int4" : "uint4", i, i));
-            if (kind == 3 || kind == 4)
-                Replace(hlsl, fmt::format("    vin{} = asuint(input.a{});", i, i), fmt::format("    vin{} = asuint(float4(input.a{}));", i, i));
-            if (kind == 5) {
-                Replace(hlsl, fmt::format("    vin{} = asuint(input.a{});", i, i), fmt::format("    vin{} = asuint(Snorm1010102(input.a{}));", i, i));
-                if (hlsl.find("float4 Snorm1010102") == std::string::npos)
-                    Replace(hlsl, "struct VSIn {",
-                            "float4 Snorm1010102(uint4 v) {\n"
-                            "    const int4 s = int4(v << uint4(22u, 22u, 22u, 30u)) >> int4(22, 22, 22, 30);\n"
-                            "    return max(float4(s) / float4(511.0f, 511.0f, 511.0f, 1.0f), -1.0f);\n}\nstruct VSIn {");
-            }
+    // (only inside the input struct and what follows it: the output struct before it has members of the same names)
+    const size_t vsin = base->stage == shader::Stage::Vertex ? hlsl.find("struct VSIn {") : std::string::npos;
+    auto replace_in = [&](const std::string& from, const std::string& to) {
+        const size_t at = hlsl.find(from, vsin);
+        if (at != std::string::npos)
+            hlsl.replace(at, from.size(), to);
+    };
+    bool snorm10 = false;
+    for (u32 i = 0; i < 21 && vsin != std::string::npos; i++) {
+        const u32 kind = (attr_kinds >> (i * 3)) & 7;
+        if (!kind || !(s.info.attrib_in_mask & (1u << i)))
+            continue;
+        const bool is_signed = kind == 2 || kind == 4;
+        replace_in(fmt::format("    float4 a{} : ATTR{};", i, i), fmt::format("    {} a{} : ATTR{};", is_signed ? "int4" : "uint4", i, i));
+        if (kind == 3 || kind == 4)
+            replace_in(fmt::format("    vin{} = asuint(input.a{});", i, i), fmt::format("    vin{} = asuint(float4(input.a{}));", i, i));
+        if (kind == 5) {
+            replace_in(fmt::format("    vin{} = asuint(input.a{});", i, i), fmt::format("    vin{} = asuint(Snorm1010102(input.a{}));", i, i));
+            snorm10 = true;
         }
     }
+    if (snorm10)
+        hlsl.insert(vsin, "float4 Snorm1010102(uint4 v) {\n"
+                          "    const int4 s = int4(v << uint4(22u, 22u, 22u, 30u)) >> int4(22, 22, 22, 30);\n"
+                          "    return max(float4(s) / float4(511.0f, 511.0f, 511.0f, 1.0f), -1.0f);\n}\n");
     // Integer textures: typed declarations, and loads reinterpreted so the shader sees the raw integer bits.
     for (u32 t = 0; t < 32; t++) {
         if (!((tex_uint | tex_sint) & (1u << t)))
