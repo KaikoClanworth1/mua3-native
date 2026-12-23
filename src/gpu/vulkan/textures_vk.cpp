@@ -270,16 +270,43 @@ VulkanRenderer::Texture* VulkanRenderer::GetTexture(const u32* tic, const shader
     if (!slot) {
         slot = std::make_unique<Texture>();
         DecodeTexture(*slot, tic, use);
+        slot->edge_key = EdgeKey(slot->gpu_va, slot->bytes);
     } else {
-        bool written = false;
-        for (auto& [cpu, n] : slot->ranges)
-            written |= G().Mem().ConsumeDirty(cpu, n, 0);
-        // (the write flag is per page and is now used up: everything else cached from those pages is told too, or a
-        // table or texture sharing a page with this one would keep its old contents)
-        if (written)
-            MarkTexturesDirty(slot->gpu_va & ~0xFFFull, common::AlignUp(slot->gpu_va + slot->bytes, 0x1000) - (slot->gpu_va & ~0xFFFull));
-        if (slot->dirty)
+        // The write flag is per page. A write to a page that lies wholly inside the texture is the texture's; one to
+        // its first or last page may have been to a neighbour (a table the game rewrites every frame), so there the
+        // texture's own bytes on those pages decide. Whatever else is cached from the written pages is told, since
+        // the flag is now used up.
+        bool inside = false, edge = slot->edge_check;
+        for (auto& [cpu, n] : slot->ranges) {
+            const u64 end = cpu + n, first = common::AlignUp(cpu, 0x1000), last = end & ~0xFFFull;
+            if (slot->ranges.size() > 1) { // (in several pieces of memory: no telling which page is an end)
+                inside |= G().Mem().ConsumeDirty(cpu, n, 0);
+                continue;
+            }
+            if (first >= last) {
+                edge |= G().Mem().ConsumeDirty(cpu, n, 0);
+                continue;
+            }
+            if (cpu < first)
+                edge |= G().Mem().ConsumeDirty(cpu, first - cpu, 0);
+            if (last < end)
+                edge |= G().Mem().ConsumeDirty(last, end - last, 0);
+            inside |= G().Mem().ConsumeDirty(first, last - first, 0);
+        }
+        slot->edge_check = false;
+        if (inside || edge)
+            MarkNeighbours(slot.get(), slot->gpu_va, slot->bytes);
+        if (inside) {
+            slot->dirty = true;
+        } else if (edge && !slot->dirty) {
+            const u64 now = EdgeKey(slot->gpu_va, slot->bytes);
+            if (now != slot->edge_key)
+                slot->dirty = true;
+        }
+        if (slot->dirty) {
             DecodeTexture(*slot, tic, use);
+            slot->edge_key = EdgeKey(slot->gpu_va, slot->bytes);
+        }
     }
     slot->last_use = frame_counter_;
     return slot.get();
@@ -298,25 +325,27 @@ VulkanRenderer::TexelBuffer* VulkanRenderer::GetTexelBuffer(const u32* words) {
     bool written = false;
     for (auto& [cpu, n] : t.ranges)
         written |= G().Mem().ConsumeDirty(cpu, n, 0);
-    if (written) // (see GetTexture: the others on these pages)
-        MarkTexturesDirty(t.gpu_va & ~0xFFFull, common::AlignUp(t.gpu_va + t.bytes, 0x1000) - (t.gpu_va & ~0xFFFull));
+    if (written) { // (see GetTexture: the others on these pages; this one compares its bytes below)
+        MarkNeighbours(&t, t.gpu_va, t.bytes);
+        t.dirty = true;
+    }
     static const bool by_content = [] {
         const char* e = std::getenv("MUA3_TB_BY_CONTENT"); // (=0: write tracking only)
         return !e || std::atoi(e) != 0;
     }();
-    // (once per submit, not per frame: the game fills a table, draws with it, fills it again and draws again within
-    // one frame, e.g. the light an explosion adds)
-    if (!t.dirty && by_content && t.ok && !t.shadow.empty() && t.compared_frame != G().MemEpoch()) {
-        t.compared_frame = G().MemEpoch();
+    // Compared with what was uploaded: once a frame (writes the tracking did not see), and whenever it is marked
+    // changed (a write to its pages may have been to a neighbour: then nothing is uploaded).
+    if (by_content && t.ok && !t.shadow.empty() && (t.dirty || t.compared_frame != frame_counter_)) {
+        t.compared_frame = frame_counter_;
         static thread_local std::vector<u8> now;
         now.resize(t.shadow.size());
         const size_t got = G().ReadGpuPartial(t.gpu_va, now.data(), now.size());
         std::memset(now.data() + got, 0, now.size() - got);
         tb_compared_bytes_ += now.size();
-        if (std::memcmp(now.data(), t.shadow.data(), now.size()) != 0) {
-            t.dirty = true;
+        const bool changed = std::memcmp(now.data(), t.shadow.data(), now.size()) != 0;
+        if (changed && !t.dirty)
             tb_found_changed_++;
-        }
+        t.dirty = changed;
     }
     if (!t.dirty) {
         t.used_batch = batch_;
@@ -399,7 +428,7 @@ VulkanRenderer::TexelBuffer* VulkanRenderer::GetTexelBuffer(const u32* words) {
         t.shadow.resize(bytes);
         const size_t got = G().ReadGpuPartial(t.gpu_va, t.shadow.data(), bytes);
         std::memset(t.shadow.data() + got, 0, bytes - got);
-        t.compared_frame = G().MemEpoch();
+        t.compared_frame = frame_counter_;
     }
     if (!in_place) {
         VkBufferViewCreateInfo bvi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
@@ -452,6 +481,45 @@ VkBufferView VulkanRenderer::DecalsWithoutRings(u64 addr, VkBufferView table) {
         return table;
     r.frame = frame_counter_;
     return r.view;
+}
+
+// A cached texture or table used up the write flag of its pages: the others cached from those pages. One that only
+// shares its first or last page with the range checks its bytes there at its next use; one that the range reaches
+// into is taken as changed.
+void VulkanRenderer::MarkNeighbours(const void* self, u64 gpu_va, u64 size) {
+    const u64 lo = gpu_va & ~0xFFFull, hi = common::AlignUp(gpu_va + size, 0x1000);
+    for (auto& [key, t] : textures_) {
+        if (t.get() == self || t->gpu_va >= hi || lo >= t->gpu_va + t->bytes)
+            continue;
+        const u64 inner_lo = common::AlignUp(t->gpu_va, 0x1000), inner_hi = (t->gpu_va + t->bytes) & ~0xFFFull;
+        if (inner_lo < inner_hi && lo < inner_hi && inner_lo < hi)
+            t->dirty = true;
+        else
+            t->edge_check = true;
+    }
+    for (auto& [key, t] : texel_buffers_)
+        if (t.get() != self && t->gpu_va < hi && lo < t->gpu_va + t->bytes)
+            t->dirty = true; // (compared with its uploaded bytes before anything is uploaded)
+}
+
+// The texture's bytes on its first and last memory page (all of it, if it is that small).
+u64 VulkanRenderer::EdgeKey(u64 gpu_va, u64 bytes) {
+    u8 buf[0x2000];
+    const u64 end = gpu_va + bytes, first = common::AlignUp(gpu_va, 0x1000), last = end & ~0xFFFull;
+    if (bytes <= sizeof(buf) && first >= last) {
+        const size_t got = G().ReadGpuPartial(gpu_va, buf, bytes);
+        return ContentKey(buf, got) | 1;
+    }
+    u64 key = 0;
+    if (gpu_va < first) {
+        const size_t got = G().ReadGpuPartial(gpu_va, buf, std::min<u64>(first - gpu_va, bytes));
+        key = ContentKey(buf, got);
+    }
+    if (last < end && last >= gpu_va) {
+        const size_t got = G().ReadGpuPartial(last, buf, end - last);
+        key = (key ^ ContentKey(buf, got)) * 0x9E3779B97F4A7C15ull;
+    }
+    return key | 1;
 }
 
 void VulkanRenderer::MarkTexturesDirty(u64 gpu_va, u64 size) {

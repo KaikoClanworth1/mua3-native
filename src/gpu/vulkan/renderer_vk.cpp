@@ -663,6 +663,8 @@ void VulkanRenderer::BeginFrame() {
     }
 }
 
+u64 VulkanRenderer::ContentKey(const void* data, size_t size) { return ContentHash(data, size); }
+
 // ---- GPU times
 void VulkanRenderer::GpuMark(u64 key, const char* kind, const Surface* target, VkCommandBuffer into) {
     Frame& f = Cur();

@@ -162,6 +162,8 @@ private:
         u64 gpu_va = 0, bytes = 0;
         bool dirty = false, ok = false;
         u64 last_use = 0;
+        u64 edge_key = 0;        // of its bytes on its first and last memory page (see GetTexture)
+        bool edge_check = false; // a neighbour on one of those pages was written: compare them at the next use
     };
     struct TexelBuffer { // a typed buffer the shaders fetch from (the guest's buffer textures)
         Buffer buf;
@@ -173,7 +175,7 @@ private:
         // The guest's bytes as uploaded, compared with guest memory once a frame: the game rewrites some of these
         // (its decal tables: the rings under the heroes, effects) without the write tracking seeing it.
         std::vector<u8> shadow;
-        u64 compared_frame = 0; // (the memory epoch of the last compare)
+        u64 compared_frame = 0;
         // Rewritten contents go into the same buffer unless commands of the batch being recorded already read it.
         u64 used_batch = 0, out_bytes = 0;
     };
@@ -315,6 +317,9 @@ private:
     VkImageView DummyView(shader::TexDim dim, bool array, int int_kind = 0);
     void EvictIdle();
     void MarkTexturesDirty(u64 gpu_va, u64 size);
+    void MarkNeighbours(const void* self, u64 gpu_va, u64 size);
+    u64 EdgeKey(u64 gpu_va, u64 bytes);
+    static u64 ContentKey(const void* data, size_t size); // (a fast hash; see ContentHash)
 
     // ---- one stage's resources
     struct StageInput {
