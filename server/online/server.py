@@ -125,6 +125,8 @@ async def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=28443)
+    ap.add_argument("--host2", help="second address of this machine for the NAT check (the game needs two); "
+                                    "default with --host 127.0.0.1: 127.0.0.101")
     ap.add_argument("--access-key", help="the game's NEX access key (or the environment variable NEX_ACCESS_KEY)")
     ap.add_argument("--game-main", help="your own copy of the game's decompressed main program (4.0.1), to read "
                                         "the access key from")
@@ -156,7 +158,8 @@ async def main():
     srv = await asyncio.start_server(listener.handle, args.host, args.port, ssl=ctx, limit=65536)
     tasks = []
     if nat:
-        tasks = await nat.start_udp(server, args.host, args.port + 1, args.port + 2)
+        host2 = args.host2 or ("127.0.0.101" if args.host == "127.0.0.1" else None)
+        tasks = await nat.start_udp(server, args.host, args.port + 1, args.port + 2, host2)
     log.info("listening on %s:%d (%s)", args.host, args.port, "TLS" if ctx else "no TLS: local use only")
     async with srv:
         await srv.serve_forever()

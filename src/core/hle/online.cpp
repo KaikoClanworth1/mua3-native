@@ -17,6 +17,7 @@ struct State {
     std::string host;
     u16 port = 28443;
     u32 ip = 0;
+    u32 ip2 = 0;
     u64 id = 0;
     std::string secret;
     bool tls = false;
@@ -102,6 +103,14 @@ const State& Get() {
                         tls::Available() ? "online_ca.pem is missing" : "this build has no TLS support");
             return;
         }
+        // The game's NAT check wants two server addresses (it refuses to start with one). MUA3_ONLINE_SERVER2
+        // names the second; a server on this PC gets the loopback address 100 higher (127.0.0.1 -> 127.0.0.101).
+        if (const char* e2 = std::getenv("MUA3_ONLINE_SERVER2"); e2 && *e2)
+            st.ip2 = Lookup(e2);
+        else if ((st.ip >> 24) == 127)
+            st.ip2 = (st.ip & 0xFFFFFF00u) | ((st.ip + 100) & 0xFF);
+        if (!st.ip2 || st.ip2 == st.ip)
+            LOG_WARN("Online", "No second server address (MUA3_ONLINE_SERVER2): creating and joining rooms will fail");
         LoadIdentity(st);
         st.enabled = true;
         LOG_INFO("Online", "Online play on: server port {}, {}", st.port,
@@ -119,6 +128,7 @@ bool EndsWith(const std::string& s, const char* tail) {
 
 bool Enabled() { return Get().enabled; }
 u32 ServerIp() { return Get().ip; }
+u32 ServerIp2() { return Get().ip2 ? Get().ip2 : Get().ip; }
 u16 ServerPort() { return Get().port; }
 const std::string& ServerHost() { return Get().host; }
 bool UseTls() { return Get().tls; }
@@ -128,13 +138,15 @@ u32 Resolve(const std::string& name) {
     if (!Enabled())
         return 0;
     // the game server (g<id>-<env>.s.n.srv.nintendo.net) and the NAT check servers (nncs1/2-<env>.n.n.srv...)
-    if (EndsWith(name, ".s.n.srv.nintendo.net") || EndsWith(name, ".n.n.srv.nintendo.net"))
+    if (EndsWith(name, ".n.n.srv.nintendo.net"))
+        return name.rfind("nncs2", 0) == 0 ? ServerIp2() : ServerIp();
+    if (EndsWith(name, ".s.n.srv.nintendo.net"))
         return ServerIp();
     return 0;
 }
 
 void MapEndpoint(u32& ip, u16& port) {
-    if (!Enabled() || ip != ServerIp())
+    if (!Enabled() || (ip != ServerIp() && ip != ServerIp2()))
         return;
     if (port == 443)
         port = ServerPort();
@@ -145,7 +157,7 @@ void MapEndpoint(u32& ip, u16& port) {
 }
 
 bool UdpAllowed(u32 ip) {
-    return PrivateAddress(ip) || ip == 0xFFFFFFFFu || (Enabled() && (ip == ServerIp() || !PrivateAddress(ServerIp())));
+    return PrivateAddress(ip) || ip == 0xFFFFFFFFu || (Enabled() && (ip == ServerIp() || ip == ServerIp2() || !PrivateAddress(ServerIp())));
 }
 bool TcpAllowed(u32 ip) { return PrivateAddress(ip) || (Enabled() && ip == ServerIp()); }
 

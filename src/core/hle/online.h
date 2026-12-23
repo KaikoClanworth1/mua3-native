@@ -14,6 +14,8 @@ bool Enabled();
 
 // The server's IPv4 address (host order; 0: not resolved) and the TCP port of its NEX endpoint.
 u32 ServerIp();
+// The second address of the server's NAT check (the game needs two different ones; see online.cpp).
+u32 ServerIp2();
 u16 ServerPort();
 // The server's name as the player gave it (what its TLS certificate must be for).
 const std::string& ServerHost();

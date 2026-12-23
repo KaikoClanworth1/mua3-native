@@ -71,7 +71,8 @@ class NatTraversal:
 class NatCheck(asyncio.DatagramProtocol):
     def __init__(self, local_ip):
         self.local_ip = local_ip
-        self.other = None
+        self.other = None        # same address, other port
+        self.far = None          # other address, other port
         self.transport = None
         self.count = 0
 
@@ -92,6 +93,8 @@ class NatCheck(asyncio.DatagramProtocol):
             self.transport.sendto(reply, addr)
         elif kind in (3, 102) and self.other and self.other.transport:
             self.other.transport.sendto(reply, addr)
+        elif kind == 2 and self.far and self.far.transport:
+            self.far.transport.sendto(reply, addr)
         # type 2 (answer from another address) cannot be served with one address: no answer
 
 
@@ -100,7 +103,7 @@ def install(server):
     server.protocols[P_NAT] = nt.handle
 
 
-async def start_udp(server, host, port1, port2):
+async def start_udp(server, host, port1, port2, host2=None):
     loop = asyncio.get_running_loop()
     try:
         local = struct.unpack(">I", socket.inet_aton(host))[0]
@@ -110,5 +113,15 @@ async def start_udp(server, host, port1, port2):
     a.other, b.other = b, a
     await loop.create_datagram_endpoint(lambda: a, local_addr=(host, port1))
     await loop.create_datagram_endpoint(lambda: b, local_addr=(host, port2))
-    log.info("NAT check on UDP ports %d and %d", port1, port2)
-    return [a, b]
+    out = [a, b]
+    if host2 and host2 != host:
+        local2 = struct.unpack(">I", socket.inet_aton(host2))[0]
+        c, d = NatCheck(local2), NatCheck(local2)
+        c.other, d.other = d, c
+        a.far, b.far, c.far, d.far = d, c, b, a
+        await loop.create_datagram_endpoint(lambda: c, local_addr=(host2, port1))
+        await loop.create_datagram_endpoint(lambda: d, local_addr=(host2, port2))
+        out += [c, d]
+    log.info("NAT check on UDP ports %d and %d, %s", port1, port2,
+             "two addresses" if len(out) == 4 else "ONE address: the game will not start its check")
+    return out

@@ -154,7 +154,7 @@ this PC / local network until the owner decides otherwise.
 |---|---|---|---|
 | 1 | Server skeleton on this PC: WebSocket, PRUDP Lite, login | a scripted test client logs in | **done** (`server/online/tests/test_login.py`) |
 | 2 | Port reaches it: nifm, account token, nsd, name lookup, ssl; ONLINE opens | the game's login succeeds and the server log shows its calls | **done** on this PC, unencrypted on loopback (one copy of the port; TLS path not run) |
-| 3 | Lobbies: create, browse, join, leave, settings, password | two copies of the port see each other in one lobby | scripted two-player test passes (`tests/test_lobby.py`); the game's create request reaches the server, then the game closes the room itself (section 7a) |
+| 3 | Lobbies: create, browse, join, leave, settings, password | two copies of the port see each other in one lobby | scripted two-player test passes (`tests/test_lobby.py`); one copy of the port creates a room and stays in its lobby; joining with a second copy not yet run |
 | 4 | Into a level: NAT traversal calls, Pia mesh | two copies of the port play one level (first milestone, screenshot) | not started |
 | 5 | Host migration, random matchmaking, invitations | each tested | not started |
 | 6 | ldn_mitm-compatible LAN (second route) | port and an emulator in one LAN lobby | written (`services/ldn.cpp`), not built or run; stand-in peer `tests/ldn_peer.py`; no emulator at hand |
@@ -177,13 +177,18 @@ this PC / local network until the owner decides otherwise.
 - **Room creation**: `CreateMatchmakeSessionWithParam` with game mode 2235951, six attributes, 4 players, 512
   bytes of application data. The game then waits up to 10 s for its own "participant joined" notice (type 3001)
   and gives up without it; the server now sends it.
-- **Open**: after that notice the game looks up both NAT check servers (succeeds), then its NAT check refuses to
-  start ("invalid state") before any packet is sent; the game removes the room and shows "Connection was lost"
-  (2618-0006). Cause not yet known.
+- **NAT check needs two addresses**: after that notice the game looks up both NAT check servers and picks two
+  of the answers with different IP addresses [main+0x14de280]; with one address for both names its check refuses
+  to start ("invalid state"), the game removes the room and shows "Connection was lost" (2618-0006). The port
+  now answers `nncs2` with a second address (`MUA3_ONLINE_SERVER2`; 127.0.0.101 for a server on this PC) and the
+  server's NAT check listens on both (`--host2`). A server for other machines needs two addresses too.
+- **After the check**: the game reports its NAT type (protocol 3 method 5), replaces its station URL (protocol 11
+  method 7), updates the room (`UpdateMatchmakeSessionPart`) and shows the lobby screen. It also asks for the
+  voice chat server (`api-lp1.znc.srv.nintendo.net`), which the port refuses; the game carries on.
 
 ## 8. Open questions
 
-1. Pia version; why the NAT check refuses to start (section 7a).
+1. Pia version.
 2. Which certificate the game imports and what it accepts (decides what an emulator or console needs).
 3. Whether the game insists on a NAT check answer from a second address, and whether it falls back to the relay.
 4. Whether two copies on one PC can traverse to each other on loopback (LAN tests used 127.0.0.2 / 127.0.0.3).
