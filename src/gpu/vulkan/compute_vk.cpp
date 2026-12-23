@@ -461,9 +461,27 @@ void VulkanRenderer::Dispatch(const ComputeLaunch& l) {
     ReadStageTextures(*base, cb, l.tic_base, tex);
     u32 tu = 0, ts = 0;
     IntegerTextures(*base, tex, tu, ts);
-    Shader* cs = GetVariant(base, 0, tu, ts);
-    if (!cs->ok || !cs->pipeline)
+    // The global memory helpers over the windows this dispatch binds (the table read again below), not all 8: a far
+    // smaller kernel for the driver's compiler. Not with images, which take the windows after these.
+    u32 windows = 0;
+    if (narrow_gmem_ && base->info.uses_gmem && base->info.images.empty() && l.cb_size[0] >= 0x310 + 16 * shader::kGmemWindows) {
+        u32 table[shader::kGmemWindows][4];
+        g.ReadGpu(l.cb_addr[0] + 0x310, table, sizeof(table));
+        for (u32 i = 0; i < shader::kGmemWindows; i++) {
+            const u64 a = (u64(table[i][1]) << 32) | table[i][0];
+            const u32 size = u32(common::AlignUp(table[i][2], 4));
+            if (a && size && size <= (64u << 20))
+                windows = i + 1;
+        }
+    }
+    Shader* cs = GetVariant(base, 0, tu, ts, windows);
+    if (!cs->ok)
         return;
+    if (!AwaitBuild(cs->pipe_state)) { // (its pipeline is still with a worker thread, or the driver refused it)
+        if (cs->pipe_state.load(std::memory_order_acquire) == kBuilding)
+            waiting_dispatches_++;
+        return;
+    }
     const bool log = Once(fmt::format("dispatch{:x}", key)) && dispatches_ < 4000;
     if (log)
         LOG_INFO("Vulkan", "dispatch {:#x} cs {:016x} grid {}x{}x{} block {}x{}x{} shared {:#x}", prog, cs->hash, grid[0], grid[1], grid[2],
@@ -563,6 +581,8 @@ void VulkanRenderer::Dispatch(const ComputeLaunch& l) {
     vkCmdDispatch(cmd, grid[0], grid[1], grid[2]);
     BufferBarrier(cmd);
     dispatches_++;
+    if (cs->info.writes_gmem)
+        g.BumpMemEpoch(); // (what was uploaded from that memory by address is no longer known to be current)
     // ---- results stay on the GPU (the CPU and host-side reads see them after the copy-back: Present, SyncGuest)
     for (u32 i = 0; i < shader::kGmemWindows && cs->info.writes_gmem; i++) {
         GpuBuf* w = win[i];
@@ -599,6 +619,10 @@ bool VulkanRenderer::PrepareQuadIndirect(GpuBuf& args, u32 off) {
         quad_args_cs_->stage = shader::Stage::Compute;
         quad_args_cs_->hash = 0x51554144; // ("QUAD", for the log and dumps)
         quad_args_cs_->ok = Compile(*quad_args_cs_, src);
+        if (quad_args_cs_->ok) { // (a tiny kernel: wait for it here)
+            std::unique_lock lk(build_mutex_);
+            built_cv_.wait(lk, [&] { return quad_args_cs_->pipe_state.load() != kBuilding; });
+        }
         if (!quad_args_cs_->ok || !quad_args_cs_->pipeline) {
             quad_failed_ = true;
             LOG_WARN("Vulkan", "indirect quad draws (particles) are read back instead: their helper kernel did not build");

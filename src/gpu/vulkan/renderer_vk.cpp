@@ -99,12 +99,81 @@ VulkanRenderer::VulkanRenderer(VkDisplay& display) : display_(display), dev_(dis
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     vkCreateDescriptorSetLayout(dev_, &li, nullptr, &empty_layout_);
     LoadPipelineCache();
+    StartBuilders();
     LOG_INFO("Vulkan", "renderer ready: rings {} / {} / {} MB a frame, two frames", kUniformRing >> 20, kVertexRing >> 20, kStagingRing >> 20);
 }
 
 VulkanRenderer::~VulkanRenderer() {
+    {
+        std::lock_guard lk(build_mutex_);
+        build_quit_ = true;
+    }
+    build_cv_.notify_all();
+    for (auto& t : builders_)
+        t.join();
     if (dev_)
         vkDeviceWaitIdle(dev_); // (the process ends with the renderer: the driver frees the rest)
+}
+
+// ---- pipelines built off the GPU thread
+void VulkanRenderer::StartBuilders() {
+    build_sync_ = std::getenv("MUA3_VK_SYNC_BUILD") != nullptr;
+    // The compute kernels' memory helpers cover 8 windows; cut down to the windows a dispatch binds they are a
+    // fraction of the size. On by default where the driver's compiler is slow on the full ones (phones, AMD);
+    // MUA3_GMEM_NARROW=0/1 says otherwise.
+    narrow_gmem_ = display_.IsAdreno() || display_.IsMali() || display_.IsAmd();
+    if (const char* e = std::getenv("MUA3_GMEM_NARROW"))
+        narrow_gmem_ = std::atoi(e) != 0;
+    if (build_sync_)
+        return;
+    const u32 n = display_.UnifiedMemory() ? 2 : 3;
+    for (u32 i = 0; i < n; i++)
+        builders_.emplace_back([this] {
+            for (;;) {
+                std::function<void()> job;
+                {
+                    std::unique_lock lk(build_mutex_);
+                    build_cv_.wait(lk, [&] { return build_quit_ || !build_jobs_.empty(); });
+                    if (build_quit_)
+                        return;
+                    job = std::move(build_jobs_.front());
+                    build_jobs_.pop_front();
+                }
+                job();
+                {
+                    std::lock_guard lk(build_mutex_); // (so a waiter cannot miss the news)
+                }
+                built_cv_.notify_all();
+            }
+        });
+    LOG_INFO("Vulkan", "pipelines are built by {} worker threads{}", n, narrow_gmem_ ? "; compute kernels narrowed to their bound memory windows" : "");
+}
+
+void VulkanRenderer::QueueBuild(std::function<void()> job) {
+    if (build_sync_) {
+        job();
+        return;
+    }
+    {
+        std::lock_guard lk(build_mutex_);
+        build_jobs_.push_back(std::move(job));
+    }
+    build_cv_.notify_one();
+}
+
+bool VulkanRenderer::AwaitBuild(const std::atomic<int>& state) {
+    int st = state.load(std::memory_order_acquire);
+    if (st == kReady)
+        return true;
+    if (st != kBuilding || build_wait_ns_ <= 0)
+        return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+        std::unique_lock lk(build_mutex_);
+        built_cv_.wait_for(lk, std::chrono::nanoseconds(build_wait_ns_), [&] { return state.load(std::memory_order_acquire) != kBuilding; });
+    }
+    build_wait_ns_ -= s64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    return state.load(std::memory_order_acquire) == kReady;
 }
 
 // ---- the driver's pipeline cache on disk
@@ -465,6 +534,7 @@ void VulkanRenderer::BeginFrame() {
     f.uniform.used = f.vertex.used = f.staging.used = 0;
     f.cmds_used = 0;
     cb_cache_.clear();
+    cb_by_address_.clear();
     set_cache_.clear();
     BeginCommands(f);
     f.begun = true;
@@ -492,8 +562,11 @@ void VulkanRenderer::SubmitAndWait() {
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 2;
     si.pCommandBuffers = cmds;
-    if (const VkResult r = vkQueueSubmit(display_.Queue(), 1, &si, flush_fence_); r != VK_SUCCESS)
-        LOG_ERROR("Vulkan", "vkQueueSubmit failed ({})", int(r));
+    {
+        std::lock_guard queue_lock(display_.QueueMutex());
+        if (const VkResult r = vkQueueSubmit(display_.Queue(), 1, &si, flush_fence_); r != VK_SUCCESS)
+            LOG_ERROR("Vulkan", "vkQueueSubmit failed ({})", int(r));
+    }
     {
         const ProfScope wait(prof_.wait);
         vkWaitForFences(dev_, 1, &flush_fence_, VK_TRUE, UINT64_MAX);
@@ -928,30 +1001,51 @@ bool VulkanRenderer::Compile(Shader& s, std::string hlsl) {
     li.bindingCount = u32(lb.size());
     li.pBindings = lb.data();
     vkCreateDescriptorSetLayout(dev_, &li, nullptr, &s.layout);
-    double pipe_ms = 0;
     if (s.stage == shader::Stage::Compute) {
         VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pli.setLayoutCount = 1;
         pli.pSetLayouts = &s.layout;
         vkCreatePipelineLayout(dev_, &pli, nullptr, &s.pipeline_layout);
+        QueueComputePipeline(s);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (shaders_.size() <= 20 || shaders_.size() % 100 == 0 || ms > 200)
+        LOG_INFO("Vulkan", "shader {:016x} ({}): {} KB of HLSL -> {} KB of SPIR-V in {:.1f} ms{} ({} shaders so far)", s.hash, stage_name,
+                 hlsl.size() >> 10, (words.size() * 4) >> 10, ms, "", shaders_.size());
+    return true;
+}
+
+void VulkanRenderer::QueueComputePipeline(Shader& s) {
+    s.pipe_state = kBuilding;
+    QueueBuild([this, &s] {
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, s.module, "main", nullptr};
         ci.layout = s.pipeline_layout;
         const auto p0 = std::chrono::steady_clock::now();
         pipelines_built_++;
-        if (const VkResult r = vkCreateComputePipelines(dev_, pipeline_cache_, 1, &ci, nullptr, &s.pipeline); r != VK_SUCCESS) {
-            LOG_ERROR("Vulkan", "compute shader {:016x}: no pipeline ({})", s.hash, int(r));
+        const VkResult r = vkCreateComputePipelines(dev_, pipeline_cache_, 1, &ci, nullptr, &s.pipeline);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count();
+        if (r != VK_SUCCESS) {
             s.pipeline = VK_NULL_HANDLE;
-            return false;
+            LOG_ERROR("Vulkan", "compute shader {:016x}: no pipeline ({}) after {:.0f} ms: what it computes is missing", s.hash, int(r), ms);
+            s.pipe_state.store(kFailed, std::memory_order_release);
+            return;
         }
-        pipe_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count();
-    }
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (shaders_.size() <= 20 || shaders_.size() % 100 == 0 || ms > 200)
-        LOG_INFO("Vulkan", "shader {:016x} ({}): {} KB of HLSL -> {} KB of SPIR-V in {:.1f} ms{} ({} shaders so far)", s.hash, stage_name,
-                 hlsl.size() >> 10, (words.size() * 4) >> 10, ms - pipe_ms, pipe_ms > 0 ? fmt::format(", pipeline {:.1f} ms", pipe_ms) : "",
-                 shaders_.size());
-    return true;
+        if (ms > 100)
+            LOG_INFO("Vulkan", "compute shader {:016x}: pipeline built in {:.0f} ms", s.hash, ms);
+        s.pipe_state.store(kReady, std::memory_order_release);
+    });
+}
+
+// A compute base program is only compiled when a dispatch runs it as it is.
+void VulkanRenderer::EnsureCompiled(Shader& s) {
+    if (s.compiled)
+        return;
+    s.compiled = true;
+    if (auto it = shader_hlsl_.find(s.hash); it != shader_hlsl_.end())
+        s.ok = Compile(s, it->second);
+    else
+        s.ok = false;
 }
 
 VulkanRenderer::Shader* VulkanRenderer::BuildShader(shader::Stage stage, const u8* code, size_t size, const shader::TranslateOptions* opt) {
@@ -996,7 +1090,12 @@ VulkanRenderer::Shader* VulkanRenderer::BuildShader(shader::Stage stage, const u
             LOG_INFO("Vulkan", "shader {:016x}: text from {}", hash, file.string());
         }
     }
-    s.ok = Compile(s, hlsl);
+    if (stage == shader::Stage::Compute) {
+        s.ok = true;
+        s.compiled = false; // (EnsureCompiled: at the first dispatch that runs the base itself)
+    } else {
+        s.ok = Compile(s, hlsl);
+    }
     shader_hlsl_[hash] = std::move(hlsl); // (kept: a variant is this text with other declarations)
     return &s;
 }
@@ -1004,12 +1103,20 @@ VulkanRenderer::Shader* VulkanRenderer::BuildShader(shader::Stage stage, const u
 // Integer vertex attributes and integer textures need integer-typed declarations in the shader (a float4
 // declaration would receive converted values): the same text with those declarations changed, as the Direct3D
 // renderer's ShaderCache::GetVariant makes it.
-VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds, u32 tex_uint, u32 tex_sint) {
-    if (!base || !base->ok || (!attr_kinds && !tex_uint && !tex_sint))
+VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds, u32 tex_uint, u32 tex_sint, u32 gmem_windows) {
+    if (!base || !base->ok)
         return base;
+    if (base->stage != shader::Stage::Compute || gmem_windows >= shader::kGmemWindows)
+        gmem_windows = 0;
+    if (!attr_kinds && !tex_uint && !tex_sint && !gmem_windows) {
+        EnsureCompiled(*base);
+        return base;
+    }
     u64 vh = base->hash ^ ((attr_kinds + 1) * 0xC2B2AE3D27D4EB4Full);
     vh = (vh ^ tex_uint) * 0x9E3779B97F4A7C15ull;
     vh = (vh ^ tex_sint) * 0xBF58476D1CE4E5B9ull;
+    if (gmem_windows)
+        vh = (vh ^ (0x474D454D00000000ull | gmem_windows)) * 0xBF58476D1CE4E5B9ull;
     auto& slot = shaders_[vh];
     if (slot)
         return slot.get();
@@ -1070,6 +1177,36 @@ VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds,
             hlsl.insert(q, ")");
             hlsl.insert(at, "asfloat(");
             at = q + 9;
+        }
+    }
+    // Compute: the global memory helpers over the first `gmem_windows` windows only (the rest are never bound for
+    // this dispatch). Only inside the helpers: the program's own code may hold switches too.
+    if (gmem_windows) {
+        const std::string loop = fmt::format("[unroll] for (uint i = 0u; i < {}u; i++) {{", shader::kGmemWindows);
+        const size_t first = hlsl.find("uint GmemWindow(uint lo, uint hi, out uint off) {");
+        const size_t atomic = hlsl.find("uint GmemAtomic(uint op, uint lo, uint hi, uint v) {");
+        const size_t last = atomic == std::string::npos ? atomic : hlsl.find("\n}\n", atomic);
+        const size_t lp = first == std::string::npos ? first : hlsl.find(loop, first);
+        if (lp != std::string::npos && last != std::string::npos && lp < last) {
+            std::string helpers = hlsl.substr(first, last + 3 - first), out;
+            helpers.replace(helpers.find(loop), loop.size(), fmt::format("[unroll] for (uint i = 0u; i < {}u; i++) {{", gmem_windows));
+            bool skip = false;
+            for (size_t at = 0; at < helpers.size();) {
+                size_t nl = helpers.find('\n', at);
+                nl = nl == std::string::npos ? helpers.size() : nl + 1;
+                const std::string line = helpers.substr(at, nl - at);
+                u32 window = 0;
+                if (line.rfind("    case ", 0) == 0 && std::sscanf(line.c_str(), "    case %uu:", &window) == 1)
+                    skip = window >= gmem_windows;
+                else if (line.rfind("    default:", 0) == 0 || line.rfind("    }", 0) == 0)
+                    skip = false;
+                if (!skip)
+                    out += line;
+                at = nl;
+            }
+            hlsl.replace(first, last + 3 - first, out);
+        } else if (Once("gmemhelpers")) {
+            LOG_WARN("Vulkan", "variant {:016x}: global memory helpers not found, all windows kept", vh);
         }
     }
     s.ok = Compile(s, std::move(hlsl));
@@ -1244,6 +1381,18 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
         const bool dyn = (s.info.cbuf_dyn_mask >> i) & 1;
         const u32 need = dyn ? 65536u : s.info.cbuf_rows[i] * 16u;
         const u32 size = u32(common::AlignUp(std::max(std::min({b.size, 65536u, need}), 16u), 16));
+        // The same guest buffer as an earlier upload of this frame, and nothing a submit reads has changed since (the
+        // memory epoch): that copy serves without looking at the bytes. (Not for the host's own driver buffers, which
+        // are written between draws without an epoch change.)
+        const u64 epoch = G().MemEpoch();
+        const bool by_address = b.address < Gpu::kHostBase;
+        const u64 akey = (b.address * 0x9E3779B97F4A7C15ull) ^ size;
+        if (by_address)
+            if (auto it = cb_by_address_.find(akey); it != cb_by_address_.end() && it->second.epoch == epoch && it->second.size == size) {
+                u.offset = it->second.offset, u.size = size;
+                cb_hits_++;
+                return u;
+            }
         SyncGuest(b.address, size);
         const u32 avail = std::min(size, b.size);
         static thread_local std::vector<u8> tmp;
@@ -1257,6 +1406,8 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
         const u64 key = Hash64(src, avail) ^ (u64(size) * 0x9E3779B97F4A7C15ull);
         if (auto it = cb_cache_.find(key); it != cb_cache_.end() && it->second.second == size) {
             u.offset = it->second.first, u.size = size;
+            if (by_address)
+                cb_by_address_[akey] = {it->second.first, size, epoch};
             cb_hits_++;
             return u;
         }
@@ -1270,6 +1421,8 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
         if (avail < size)
             std::memset(f.uniform.map + off + avail, 0, size - avail);
         cb_cache_[key] = {off, size};
+        if (by_address)
+            cb_by_address_[akey] = {off, size, epoch};
         cb_misses_++;
         u.offset = off, u.size = size;
         return u;
@@ -1379,91 +1532,106 @@ VulkanRenderer::Pipeline* VulkanRenderer::GetPipeline(Shader* vs, Shader* ps, co
     key.formats[8] = depth_format;
     const u64 h = Hash64(&key, sizeof(key));
     auto [it, fresh] = pipelines_.try_emplace(h);
-    if (!fresh)
-        return it->second.pipeline ? &it->second : nullptr;
     Pipeline& p = it->second;
-    const auto t0 = std::chrono::steady_clock::now();
+    if (!fresh) {
+        if (AwaitBuild(p.state))
+            return &p;
+        if (p.state.load(std::memory_order_acquire) == kBuilding)
+            waiting_draws_++;
+        return nullptr;
+    }
     const VkDescriptorSetLayout sets[2] = {vs->layout ? vs->layout : empty_layout_, ps && ps->layout ? ps->layout : empty_layout_};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 2;
     pli.pSetLayouts = sets;
     vkCreatePipelineLayout(dev_, &pli, nullptr, &p.layout);
-
-    VkPipelineShaderStageCreateInfo stages[2]{};
-    stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs->module, "main", nullptr};
-    if (ps)
-        stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ps->module, "main", nullptr};
-    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    vi.vertexBindingDescriptionCount = u32(vb.size());
-    vi.pVertexBindingDescriptions = vb.data();
-    vi.vertexAttributeDescriptionCount = u32(va.size());
-    vi.pVertexAttributeDescriptions = va.data();
-    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    ia.topology = topology;
-    ia.primitiveRestartEnable = restart;
-    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-    vp.viewportCount = 1;
-    vp.scissorCount = 1;
-    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    rs.polygonMode = VK_POLYGON_MODE_FILL;
-    rs.lineWidth = 1.0f;
-    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    ds.maxDepthBounds = 1.0f;
-    VkPipelineColorBlendAttachmentState att[8]{};
-    for (u32 i = 0; i < color_count; i++) {
-        const u32 k = display_.Features().independentBlend ? i : 0;
-        att[i].colorWriteMask = m.color_mask[k] & 0xF;
-        att[i].blendEnable = m.blend_enable[k] && !IntKind(color_formats[i]);
-        att[i].colorBlendOp = BlendOp(m.blend[k].eq_rgb);
-        att[i].alphaBlendOp = BlendOp(m.blend[k].eq_a);
-        att[i].srcColorBlendFactor = BlendFactor(m.blend[k].src_rgb, false);
-        att[i].dstColorBlendFactor = BlendFactor(m.blend[k].dst_rgb, false);
-        att[i].srcAlphaBlendFactor = BlendFactor(m.blend[k].src_a, true);
-        att[i].dstAlphaBlendFactor = BlendFactor(m.blend[k].dst_a, true);
-    }
-    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    cb.attachmentCount = color_count;
-    cb.pAttachments = att;
-    const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-                                  VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
-                                  VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
-                                  VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
-                                  VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE};
-    VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dy.dynamicStateCount = u32(std::size(dyn));
-    dy.pDynamicStates = dyn;
-    VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-    ri.colorAttachmentCount = color_count;
-    ri.pColorAttachmentFormats = color_formats;
-    ri.depthAttachmentFormat = depth_format;
-    ri.stencilAttachmentFormat = depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT || depth_format == VK_FORMAT_D24_UNORM_S8_UINT ? depth_format
-                                                                                                                           : VK_FORMAT_UNDEFINED;
-    VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-    gi.pNext = &ri;
-    gi.stageCount = ps ? 2 : 1;
-    gi.pStages = stages;
-    gi.pVertexInputState = &vi;
-    gi.pInputAssemblyState = &ia;
-    gi.pViewportState = &vp;
-    gi.pRasterizationState = &rs;
-    gi.pMultisampleState = &ms;
-    gi.pDepthStencilState = &ds;
-    gi.pColorBlendState = &cb;
-    gi.pDynamicState = &dy;
-    gi.layout = p.layout;
-    pipelines_built_++;
-    const VkResult r = vkCreateGraphicsPipelines(dev_, pipeline_cache_, 1, &gi, nullptr, &p.pipeline);
-    const double msec = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (r != VK_SUCCESS) {
-        p.pipeline = VK_NULL_HANDLE;
-        LOG_ERROR("Vulkan", "pipeline for shaders {:016x} / {:016x} failed ({})", key.vs, key.ps, int(r));
-        return nullptr;
-    }
-    if (pipelines_.size() <= 20 || pipelines_.size() % 100 == 0 || msec > 100)
-        LOG_INFO("Vulkan", "pipeline {} built in {:.1f} ms (shaders {:016x} / {:016x})", pipelines_.size(), msec, key.vs, key.ps);
-    return &p;
+    // Everything the worker needs, by value: the draw state moves on while it builds.
+    const VkShaderModule vs_module = vs->module, ps_module = ps ? ps->module : VK_NULL_HANDLE;
+    const size_t number = pipelines_.size();
+    QueueBuild([this, &p, key, vs_module, ps_module, vb, va, topology, restart, color_count, depth_format, number] {
+        const auto t0 = std::chrono::steady_clock::now();
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs_module, "main", nullptr};
+        if (ps_module)
+            stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ps_module, "main", nullptr};
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        vi.vertexBindingDescriptionCount = u32(vb.size());
+        vi.pVertexBindingDescriptions = vb.data();
+        vi.vertexAttributeDescriptionCount = u32(va.size());
+        vi.pVertexAttributeDescriptions = va.data();
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = topology;
+        ia.primitiveRestartEnable = restart;
+        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vp.viewportCount = 1;
+        vp.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        ds.maxDepthBounds = 1.0f;
+        VkPipelineColorBlendAttachmentState att[8]{};
+        for (u32 i = 0; i < color_count; i++) {
+            const auto& b = key.blend[i];
+            att[i].colorWriteMask = b.mask & 0xF;
+            att[i].blendEnable = b.enable && !IntKind(key.formats[i]);
+            att[i].colorBlendOp = BlendOp(b.eq_rgb);
+            att[i].alphaBlendOp = BlendOp(b.eq_a);
+            att[i].srcColorBlendFactor = BlendFactor(b.src_rgb, false);
+            att[i].dstColorBlendFactor = BlendFactor(b.dst_rgb, false);
+            att[i].srcAlphaBlendFactor = BlendFactor(b.src_a, true);
+            att[i].dstAlphaBlendFactor = BlendFactor(b.dst_a, true);
+        }
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = color_count;
+        cb.pAttachments = att;
+        const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+                                      VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                                      VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
+                                      VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+                                      VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE};
+        VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dy.dynamicStateCount = u32(std::size(dyn));
+        dy.pDynamicStates = dyn;
+        VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        ri.colorAttachmentCount = color_count;
+        ri.pColorAttachmentFormats = key.formats;
+        ri.depthAttachmentFormat = depth_format;
+        ri.stencilAttachmentFormat = depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT || depth_format == VK_FORMAT_D24_UNORM_S8_UINT ? depth_format
+                                                                                                                               : VK_FORMAT_UNDEFINED;
+        VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gi.pNext = &ri;
+        gi.stageCount = ps_module ? 2 : 1;
+        gi.pStages = stages;
+        gi.pVertexInputState = &vi;
+        gi.pInputAssemblyState = &ia;
+        gi.pViewportState = &vp;
+        gi.pRasterizationState = &rs;
+        gi.pMultisampleState = &ms;
+        gi.pDepthStencilState = &ds;
+        gi.pColorBlendState = &cb;
+        gi.pDynamicState = &dy;
+        gi.layout = p.layout;
+        pipelines_built_++;
+        const VkResult r = vkCreateGraphicsPipelines(dev_, pipeline_cache_, 1, &gi, nullptr, &p.pipeline);
+        const double msec = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (r != VK_SUCCESS) {
+            p.pipeline = VK_NULL_HANDLE;
+            LOG_ERROR("Vulkan", "pipeline for shaders {:016x} / {:016x} failed ({})", key.vs, key.ps, int(r));
+            p.state.store(kFailed, std::memory_order_release);
+            return;
+        }
+        if (number <= 20 || number % 100 == 0 || msec > 100)
+            LOG_INFO("Vulkan", "pipeline {} built in {:.1f} ms (shaders {:016x} / {:016x})", number, msec, key.vs, key.ps);
+        p.state.store(kReady, std::memory_order_release);
+    });
+    if (AwaitBuild(p.state))
+        return &p;
+    if (p.state.load(std::memory_order_acquire) == kBuilding)
+        waiting_draws_++;
+    return nullptr;
 }
 
 // ================================================================ draw
@@ -1597,7 +1765,8 @@ void VulkanRenderer::Draw() {
     if (!dr.count)
         return;
     // The source indices (the guest's, or first + i), then the host's list.
-    std::vector<u32> src;
+    static thread_local std::vector<u32> src, out;
+    src.clear(), out.clear();
     u32 min_v = 0, max_v = 0;
     u32 isize = m.index_format == 0 ? 1 : m.index_format == 1 ? 2 : 4;
     static thread_local std::vector<u8> raw_indices;
@@ -1650,7 +1819,6 @@ void VulkanRenderer::Draw() {
         min_v = dr.first;
         max_v = dr.first + dr.count - 1;
     }
-    std::vector<u32> out;
     auto at = [&](u32 i) { return dr.indexed ? src[i] : dr.first + i; };
     if (convert && !indirect) {
         const u32 n = dr.count;
@@ -1707,8 +1875,9 @@ void VulkanRenderer::Draw() {
 
     // ---- vertex layout and data. Each stream is uploaded from the first vertex the draw uses (indexed draws add
     // -min_v to their indices); streams compute kernels wrote are bound from their resident copy.
-    std::vector<VkVertexInputBindingDescription> vb;
-    std::vector<VkVertexInputAttributeDescription> va;
+    static thread_local std::vector<VkVertexInputBindingDescription> vb;
+    static thread_local std::vector<VkVertexInputAttributeDescription> va;
+    vb.clear(), va.clear();
     VkBuffer vbuf[17]{};
     VkDeviceSize voff[17]{};
     bool vused[17]{};
@@ -1798,7 +1967,7 @@ void VulkanRenderer::Draw() {
         formats[i] = color[i] ? color[i]->img.format : VK_FORMAT_UNDEFINED;
     Pipeline* pipe = GetPipeline(vs, ps, m, topology, restart, vertex_key, vb, va, color_count, formats, depth ? depth->img.format : VK_FORMAT_UNDEFINED);
     if (!pipe)
-        return skip("pipeline not built");
+        return; // (still being built, or the driver refused it: logged there)
 
     // ---- viewport, as the Direct3D renderer computes it; the shader does the flip and the depth range
     const float sx = std::fabs(m.vp_scale[0]), sy = std::fabs(m.vp_scale[1]);
@@ -2079,6 +2248,7 @@ void VulkanRenderer::Present(const PresentInfo& p) {
     const ProfScope prof(prof_.present);
     EvictCullLists();
     frame_counter_++;
+    build_wait_ns_ = 30'000'000; // per frame: how long draws and dispatches may wait for pipelines being built
     G().Mem().FrameTick();
     common::g_last_present_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
     BeginFrame();
@@ -2188,8 +2358,11 @@ void VulkanRenderer::Present(const PresentInfo& p) {
         si.pSignalSemaphores = &f.rendered;
     }
     vkResetFences(dev_, 1, &f.fence);
-    if (const VkResult r = vkQueueSubmit(display_.Queue(), 1, &si, f.fence); r != VK_SUCCESS)
-        LOG_ERROR("Vulkan", "vkQueueSubmit failed ({})", int(r));
+    {
+        std::lock_guard queue_lock(display_.QueueMutex());
+        if (const VkResult r = vkQueueSubmit(display_.Queue(), 1, &si, f.fence); r != VK_SUCCESS)
+            LOG_ERROR("Vulkan", "vkQueueSubmit failed ({})", int(r));
+    }
     f.batch = batch_++;
     if (have)
         display_.Present(index, f.rendered);
@@ -2219,6 +2392,10 @@ void VulkanRenderer::Present(const PresentInfo& p) {
                            "{} index lists, {} vertex buffers; device memory {} MB in {} blocks",
                  cb_misses_ / 600, cb_hits_ / 600, set_misses_ / 600, set_hits_ / 600, index_cache_.size(), vertex_cache_.size(),
                  mem_allocated_ >> 20, mem_blocks_.size());
+        if (waiting_draws_ || waiting_dispatches_)
+            LOG_INFO("Vulkan", "left out while their pipelines were being built, in the last 600 frames: {} draws, {} dispatches", waiting_draws_,
+                     waiting_dispatches_);
+        waiting_draws_ = waiting_dispatches_ = 0;
         cb_hits_ = cb_misses_ = set_hits_ = set_misses_ = 0;
         prof_ = {};
     }
