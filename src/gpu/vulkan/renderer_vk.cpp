@@ -745,10 +745,13 @@ VulkanRenderer::Shader* VulkanRenderer::BuildShader(shader::Stage stage, const u
     std::vector<u32> words;
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
-    if (!dxbc::CompileHlslToSpirv(hlsl, stage == shader::Stage::Vertex ? dxbc::Stage::Vertex : dxbc::Stage::Pixel, words, err, &s.bindings)) {
+    u32 doubles = 0;
+    if (!dxbc::CompileHlslToSpirv(hlsl, stage == shader::Stage::Vertex ? dxbc::Stage::Vertex : dxbc::Stage::Pixel, words, err, &s.bindings, &doubles)) {
         LOG_ERROR("Vulkan", "shader {:016x} ({}): SPIR-V generation failed: {}", hash, stage == shader::Stage::Vertex ? "vertex" : "pixel", err);
         return &s;
     }
+    if (doubles) // (see WithoutDoubles in gpu/dxbc/spirv.cpp)
+        LOG_WARN("Vulkan", "shader {:016x}: {} double precision lines give zero", hash, doubles);
     if (std::getenv("MUA3_VK_DUMP")) { // test aid: every shader's HLSL and SPIR-V into vk_dump/ (for spirv-val on a PC)
         std::error_code ec;
         fs::create_directories("vk_dump", ec);

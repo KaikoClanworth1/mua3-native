@@ -192,3 +192,21 @@ Every instruction word in the code sections of the five modules (9.2 million wor
   instructions. All of these run as they are in an Android process.
 - Exclusive loads and stores (5,605) run natively: the exclusive monitor is not needed.
 - x18 is in ordinary use in every module, which confirms the x18 swap in the stubs.
+
+## Status, 2026-12-23 (evening)
+
+Done and seen on the Fold 7: direct execution boots the game, the Vulkan renderer shows the title screen and menus at
+60 frames a second, touch and controller input work, a save is written, the first level loads (sky, heroes, HUD; level
+geometry was still missing in that build).
+
+Built and checked on the PC only, waiting for the phone: the on-screen controls' own look
+(`scripts\android\touch_preview.ps1` draws them), sound through SDL, the culling pass that supplies level geometry, a
+pause while the app is off the screen.
+
+Shader generator: `scripts\android\corpus_check.ps1` runs it over every shader of the installed game. All 3745
+vertex/pixel programs and the 30 known compute kernels compile and pass `spirv-val` (49 s for all of them on the PC,
+slowest 400 ms). Double precision appears only in bytes decoded past a program's end, so those lines give zero.
+
+Next, with the phone: check controls, sound and level geometry; then compute dispatch (physics, particles, lights),
+texel buffers, integer texture variants, a target sampled while bound, texture eviction; then fold/unfold, the launcher,
+install from the player's own dump, movies.

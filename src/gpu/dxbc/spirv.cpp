@@ -32,7 +32,7 @@ enum : u32 {
     OpImageQuerySizeLod = 103, OpImageQuerySize = 104, OpImageQueryLod = 105, OpImageQueryLevels = 106,
     OpConvertFToU = 109, OpConvertFToS = 110, OpConvertSToF = 111, OpConvertUToF = 112, OpBitcast = 124, OpSNegate = 126,
     OpFNegate = 127, OpIAdd = 128, OpFAdd = 129, OpISub = 130, OpFSub = 131, OpIMul = 132, OpFMul = 133, OpUDiv = 134,
-    OpFDiv = 136, OpUMod = 137, OpUMulExtended = 151, OpSMulExtended = 152, OpLogicalNotEqual = 165, OpLogicalOr = 166,
+    OpFDiv = 136, OpUMod = 137, OpUMulExtended = 151, OpSMulExtended = 152, OpIsNan = 156, OpIsInf = 157, OpLogicalNotEqual = 165, OpLogicalOr = 166,
     OpLogicalAnd = 167, OpLogicalNot = 168, OpSelect = 169, OpIEqual = 170, OpINotEqual = 171, OpUGreaterThan = 172,
     OpSGreaterThan = 173, OpUGreaterThanEqual = 174, OpSGreaterThanEqual = 175, OpULessThan = 176, OpSLessThan = 177,
     OpULessThanEqual = 178, OpSLessThanEqual = 179, OpFOrdEqual = 180, OpFUnordNotEqual = 183, OpFOrdLessThan = 184,
@@ -933,6 +933,11 @@ private:
         if (n == "log2") return f1(spv::Log2);
         if (n == "sin") return f1(spv::Sin);
         if (n == "cos") return f1(spv::Cos);
+        if (n == "isnan" || n == "isinf") {
+            V v = Arg(e, 0);
+            v = Convert(v, {B::Float, v.t.n});
+            return Op(n == "isnan" ? spv::OpIsNan : spv::OpIsInf, {B::Bool, v.t.n}, {v.id});
+        }
         if (n == "rcp") {
             V v = Arg(e, 0);
             v = Convert(v, {B::Float, v.t.n});
@@ -1587,10 +1592,53 @@ private:
 
 } // namespace
 
+// Double precision. The translator writes each such instruction on a line of its own, as
+//   { double dv_ = <expression of asdouble(lo, hi)>; uint lo_, hi_; asuint(dv_, lo_, hi_); rA = lo_; rB = hi_; }
+// or   tmpb = <comparison of asdouble(..)>;
+// In the whole game (scripts/android/corpus_check.ps1: 3745 programs and 30 kernels) they occur only where the
+// decoder ran past a program's end into name strings, behind branches that are never taken, and phone GPUs (Adreno,
+// Mali) have no 64-bit floats. So such a line gives zero / false here instead of failing the whole shader. A shader
+// that really computes in doubles would need them emulated: `doubles` counts the lines so a caller can say so.
+static std::string WithoutDoubles(const std::string& source, u32& doubles) {
+    if (source.find("asdouble(") == std::string::npos)
+        return source;
+    std::string out;
+    out.reserve(source.size());
+    for (size_t at = 0; at < source.size();) {
+        size_t end = source.find('\n', at);
+        end = end == std::string::npos ? source.size() : end + 1;
+        const std::string_view line(source.data() + at, end - at);
+        at = end;
+        if (line.find("asdouble(") == std::string_view::npos) {
+            out += line;
+            continue;
+        }
+        doubles++;
+        const size_t store = line.find("asuint(dv_, lo_, hi_);");
+        if (store != std::string_view::npos) {
+            // (" rA = lo_; rB = hi_; }" follows)
+            std::string tail(line.substr(store + 22));
+            for (const char* part : {"lo_", "hi_"})
+                if (const size_t k = tail.find(part); k != std::string::npos)
+                    tail.replace(k, 3, "0u");
+            out += "{" + tail;
+        } else if (line.find("tmpb =") != std::string_view::npos) {
+            out += "tmpb = false;\n";
+        } else {
+            throw std::runtime_error("double precision in a form the SPIR-V generator does not know");
+        }
+    }
+    return out;
+}
+
 bool CompileHlslToSpirv(const std::string& source, Stage stage, std::vector<u32>& out, std::string& err,
-                        std::vector<SpirvBinding>* bindings) {
+                        std::vector<SpirvBinding>* bindings, u32* doubles) {
     try {
-        Parser p(Lex(source));
+        u32 dropped = 0;
+        const std::string text = WithoutDoubles(source, dropped);
+        if (doubles)
+            *doubles = dropped;
+        Parser p(Lex(text));
         p.ParseProgram();
         SpirvGen g(p, stage);
         out = g.Run();

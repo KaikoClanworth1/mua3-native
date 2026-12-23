@@ -24,6 +24,6 @@ struct SpirvBinding {
 
 // Compiles `source` (entry point `main`) for `stage`. On failure returns false and sets `err`.
 bool CompileHlslToSpirv(const std::string& source, Stage stage, std::vector<u32>& out, std::string& err,
-                        std::vector<SpirvBinding>* bindings = nullptr);
+                        std::vector<SpirvBinding>* bindings = nullptr, u32* doubles = nullptr);
 
 } // namespace gpu::dxbc
