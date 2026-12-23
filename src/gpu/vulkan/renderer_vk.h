@@ -82,6 +82,9 @@ public:
     // Logs the next N draws: programs, targets, and where each texture came from (mua3_cmd "tracedraws N"; the lines
     // match the Direct3D renderer's TRACE lines, so two logs of one scene can be compared).
     std::atomic<int> trace_draws_{0};
+    // Logs every pass of the next N frames: its first target, its draws and what ended it (mua3_cmd "tracepasses N",
+    // MUA3_VK_TRACE_PASSES=<frame>,<N>).
+    std::atomic<int> trace_passes_{0};
     u64 FramesShown() const { return frame_counter_; }
 
 private:
@@ -170,7 +173,7 @@ private:
         // The guest's bytes as uploaded, compared with guest memory once a frame: the game rewrites some of these
         // (its decal tables: the rings under the heroes, effects) without the write tracking seeing it.
         std::vector<u8> shadow;
-        u64 compared_frame = 0;
+        u64 compared_frame = 0; // (the memory epoch of the last compare)
         // Rewritten contents go into the same buffer unless commands of the batch being recorded already read it.
         u64 used_batch = 0, out_bytes = 0;
     };
@@ -239,6 +242,20 @@ private:
     void BeginFrame();
     void BeginCommands(Frame& f);
     void EndPass(const char* why = nullptr);
+    struct DynState { // what the draw command buffer has bound and set (see Draw)
+        bool valid = false;
+        VkPipeline pipeline;
+        VkPipelineLayout layout;
+        VkViewport viewport;
+        VkRect2D scissor;
+        float blend[4], bias[3];
+        u32 stencil_masks[3], bias_on, raster[2], depth_state[4], stencil_ops[8];
+        VkDescriptorSet sets[2];
+        VkBuffer vbuf[17], index_buffer;
+        VkDeviceSize voff[17];
+    } dyn_{};
+    u64 pass_first_draw_ = 0;
+    u32 pass_trace_index_ = 0;
     std::unordered_map<const char*, u64> pass_ends_; // (GPU times: what ended the passes)
     // Submits what was recorded so far and waits until the GPU has run it; recording goes on in the same frame.
     void SubmitAndWait();
@@ -340,6 +357,9 @@ private:
         bool gpu_dirty = false;       // kernels wrote it since the last copy-back was queued
         u32 dirty_lo = ~0u, dirty_hi = 0; // ... within these bytes (the windows of the kernels that wrote): what is copied back
         u32 serial = 0;               // bumped by every upload from guest memory
+        u32 gpu_writes = 0;           // bumped by every kernel that may have written it
+        u64 uid = 0;                  // of this buffer object (a later one may sit at the same place in memory)
+        u64 Stamp() const { return (u64(gpu_writes) << 32) | serial; }
         std::vector<u32> page_serial; // per 4 KiB page: serial of its last upload
         bool stale = false;           // an overlapping buffer was written: re-upload everything
         bool retired = false;         // lies inside a larger buffer that now serves its windows
@@ -407,7 +427,25 @@ private:
     void EvictCullLists();
     // Non-indexed quads with indirect arguments (particles): a one-thread compute pass turns the arguments into those
     // of an indexed draw over a fixed quad -> triangle index list.
-    bool PrepareQuadIndirect(GpuBuf& args, u32 off);
+    // Indirect quad draws (particles): the game's {count, instances, first, base} becomes an indexed draw's
+    // arguments by a one-thread kernel. Each argument block the game draws from has a slot of its own in
+    // quad_args_buf_; a slot is converted again only when its source buffer's contents changed, and where possible
+    // before a pass begins (ConvertStaleQuads), so the draw itself does not have to end its pass for the kernel.
+    bool PrepareQuadIndirect(GpuBuf& args, u32 off, u32& slot_offset);
+    bool RunQuadHelper(GpuBuf& args, u32 off, u32 slot);
+    void ConvertStaleQuads();
+    static constexpr u32 kQuadSlots = 1024, kQuadSlotBytes = 32;
+    struct QuadSlot {
+        u32 slot = 0;
+        u64 buf_uid = 0;
+        u64 stamp = ~0ull, last_frame = 0;
+    };
+    std::unordered_map<u64, QuadSlot> quad_slots_; // by the guest address of the argument block
+    std::vector<u32> quad_free_;
+    u32 quad_next_ = 0;
+    u64 compute_epoch_ = 1, quads_checked_epoch_ = 0; // (bumped whenever a compute buffer's contents may have changed)
+    u32 quad_offset_ = 0; // (of the draw being recorded)
+    u64 quad_early_ = 0, quad_late_ = 0;
 
     VkDisplay& display_;
     VkDevice dev_ = VK_NULL_HANDLE;
