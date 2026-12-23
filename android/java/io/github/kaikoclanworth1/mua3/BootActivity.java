@@ -198,7 +198,9 @@ public class BootActivity extends Activity {
         }
     }
 
-    private boolean hasGame() { return new File(gameDir, "exefs/main").exists(); }
+    // An install that was stopped or failed leaves a marker: the folder may then hold a mix of old and new files.
+    private File marker() { return new File(gameDir, ".installing"); }
+    private boolean hasGame() { return new File(gameDir, "exefs/main").exists() && !marker().exists(); }
 
     private static String gb(long bytes) { return String.format(Locale.US, "%.1f GB", bytes / 1073741824.0); }
 
@@ -225,7 +227,7 @@ public class BootActivity extends Activity {
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         side.removeAllViews();
         final boolean have = hasGame();
-        status.setText(have ? "The game is installed." : "The game is not installed yet.\nYou need your own dump of it (.nsp or .xci) and the prod.keys of your console, on this phone.");
+        status.setText(have ? "The game is installed." : marker().exists() ? "The last install did not finish. Install the game again to play." : "The game is not installed yet.\nYou need your own dump of it (.nsp or .xci) and the prod.keys of your console, on this phone.");
         status.setTextColor(TEXT);
         TextView playButton = button("PLAY", true, new View.OnClickListener() {
             @Override
@@ -237,11 +239,12 @@ public class BootActivity extends Activity {
             @Override
             public void onClick(View v) { showInstall(); }
         }));
-        if (have) {
+        if (have)
             side.addView(button("CHECK THE GAME FILES", false, new View.OnClickListener() {
                 @Override
                 public void onClick(View v) { checkFiles(); }
             }));
+        if (have || marker().exists()) {
             side.addView(button("REMOVE THE GAME DATA", false, new View.OnClickListener() {
                 @Override
                 public void onClick(View v) { confirmRemove(); }
@@ -293,6 +296,7 @@ public class BootActivity extends Activity {
             @Override
             public void run() {
                 deleteTree(gameDir);
+                new File(getExternalFilesDir(null), "romfs_index.bin").delete(); // (the game's index of those files)
                 handler.post(new Runnable() {
                     @Override
                     public void run() {
@@ -493,6 +497,12 @@ public class BootActivity extends Activity {
         for (int i = 0; i < files.length; i++)
             files[i] = dumps.get(i).link;
         Native.clearInstall();
+        try {
+            gameDir.mkdirs();
+            marker().createNewFile();
+        } catch (Exception e) {
+            // (the install itself reports a folder it cannot write)
+        }
         if (!Native.startInstall(files, keysPath == null ? "" : keysPath, gameDir.getPath())) {
             status.setText("An install is already running.");
         }
@@ -556,6 +566,8 @@ public class BootActivity extends Activity {
         clearPicks();
         showHome();
         if (state == Native.DONE) {
+            marker().delete();
+            showHome();
             status.setText("The game is installed and its files are correct.");
         } else if (state == Native.CANCELLED) {
             status.setText("The install was stopped. The game is not complete: install it again to play.");
