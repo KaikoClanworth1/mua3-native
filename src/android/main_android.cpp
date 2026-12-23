@@ -1,6 +1,7 @@
 // MUA3 Native on Android: the game's entry, called by SDL's activity (android/java/.../GameActivity.java).
 // So far (docs/android_plan.md, steps 1-3): the window with its Vulkan swapchain, and the game running beside it
 // with the Vulkan renderer (gpu/vulkan).
+#include <atomic>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
@@ -115,7 +116,35 @@ int main(int, char**) {
     input.SetDeadzones(cfg.left_deadzone, cfg.right_deadzone);
     platform::g_extra_player1_input = [](hle::hid::PadInput& pad) { return g_touch.Fill(pad); };
 
-    bool quit = false, foreground = true;
+    // SDL does not queue the app's life cycle events: they only reach an event watcher, called on this thread from
+    // inside the event pump (which then blocks while the app is off the screen).
+    struct Life {
+        android::VkDisplay* display;
+        core::Config* cfg;
+        std::atomic<bool> foreground{true};
+    };
+    static Life life;
+    life.display = &display;
+    life.cfg = &cfg;
+    SDL_AddEventWatch(
+        [](void*, SDL_Event* e) -> bool {
+            if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) { // the surface goes away with the screen (home, lock)
+                life.foreground = false;
+                life.display->SetForeground(false);
+                g_touch.ReleaseAll();
+                platform::Audio().SetVolume(0);
+                LOG_INFO("Main", "to the background");
+            } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+                life.foreground = true;
+                life.display->SetForeground(true);
+                platform::Audio().SetVolume(life.cfg->mute ? 0 : life.cfg->volume);
+                LOG_INFO("Main", "to the foreground");
+            }
+            return true;
+        },
+        nullptr);
+    bool quit = false;
+    std::atomic<bool>& foreground = life.foreground;
     u64 frame = 0;
     auto next_dump = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     while (!quit) {
@@ -125,19 +154,6 @@ int main(int, char**) {
             case SDL_EVENT_QUIT:
             case SDL_EVENT_TERMINATING:
                 quit = true;
-                break;
-            case SDL_EVENT_WILL_ENTER_BACKGROUND: // the surface goes away with the screen (home, lock, folding)
-                foreground = false;
-                display.SetForeground(false);
-                g_touch.ReleaseAll();
-                platform::Audio().SetVolume(0);
-                LOG_INFO("Main", "to the background");
-                break;
-            case SDL_EVENT_DID_ENTER_FOREGROUND:
-                foreground = true;
-                display.SetForeground(true);
-                platform::Audio().SetVolume(cfg.mute ? 0 : cfg.volume);
-                LOG_INFO("Main", "to the foreground");
                 break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                 LOG_INFO("Main", "window is now {}x{} pixels", e.window.data1, e.window.data2);

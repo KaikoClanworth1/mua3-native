@@ -237,9 +237,19 @@ void VkDisplay::DropSurface() {
     surface_ = VK_NULL_HANDLE;
 }
 
+// The window went away under the GPU thread, before the main thread has read "going to the background" from its
+// event queue. Until the main thread says the app is back (SetForeground(true), sent once the new surface exists),
+// there is no window to make a surface from: SDL_Vulkan_CreateSurface would hand a null window to the loader.
+void VkDisplay::SurfaceLost() {
+    foreground_.store(false, std::memory_order_release);
+    DropSurface();
+}
+
 bool VkDisplay::RestoreSurface() {
     if (swapchain_)
         return true;
+    if (!surface_ && !SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr))
+        return false; // (no native window yet)
     if (!surface_ && !SDL_Vulkan_CreateSurface(window_, instance_, nullptr, &surface_)) {
         surface_ = VK_NULL_HANDLE;
         return false;
@@ -265,7 +275,7 @@ bool VkDisplay::Acquire(VkSemaphore ready, u32& index, VkImage& image) {
         return false;
     const VkResult r = vkAcquireNextImageKHR(device_, swapchain_, 1'000'000'000ull, ready, VK_NULL_HANDLE, &index);
     if (r == VK_ERROR_SURFACE_LOST_KHR) {
-        DropSurface();
+        SurfaceLost();
         return false;
     }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { // out of date, or no image within a second
@@ -302,7 +312,7 @@ void VkDisplay::Present(u32 index, VkSemaphore rendered) {
     pi.pImageIndices = &index;
     const VkResult r = vkQueuePresentKHR(queue_, &pi);
     if (r == VK_ERROR_SURFACE_LOST_KHR)
-        DropSurface();
+        SurfaceLost();
     else if (r == VK_ERROR_OUT_OF_DATE_KHR) // (not on "suboptimal": that is every frame while the compositor rotates for us)
         DestroySwapchain();
 }

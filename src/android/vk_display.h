@@ -46,6 +46,7 @@ private:
     bool CreateSwapchain(std::string& error);
     void DestroySwapchain();
     void DropSurface();
+    void SurfaceLost();
     bool RestoreSurface();
     void LogGpu();
 
