@@ -510,6 +510,10 @@ void PollCommandFile(platform::Input* input) {
                 g_renderer->RequestFrameShot(fs::u8path(arg));
             } else if (cmd == "shot" && g_vk_renderer) {
                 g_vk_renderer->RequestFrameShot(fs::u8path(arg));
+            } else if (cmd == "shotseq" && g_vk_renderer) { // shotseq <prefix> <N>: the next N frames, consecutive
+                // (a path without spaces: the third word is the count)
+                LOG_INFO("Main", "frame sequence: {} frames to {}_NNN.bmp", hold, arg);
+                g_vk_renderer->RequestFrameSequence(fs::u8path(arg), hold);
             } else if (cmd == "gputimes" && g_vk_renderer) { // GPU time by pass and kernel into the log, on / off
                 g_vk_renderer->gpu_times_ = !g_vk_renderer->gpu_times_;
             } else if (cmd == "dumprt" && g_vk_renderer) {

@@ -49,7 +49,7 @@ public:
     void InvalidateRegion(u64 gpu_va, u64 size) override;
     u64 CodeGeneration() const override { return code_generation_; }
     void CheckShaderCode() override;
-    void SyncRegion(u64 gpu_va, u64 size) override { SyncGuest(gpu_va, size); }
+    void SyncRegion(u64 gpu_va, u64 size) override { SyncGuest(gpu_va, size, "the game reading a kernel's results"); }
     u32 CullListCount(u64 index_addr) override {
         auto it = cull_lists_.find(index_addr);
         return it == cull_lists_.end() ? 0 : it->second.count;
@@ -70,6 +70,12 @@ public:
     void RequestFrameShot(const fs::path& path) {
         std::lock_guard lk(shot_mutex_);
         shot_path_ = path;
+    }
+    // The next N presented frames, one after the other, as <prefix>_<k>.bmp (mua3_cmd "shotseq <prefix> <N>": flicker
+    // from one frame to the next shows only in consecutive frames).
+    void RequestFrameSequence(const fs::path& prefix, int frames) {
+        std::lock_guard lk(shot_mutex_);
+        seq_prefix_ = prefix, seq_left_ = frames, seq_index_ = 0;
     }
     // Every render target into rt_dump/ at the next present (mua3_cmd "dumprt").
     std::atomic<bool> dump_surfaces_{false};
@@ -129,6 +135,9 @@ private:
         // A clear the game asked for that has not been carried out: it becomes the load operation of the next pass
         // that renders into the target (on a phone's tiled GPU the old contents are then never loaded), or is
         // carried out by FlushClear when something else needs the contents first.
+        // Sampled by a later pass after being drawn into (the usual life of a scene target): made readable as soon as
+        // its own pass ends, so the pass that samples it is not ended for the layout change.
+        bool read_after_draw = false;
         bool clear_color = false, clear_depth = false, clear_stencil = false;
         VkClearColorValue clear_color_value{};
         VkClearDepthStencilValue clear_ds_value{};
@@ -162,6 +171,8 @@ private:
         // (its decal tables: the rings under the heroes, effects) without the write tracking seeing it.
         std::vector<u8> shadow;
         u64 compared_frame = 0;
+        // Rewritten contents go into the same buffer unless commands of the batch being recorded already read it.
+        u64 used_batch = 0, out_bytes = 0;
     };
     u64 tb_compared_bytes_ = 0, tb_found_changed_ = 0;
     struct Shader {
@@ -227,7 +238,8 @@ private:
     Frame& Cur() { return frames_[frame_index_]; }
     void BeginFrame();
     void BeginCommands(Frame& f);
-    void EndPass();
+    void EndPass(const char* why = nullptr);
+    std::unordered_map<const char*, u64> pass_ends_; // (GPU times: what ended the passes)
     // Submits what was recorded so far and waits until the GPU has run it; recording goes on in the same frame.
     void SubmitAndWait();
     bool BatchDone(u64 batch);
@@ -326,6 +338,7 @@ private:
         std::vector<std::pair<u32, u32>> cpu_pages; // (offset, size) runs the CPU wrote while results were in flight
         u32 in_flight = 0;            // queued copy-backs not yet applied to guest memory
         bool gpu_dirty = false;       // kernels wrote it since the last copy-back was queued
+        u32 dirty_lo = ~0u, dirty_hi = 0; // ... within these bytes (the windows of the kernels that wrote): what is copied back
         u32 serial = 0;               // bumped by every upload from guest memory
         std::vector<u32> page_serial; // per 4 KiB page: serial of its last upload
         bool stale = false;           // an overlapping buffer was written: re-upload everything
@@ -338,7 +351,8 @@ private:
         GpuBuf* b;
         Buffer staging;
         u32 size, serial;
-        u64 batch; // landed once this batch has run
+        u32 lo, hi; // the bytes copied (page-aligned)
+        u64 batch;  // landed once this batch has run
     };
     // Index and vertex data by guest address, kept on the GPU while the game draws it frame after frame (geometry_vk.cpp).
     struct GeomBuf {
@@ -376,12 +390,19 @@ private:
     bool MakeGpuBuf(GpuBuf& b, u32 capacity);
     void FreeGpuBuf(GpuBuf& b);
     void Reupload(GpuBuf& b, bool all, u32 from = 0);
-    void FlushGpuBuf(GpuBuf& b);
+    void FlushGpuBuf(GpuBuf& b, const char* why);
+    // Waits of the GPU thread for a kernel's results (a copy-back that has to land before something reads guest
+    // memory), by what needed them; and the copy-backs queued. Logged every 600 frames.
+    struct WaitCost {
+        u64 count = 0, ns = 0;
+    };
+    std::unordered_map<const char*, WaitCost> result_waits_;
+    u64 copybacks_queued_ = 0, copyback_bytes_ = 0, copyback_pages_ = 0, copyback_pages_changed_ = 0, copyback_bytes_written_ = 0;
     void QueueReadback(GpuBuf& b);
-    void ApplyReadback(GpuBuf& b, const u8* now, u32 size, u32 serial);
+    void ApplyReadback(GpuBuf& b, const u8* now, u32 size, u32 serial, u32 lo, u32 hi);
     void PollReadbacks(bool wait, const GpuBuf* until = nullptr);
     // Before reading guest memory on the host: lands compute results overlapping the range.
-    void SyncGuest(u64 gpu_va, u64 size);
+    void SyncGuest(u64 gpu_va, u64 size, const char* why);
     void EmulateCullingGs();
     void EvictCullLists();
     // Non-indexed quads with indirect arguments (particles): a one-thread compute pass turns the arguments into those
@@ -473,6 +494,11 @@ private:
     u32 SurfaceScale(u64 gpu_va, u32 width, u32 height) const;
     bool res_scale_fixed_ = false; // (set by the environment)
     std::vector<VkSemaphore> rendered_; // by swapchain image: signalled by the frame's submit, waited for by its present
+    // Kernels this driver version refused: remembered across starts (shader_cache/vulkan_refused_<...>.txt), so the
+    // minute of compiling each one costs is paid once, not at every start.
+    fs::path refused_path_;
+    std::unordered_set<u64> refused_;
+    std::mutex refused_mutex_;
     u32 split_lines_ = 0; // big kernels: blocks of this many lines and more become functions of their own (0: off)
     bool narrow_gmem_ = false; // compute kernels cut down to the memory windows a dispatch binds
     void LoadPipelineCache();
@@ -484,6 +510,7 @@ private:
     u64 code_generation_ = 1;
 
     std::vector<std::unique_ptr<GpuBuf>> gbufs_;
+    u64 gbuf_lo_ = ~0ull, gbuf_hi_ = 0; // the address range all compute buffers lie in (SyncGuest's quick answer)
     std::deque<Readback> readbacks_;
     std::vector<Buffer> staging_pool_;
     bool gpu_dirty_any_ = false;
@@ -550,6 +577,8 @@ private:
     std::vector<Dump> dumps_;
     std::mutex shot_mutex_;
     fs::path shot_path_;
+    fs::path seq_prefix_;
+    int seq_left_ = 0, seq_index_ = 0;
 };
 
 // Shared by the renderer's files.
