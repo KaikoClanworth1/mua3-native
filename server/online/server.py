@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Online server for the MUA3 native port (docs/online.md): the game's original NEX protocol over a WebSocket.
 
-    python server.py                      listens on 127.0.0.1:28443 (this PC only)
+    python server.py --game-main main.bin     listens on 127.0.0.1:28443 (this PC only); the game's access key
+                                              is read from your own copy of the game, it is not included here
     python server.py --host 0.0.0.0       the local network too
     python server.py --cert c.pem --key k.pem     TLS (needed by anything but our own ports on a trusted network)
 
@@ -106,11 +107,26 @@ class Listener:
                 pass
 
 
+ACCESS_KEY_OFFSET = 0x196BCE9   # in the decompressed main program of game version 4.0.1 (docs/online.md)
+
+
+def read_access_key(path):
+    """The access key from the player's own copy of the game's main program: 8 hex digits at a known place."""
+    with open(path, "rb") as f:
+        f.seek(ACCESS_KEY_OFFSET)
+        raw = f.read(9)
+    if len(raw) != 9 or raw[8] != 0 or any(c not in b"0123456789abcdef" for c in raw[:8]):
+        sys.exit("No access key at the expected place in %s (is it the decompressed main of 4.0.1?)" % path)
+    return raw[:8].decode("ascii")
+
+
 async def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=28443)
-    ap.add_argument("--access-key", default="testkey0", help="the game's NEX access key")
+    ap.add_argument("--access-key", help="the game's NEX access key (or the environment variable NEX_ACCESS_KEY)")
+    ap.add_argument("--game-main", help="your own copy of the game's decompressed main program (4.0.1), to read "
+                                        "the access key from")
     ap.add_argument("--data", default="data", help="folder for the accounts file")
     ap.add_argument("--cert", help="TLS certificate (PEM)")
     ap.add_argument("--key", help="TLS private key (PEM)")
@@ -121,7 +137,12 @@ async def main():
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(name)s: %(message)s", datefmt="%H:%M:%S")
     os.makedirs(args.data, exist_ok=True)
-    server = core.Server(args.access_key, args.data, guests=args.guests)
+    key = args.access_key or os.environ.get("NEX_ACCESS_KEY") or (read_access_key(args.game_main)
+                                                                  if args.game_main else None)
+    if not key:
+        sys.exit("The game's access key is needed: --game-main <your main program>, --access-key or NEX_ACCESS_KEY. "
+                 "It is not shipped with this server.")
+    server = core.Server(key, args.data, guests=args.guests)
     if matchmaking:
         matchmaking.install(server)
     if nat:

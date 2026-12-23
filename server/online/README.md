@@ -11,8 +11,18 @@ ports work against scripted clients written from the documentation. Not yet test
 Python 3.8 or newer, nothing to install. Windows and Linux.
 
 ```
-python server.py                  # this PC only: 127.0.0.1:28443
-python server.py --host 0.0.0.0   # the local network too
+python server.py --game-main <main.bin>                  # this PC only: 127.0.0.1:28443
+python server.py --game-main <main.bin> --host 0.0.0.0   # the local network too
+```
+
+The game's access key is not included here. The server reads it from your own copy of the game's decompressed main
+program (version 4.0.1; `build\recomp_work\nso\main.bin` after the port's build steps), or takes it from
+`--access-key` / the environment variable `NEX_ACCESS_KEY`.
+
+Tests use a made-up key:
+
+```
+python server.py --access-key testkey0
 python tests/test_login.py        # a scripted login against the running server
 python tests/test_lobby.py        # two scripted players: create, find, join, leave
 ```

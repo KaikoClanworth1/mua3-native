@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A scripted client for the server's first stage: WebSocket, PRUDP Lite, login, secure connection, RegisterEx.
 
-    python tests/test_login.py [host] [port]      (start server.py first)
+    python tests/test_login.py [host] [port]      (start the server first: python server.py --access-key testkey0)
 
 It plays the game's part with the documented formats; it is a check of the server against the documentation, not
 proof that the game accepts the server.
@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from nexsrv import kerberos, prudp, rmc                      # noqa: E402
 from nexsrv.streams import Reader, Writer, parse_station_url  # noqa: E402
 
-ACCESS_KEY = b"testkey0"
+ACCESS_KEY = os.environ.get("NEX_ACCESS_KEY", "testkey0").encode("ascii")   # a made-up key by default
 
 
 class Ws:
