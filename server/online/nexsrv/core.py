@@ -64,6 +64,15 @@ class Accounts:
         return pid
 
 
+def _private(text):
+    """An IPv4 address of this machine or a private network (where a client's own claim about its address is fine)."""
+    try:
+        b = [int(x) for x in text.split(".")]
+    except ValueError:
+        return False
+    return len(b) == 4 and (b[0] in (10, 127) or (b[0] == 172 and 16 <= b[1] <= 31) or (b[0] == 192 and b[1] == 168))
+
+
 class Client:
     """A logged-in player: the secure connection and what it registered."""
 
@@ -76,8 +85,32 @@ class Client:
         self.cid = 0
         self.urls = []                # the station urls it registered (text)
         self.public_url = ""
+        self.local_address = ""
         self.call_id = 0
         self.gatherings = set()
+
+    def visible_address(self, claimed):
+        """The address other players are given for this one: the one we see, except between private or loopback
+        addresses (a LAN, or several games on one PC), where the game's own claim is the useful one."""
+        seen = self.address[0]
+        return claimed if claimed != seen and _private(seen) and _private(claimed) else seen
+
+    def replace_url(self, old, new):
+        """The game's ReplaceURL after its NAT check: its public URL gets its real UDP port and connection id.
+        The address in it is the client's claim: from a public address only the address we see is accepted."""
+        scheme, params = parse_station_url(new)
+        if not scheme or not params.get("port", "").isdigit() or not 0 < int(params["port"]) < 65536:
+            raise rmc.RmcError(rmc.ERR_INVALID_ARGUMENT)
+        params["address"] = self.visible_address(params.get("address", ""))
+        params["type"] = 2 if params["address"] == self.local_address else 3
+        params["PID"] = self.pid
+        if self.cid:
+            params["RVCID"] = self.cid
+        new = make_station_url(scheme, params)
+        o = parse_station_url(old)[1]
+        key = lambda q: (q.get("port"), q.get("sid"))
+        self.urls = [u for u in self.urls if key(parse_station_url(u)[1]) != key(o)]
+        self.public_url = new
 
     def notify(self, source_pid, type_, param1=0, param2=0, text="", param3=0):
         """An unsolicited NotificationEvent (protocol 14, method 1)."""
@@ -193,7 +226,7 @@ class Server:
             # development trace (--verbose): which call, sizes, outcome; bodies may hold addresses, so never at info
             log.debug("pid %s: protocol %d method %d (%d bytes) -> %s%s", getattr(client, "pid", "?"), m.protocol,
                       m.method, len(m.body), "%d bytes" % len(body) if body is not None else "error %#x" % code,
-                      "  request " + m.body[:160].hex() if log.isEnabledFor(logging.DEBUG) else "")
+                      "  request " + m.body[:400].hex() if log.isEnabledFor(logging.DEBUG) else "")
         if m.protocol in rmc.NO_RESPONSE:
             return
         if body is None:
@@ -274,11 +307,11 @@ class Server:
             self.by_cid[client.cid] = client
         client.urls = urls
         scheme, params = parse_station_url(urls[0]) if urls else ("prudp", {})
-        local = params.get("address", "")
-        params["address"] = client.address[0]
+        local = client.local_address = params.get("address", "")
+        params["address"] = client.visible_address(local)
         params["PID"] = client.pid
         params["RVCID"] = client.cid
-        params["type"] = 3 if local and local != client.address[0] else 2
+        params["type"] = 3 if local and local != params["address"] else 2
         client.public_url = make_station_url(scheme or "prudp", params)
         log.info("pid %d registered %d station url(s), connection id %d; keys %s", client.pid, len(urls), client.cid,
                  sorted(k for k in params if k not in ("address", "port")))
@@ -305,7 +338,7 @@ class Server:
             return b""
         if method == 7:            # ReplaceURL
             old, new = r.string(), r.string()
-            client.urls = [new if u == old else u for u in client.urls]
+            client.replace_url(old, new)
             return b""
         if method == 8:            # SendReport
             return b""
