@@ -365,6 +365,11 @@ private:
         bool gpu_dirty = false;       // kernels wrote it since the last copy-back was queued
         u32 dirty_lo = ~0u, dirty_hi = 0; // ... within these bytes (the windows of the kernels that wrote): what is copied back
         u32 serial = 0;               // bumped by every upload from guest memory
+        // Copy-backs that found nothing changed, in a row. A buffer the kernels are given to write but whose bytes
+        // stay the same (most of a particle pool) is copied back every few frames only; the first change makes it
+        // an every-frame buffer again. Anything that reads its guest memory on the host side still gets it at once.
+        u32 unchanged_copies = 0;
+        u64 stat_copies = 0, stat_pages = 0, stat_changed = 0; // (since the last log line)
         u32 gpu_writes = 0;           // bumped by every kernel that may have written it
         u64 uid = 0;                  // of this buffer object (a later one may sit at the same place in memory)
         u64 Stamp() const { return (u64(gpu_writes) << 32) | serial; }
@@ -433,6 +438,7 @@ private:
         u64 count = 0, ns = 0;
     };
     std::unordered_map<const char*, WaitCost> result_waits_;
+    u64 copybacks_skipped_ = 0;
     u64 copybacks_queued_ = 0, copyback_bytes_ = 0, copyback_pages_ = 0, copyback_pages_changed_ = 0, copyback_bytes_written_ = 0;
     void QueueReadback(GpuBuf& b);
     void ApplyReadback(GpuBuf& b, const u8* now, u32 size, u32 serial, u32 lo, u32 hi);

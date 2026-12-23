@@ -347,8 +347,10 @@ VkBufferView VulkanRenderer::CopiedTableView(GpuBuf& b, u64 gpu_va, u64 size, Vk
         EndPass("table copied from a kernel's buffer");
         VkCommandBuffer cmd = Cur().draw;
         const VkBufferCopy region{gpu_va - b.addr, 0, size};
+        GpuMark(7, "between passes: tables copied from kernels' buffers");
         vkCmdCopyBuffer(cmd, b.buf.buffer, t.buf.buffer, 1, &region);
         BufferBarrier(cmd);
+        GpuMark(1);
         t.source_uid = b.uid, t.source_stamp = b.Stamp(), t.source_offset = gpu_va - b.addr;
         table_copies_++;
     }
@@ -381,7 +383,9 @@ void VulkanRenderer::QueueReadback(GpuBuf& b) {
     copybacks_queued_++;
     copyback_bytes_ += hi - lo;
     const VkBufferCopy region{lo, lo, hi - lo};
+    GpuMark(4, "between passes: copies of kernel results for the copy-back");
     vkCmdCopyBuffer(Cur().draw, b.buf.buffer, rb.staging.buffer, 1, &region);
+    GpuMark(1);
     b.in_flight++;
     b.gpu_dirty = false;
     readbacks_.push_back(rb);
@@ -410,9 +414,11 @@ void VulkanRenderer::ApplyReadback(GpuBuf& b, const u8* now, u32 size, u32 seria
         if (page < b.page_serial.size() && b.page_serial[page] > serial)
             continue; // re-uploaded from guest memory after this copy was taken: guest data is newer
         copyback_pages_++;
+        b.stat_pages++;
         if (std::memcmp(now + pbeg, old + pbeg, pend - pbeg) == 0)
             continue;
         copyback_pages_changed_++;
+        b.stat_changed++;
         u32 off = pbeg;
         for (; off + 4 <= pend; off += 4) { // runs of changed 32-bit words are written back
             if (run == ~0u && off + 16 <= pend && (off & 15) == 0) { // (sixteen unchanged bytes at a time)
@@ -458,6 +464,8 @@ void VulkanRenderer::ApplyReadback(GpuBuf& b, const u8* now, u32 size, u32 seria
         if (checked && (frame_counter_ % 600) == 0 && Once(fmt::format("cbv{}", frame_counter_)))
             LOG_INFO("Vulkan", "copy-back check: {} pages outside the copied bytes compared so far, {} changed", checked, outside);
     }
+    b.stat_copies++;
+    b.unchanged_copies = lo < hi ? 0 : std::min<u32>(b.unchanged_copies + 1, 1u << 20);
     if (lo < hi) {
         MarkTexturesDirty(b.addr + lo, hi - lo);
         for (auto& r : b.cpu_ranges) // our own writes dirtied the pages
@@ -839,10 +847,12 @@ bool VulkanRenderer::RunQuadHelper(GpuBuf& args, u32 off, u32 slot) {
     vkUpdateDescriptorSets(dev_, u32(writes.size()), writes.data(), 0, nullptr);
     EndPass("quad helper kernel");
     VkCommandBuffer cmd = f.draw;
+    GpuMark(6, "between passes: particle draw argument kernels");
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeline_layout, 0, 1, &set, 0, nullptr);
     vkCmdDispatch(cmd, 1, 1, 1);
     BufferBarrier(cmd);
+    GpuMark(1);
     return true;
 }
 

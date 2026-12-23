@@ -659,7 +659,7 @@ void VulkanRenderer::BeginFrame() {
         }
         if (f.queries) {
             vkCmdResetQueryPool(f.upload, f.queries, 0, kGpuSpans);
-            GpuMark(1, "uploads (textures, buffers) and work between passes", nullptr, f.upload);
+            GpuMark(1, "between passes: uploads of textures and tables, barriers, the rest", nullptr, f.upload);
         }
     }
 }
@@ -716,7 +716,7 @@ void VulkanRenderer::LogGpuTimes() {
         if (c.spans)
             list.push_back(&c);
         total += c.ticks;
-        spans += k != 1 ? c.spans : 0;
+        spans += k > 8 ? c.spans : 0; // (passes and kernels; the small keys are what lies between)
     }
     std::sort(list.begin(), list.end(), [](auto* a, auto* b) { return a->ticks > b->ticks; });
     LOG_INFO("Vulkan", "GPU time per frame: {:.2f} ms in {:.1f} passes and kernels (over {} frames); the largest:", double(total) * ms,
@@ -1027,7 +1027,9 @@ VkImageView VulkanRenderer::SurfaceView(Surface& s, u32 w, u32 h, bool& in_place
         r.srcSubresource = {copy_aspect, 0, 0, 1};
         r.dstSubresource = {copy_aspect, 0, 0, 1};
         r.extent = {cw, ch, 1};
+        GpuMark(3, "between passes: snapshot copies of targets sampled while drawn into");
         vkCmdCopyImage(cmd, s.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        GpuMark(1);
         Transition(cmd, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         if (before != VK_IMAGE_LAYOUT_UNDEFINED)
             Transition(cmd, s.img, before);
@@ -1127,6 +1129,7 @@ void VulkanRenderer::FlushClear(Surface& s) {
     EndPass("clear carried out");
     VkCommandBuffer cmd = Cur().draw;
     Transition(cmd, s.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    GpuMark(8, "between passes: clears carried out on their own");
     if (s.clear_color) {
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cmd, s.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &s.clear_color_value, 1, &range);
@@ -1135,6 +1138,7 @@ void VulkanRenderer::FlushClear(Surface& s) {
         const VkImageSubresourceRange range{aspects, 0, 1, 0, 1};
         vkCmdClearDepthStencilImage(cmd, s.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &s.clear_ds_value, 1, &range);
     }
+    GpuMark(1);
     s.clear_color = s.clear_depth = s.clear_stencil = false;
     clears_flushed_++;
 }
@@ -2840,10 +2844,35 @@ void VulkanRenderer::Present(const PresentInfo& p) {
     // Copy this frame's compute results back (applied to guest memory once the copies have run, a frame or so later;
     // host-side reads of that memory force it earlier: SyncGuest).
     if (gpu_dirty_any_) {
-        for (auto& b : gbufs_)
-            if (b->gpu_dirty)
-                QueueReadback(*b);
-        gpu_dirty_any_ = false;
+        // Off by default: MUA3_VK_COPYBACK_THIN=1 copies quiet buffers back every fourth frame only. It measures what
+        // those copy-backs cost; a result that game code reads could arrive up to three frames late, so it is not
+        // for players until that is ruled out.
+        static const bool every_frame = std::getenv("MUA3_VK_COPYBACK_THIN") == nullptr;
+        bool left = false;
+        for (auto& b : gbufs_) {
+            if (!b->gpu_dirty)
+                continue;
+            // (unchanged for a second's worth of copies: every fourth frame, staggered by the buffer)
+            // (measurement only, MUA3_VK_COPYBACK_SKIP_MB=<n>: buffers of n MB and more are not copied back at all
+            // unless something on the host side reads their memory; with the thinning this is the most any cheaper
+            // copy-back could gain. Not for play: game code that reads such a buffer gets stale data.)
+            static const u64 skip_from = [] {
+                const char* e = std::getenv("MUA3_VK_COPYBACK_SKIP_MB");
+                return e ? u64(std::max(std::atoi(e), 1)) << 20 : ~0ull;
+            }();
+            if (b->size >= skip_from) {
+                left = true;
+                copybacks_skipped_++;
+                continue;
+            }
+            if (!every_frame && b->unchanged_copies >= 60 && ((frame_counter_ + b->uid) & 3) != 0) {
+                left = true;
+                copybacks_skipped_++;
+                continue;
+            }
+            QueueReadback(*b);
+        }
+        gpu_dirty_any_ = left;
     }
     PollReadbacks(false);
     for (auto it = gbufs_.begin(); it != gbufs_.end();) {
@@ -3003,6 +3032,21 @@ void VulkanRenderer::Present(const PresentInfo& p) {
             for (auto& [why, w] : result_waits_) {
                 text += fmt::format("{}{:.2f} ms in {:.1f} for {}", text.empty() ? "" : "; ", double(w.ns) / 6e8, double(w.count) / 600.0, why);
                 total_ns += w.ns;
+            }
+            LOG_INFO("Vulkan", "kernel results per frame: {:.1f} copy-backs left for a later frame (buffers that have not changed for a while)",
+                     double(copybacks_skipped_) / 600.0);
+            copybacks_skipped_ = 0;
+            { // the buffers with the most pages compared: where the copy-backs' volume is
+                std::vector<GpuBuf*> top;
+                for (auto& b : gbufs_)
+                    if (b->stat_pages)
+                        top.push_back(b.get());
+                std::sort(top.begin(), top.end(), [](GpuBuf* a, GpuBuf* b) { return a->stat_pages > b->stat_pages; });
+                for (size_t i = 0; i < top.size() && i < 4; i++)
+                    LOG_INFO("Vulkan", "  copy-backs of {:#x}+{:#x}: {:.2f} a frame, {:.0f} pages compared and {:.1f} changed a frame", top[i]->addr, top[i]->size,
+                             double(top[i]->stat_copies) / 600.0, double(top[i]->stat_pages) / 600.0, double(top[i]->stat_changed) / 600.0);
+                for (auto& b : gbufs_)
+                    b->stat_copies = b->stat_pages = b->stat_changed = 0;
             }
             LOG_INFO("Vulkan", "kernel results per frame: {:.1f} copy-backs queued ({} KB); {} pages compared, {} changed, {} KB written to guest memory; "
                                "waited for: {:.2f} ms{}{}",

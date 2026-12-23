@@ -24,8 +24,10 @@ void VulkanRenderer::UploadTo(Buffer& dst, u64 off, u64 n, const u8* data) {
     std::memcpy(staged, data, n);
     const VkBufferCopy region{so, off, n};
     VkCommandBuffer cmd = Cur().draw;
+    GpuMark(5, "between passes: buffer uploads in order");
     vkCmdCopyBuffer(cmd, sb, dst.buffer, 1, &region);
     BufferBarrier(cmd);
+    GpuMark(1);
 }
 
 bool VulkanRenderer::RefreshGeometry(GeomBuf& b, VkBufferUsageFlags usage, bool& fill) {
