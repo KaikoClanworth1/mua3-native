@@ -59,8 +59,8 @@ the menus are shared: `UI/screenlayout/30_online*` (select, list, lobby, create,
 
 ## 3. What the port already has (LAN co-op)
 
-- `src/core/hle/services/ldn.cpp`: the Switch's local wireless service over the PC's network, with our own small
-  UDP room protocol on port 39741 (scan, join, leave, close). Not compatible with other programs.
+- `src/core/hle/services/ldn.cpp`: the Switch's local wireless service over the PC's network. On master it uses our
+  own small UDP room protocol on port 39741 (scan, join, leave, close), not compatible with other programs.
 - `src/core/hle/services/bsd.cpp`: the game's sockets on Winsock, with the Switch's numbers translated.
 - `src/core/hle/ldn_net.*`: the PC's LAN address. `src/core/hle/coop_menu.cpp`: the CO-OP screen; **ONLINE is
   greyed and A is refused** there today.
@@ -85,13 +85,32 @@ have not designed. The second route below covers those two without any of that.
 
 ### Second route: LAN-compatible play (ldn_mitm protocol)
 
-The game's LAN mode already works in the port. Emulators and consoles have a common way to play local-wireless
-games over a network: **ldn_mitm**'s LAN protocol (UDP/TCP port 11452; Ryujinx has an "ldn_mitm" mode that plays
-with consoles running ldn_mitm [agent, partly verified]). If our `ldn.cpp` spoke that protocol instead of its own,
-the Windows port, the Android port, Ryujinx and modded consoles could share one LAN lobby, and over the internet
-with any LAN tunnel (switch-lan-play, a VPN). No Nintendo names, tokens or certificates are involved. It gives LAN
-lobbies (create / search / join), not the ONLINE menu's matchmaking. ldn_mitm is GPL-2.0: we would write our own
-implementation of the protocol, not copy its code. Not started; needs a study of the protocol first.
+Emulators and consoles have a common way to play local-wireless games over a network: **ldn_mitm**'s LAN protocol
+(Ryujinx has an "ldn_mitm" mode that plays with consoles running ldn_mitm). The port's LAN mode now speaks it
+(`src/core/hle/services/ldn.cpp`), so the Windows port, the Android port, Ryujinx and modded consoles can share one
+LAN lobby, and over the internet with any LAN tunnel (switch-lan-play, a VPN). No Nintendo names, tokens or
+certificates are involved. It gives LAN lobbies (create / search / join), not the ONLINE menu's matchmaking.
+
+The protocol, from its two implementations (ldn_mitm `master` and Ryujinx / Ryubing; both GPL, so ours is written
+from a description, with none of their code):
+
+| | |
+|---|---|
+| Port | 11452, UDP and TCP |
+| Find rooms | a 12-byte `Scan` to the subnet's broadcast address; each host answers the sender with `ScanResponse` + the room's NetworkInfo (0x480 bytes) |
+| Join | the station connects to the host over TCP and sends `Connect` + its NodeInfo (0x40 bytes); the host seats it and sends `SyncNetwork` + NetworkInfo to every station, and again after each change |
+| Leave / close | the TCP connection closes; nothing is sent |
+| Header | magic `0x11451400`, type (0 Scan, 1 ScanResponse, 2 Connect, 3 SyncNetwork), compressed flag, length, original length; little endian |
+| Compression | zero bytes run-length coded (a zero, then how many more zeros follow) |
+| Addresses | every device uses its real LAN address; all must be in one subnet |
+| Security | none: no password or encryption; anyone on the network who speaks it can see and join |
+
+Limits that follow: two devices behind one address cannot both take part, Ryujinx ignores anything coming from its
+own address (so the port and Ryujinx on one PC cannot see each other without a second address), and a port from
+before this change does not see rooms of a port after it.
+
+State: written, not compiled or run. `server/online/tests/ldn_peer.py` is an independent stand-in for another
+device (scan / join / host), for testing without an emulator or console. Not tested with Ryujinx or a console.
 
 ## 5. Existing work we can lean on
 
@@ -138,7 +157,7 @@ this PC / local network until the owner decides otherwise.
 | 3 | Lobbies: create, browse, join, leave, settings, password | two copies of the port see each other in one lobby | server side passes a scripted two-player test (`tests/test_lobby.py`); not tested with the game |
 | 4 | Into a level: NAT traversal calls, Pia mesh | two copies of the port play one level (first milestone, screenshot) | not started |
 | 5 | Host migration, random matchmaking, invitations | each tested | not started |
-| 6 | ldn_mitm-compatible LAN (second route) | port and an emulator in one LAN lobby | not started |
+| 6 | ldn_mitm-compatible LAN (second route) | port and an emulator in one LAN lobby | written (`services/ldn.cpp`), not built or run; stand-in peer `tests/ldn_peer.py`; no emulator at hand |
 | 7 | Emulator on the original protocol | needs the owner's emulator and a changed build | not started |
 | 8 | Android | with the Android chat | not started |
 | 9 | Modded Switch | LAN route first; original protocol only if the owner asks | not started |
