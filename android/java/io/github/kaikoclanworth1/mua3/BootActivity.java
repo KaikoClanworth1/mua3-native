@@ -4,6 +4,7 @@
 //
 // Test aids (adb shell am start -n <app>/.BootActivity ...):
 //   --ez play true                       straight into the game (other MUA3_* extras go on to it)
+//   --es pick_folder MUA3Test   the file chooser opens in that folder of the shared storage
 //   --es install_files a.nsp,b.nsp --es install_keys prod.keys [--es install_out folder]
 //                                        install from files inside the app's folder
 
@@ -65,6 +66,7 @@ public class BootActivity extends Activity {
     private boolean installing;  // this screen shows the running install
     private boolean busy;        // a check or a removal is running
     private boolean home;        // the home screen is showing
+    private String pickFolder;   // a test extra: where the file chooser opens
 
     @Override
     protected void onCreate(Bundle state) {
@@ -84,6 +86,8 @@ public class BootActivity extends Activity {
             finish();
             return;
         }
+        if (extras != null)
+            pickFolder = extras.getString("pick_folder");
         buildFrame();
         if (Native.installStatus().startsWith(Native.RUNNING + "\t")) {
             showProgress(); // (the launcher was closed and opened again during an install)
@@ -383,6 +387,9 @@ public class BootActivity extends Activity {
         i.setType("*/*");
         if (what == PICK_DUMPS)
             i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        if (pickFolder != null) // (a test: the chooser opens in this folder of the shared storage)
+            i.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, android.provider.DocumentsContract
+                    .buildDocumentUri("com.android.externalstorage.documents", "primary:" + pickFolder));
         try {
             startActivityForResult(i, what);
         } catch (Exception e) {
