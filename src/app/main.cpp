@@ -309,6 +309,7 @@ int RunVulkan(core::Config& cfg, core::System& sys, const fs::path& input_script
     hle::SetAudioOutput([](const s16* pcm, size_t frames) { platform::Audio().Push(pcm, frames); },
                         [] { return platform::Audio().Queued(); });
     static gpu::VulkanRenderer renderer(display);
+    renderer.SetRenderScale(u32(std::clamp(cfg.resolution_scale, 1, 4)) * 3); // (0 = auto: the game's own size here)
     gpu::G().SetRenderer(&renderer);
     gpu::InstallNvnEncoder(gpu::G());
     g_vk_renderer = &renderer;
@@ -509,6 +510,8 @@ void PollCommandFile(platform::Input* input) {
                 g_renderer->RequestFrameShot(fs::u8path(arg));
             } else if (cmd == "shot" && g_vk_renderer) {
                 g_vk_renderer->RequestFrameShot(fs::u8path(arg));
+            } else if (cmd == "gputimes" && g_vk_renderer) { // GPU time by pass and kernel into the log, on / off
+                g_vk_renderer->gpu_times_ = !g_vk_renderer->gpu_times_;
             } else if (cmd == "dumprt" && g_vk_renderer) {
                 g_vk_renderer->dump_surfaces_ = true;
             } else if (cmd == "tracedraws" && g_vk_renderer) { // tracedraws <N>: the next N draws into the log

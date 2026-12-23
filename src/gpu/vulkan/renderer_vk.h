@@ -16,6 +16,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <unordered_set>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -58,6 +59,10 @@ public:
     using OverlayItem = gpu::OverlayItem;
     std::function<void(std::vector<OverlayItem>&, u32 width, u32 height)> overlay_source; // GPU thread, at each present
     // The atlas the glyph items show: one coverage byte per pixel. Any thread; taken up at the next present.
+    // The render scale in thirds of the game's own size (2: two thirds, 3: 1x, 6: 2x ...), for the screen-shaped
+    // targets made from now on. MUA3_VK_SCALE3 in the environment overrides it.
+    void SetRenderScale(u32 thirds);
+    bool gpu_times_ = false; // (see GpuMark)
     void SetOverlayAtlas(std::vector<u8> pixels, u32 width, u32 height);
 
     // ---- test and debug aids (any thread)
@@ -116,8 +121,17 @@ private:
         VkImageView sample_view = VK_NULL_HANDLE; // depth: the depth aspect only
         u64 gpu_va = 0, cpu_va = 0;
         u32 format = 0;
+        u32 width = 0, height = 0; // as the game sees it; the image is Scaled(width) x Scaled(height)
+        u32 scale3 = 3;            // the render scale in thirds (3: the game's own size), of screen-shaped targets
+        u32 Scaled(u32 v) const { return std::max<u32>((v * scale3 + 2) / 3, 1); }
         bool depth = false;
         u64 last_use = 0;
+        // A clear the game asked for that has not been carried out: it becomes the load operation of the next pass
+        // that renders into the target (on a phone's tiled GPU the old contents are then never loaded), or is
+        // carried out by FlushClear when something else needs the contents first.
+        bool clear_color = false, clear_depth = false, clear_stencil = false;
+        VkClearColorValue clear_color_value{};
+        VkClearDepthStencilValue clear_ds_value{};
         u64 write_serial = 1; // bumped by every draw or clear that may write it
         // What a draw samples while the surface is one of its own targets: a snapshot taken before the pass.
         Image copy;
@@ -144,7 +158,12 @@ private:
         u64 gpu_va = 0, bytes = 0;
         bool dirty = false, ok = false;
         u64 last_use = 0;
+        // The guest's bytes as uploaded, compared with guest memory once a frame: the game rewrites some of these
+        // (its decal tables: the rings under the heroes, effects) without the write tracking seeing it.
+        std::vector<u8> shadow;
+        u64 compared_frame = 0;
     };
+    u64 tb_compared_bytes_ = 0, tb_found_changed_ = 0;
     struct Shader {
         bool ok = false;
         shader::Stage stage = shader::Stage::Vertex;
@@ -173,7 +192,7 @@ private:
         u32 cmds_used = 0;
         VkCommandBuffer upload = VK_NULL_HANDLE, draw = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
-        VkSemaphore acquired = VK_NULL_HANDLE, rendered = VK_NULL_HANDLE;
+        VkSemaphore acquired = VK_NULL_HANDLE;
         std::vector<VkDescriptorPool> pools; // descriptor sets of the frame: more pools as a frame needs them
         u32 pool_index = 0;
         Buffer uniform, vertex, staging;
@@ -182,6 +201,8 @@ private:
         std::vector<VkImageView> retired_views;
         std::vector<Buffer> retired_buffers;
         std::vector<VkBufferView> retired_buffer_views;
+        VkQueryPool queries = VK_NULL_HANDLE; // GPU times: one timestamp per span start
+        std::vector<u64> span_keys;           // what each span is (see GpuMark)
         u64 batch = 0; // the batch its last submit carried (see batch_)
         bool begun = false;
     };
@@ -222,6 +243,9 @@ private:
     // The view a draw samples for a texture that is the render target `s`, `w` x `h` as the texture sees it. May copy
     // (ends the pass). `in_place`: set when it is the draw's own depth target, to be bound read-only for this draw.
     VkImageView SurfaceView(Surface& s, u32 w, u32 h, bool& in_place);
+    void FlushClear(Surface& s);
+    void EndPassOf(const Surface& s); // ends the pass in progress if it renders into `s`
+    u64 clears_as_load_ = 0, clears_flushed_ = 0;
     bool IsTarget(const Surface* s) const;
 
     // ---- shaders
@@ -427,6 +451,29 @@ private:
     bool AwaitBuild(const std::atomic<int>& state);
     void EnsureCompiled(Shader& s);
     void QueueComputePipeline(Shader& s, u64 code_bytes);
+    void SplitKernel(std::string& hlsl, u32 min_lines, u64 hash);
+    // GPU time by pass and by compute kernel (MUA3_VK_GPU_TIMES=1 or the "gputimes" command; off by default): a
+    // timestamp where each span of GPU work begins, read back when the frame comes round again, summed by what the
+    // span was and logged every 600 frames. The spans follow one another: render pass, kernel, and what lies between.
+    static constexpr u32 kGpuSpans = 4096;
+    struct GpuCost {
+        std::string name;
+        u64 ticks = 0, spans = 0, draws = 0;
+    };
+    std::unordered_map<u64, GpuCost> gpu_costs_;
+    u64 gpu_cost_frames_ = 0, gpu_span_key_ = 0, gpu_time_mask_ = 0;
+    void GpuMark(u64 key, const char* kind = nullptr, const Surface* target = nullptr, VkCommandBuffer into = VK_NULL_HANDLE);
+    void ReadGpuTimes(Frame& f);
+    void LogGpuTimes();
+    u32 res_scale3_ = 3;
+    // The targets the game presents, and the depth its HUD draws into them with, keep the game's own size (or the
+    // render scale, where that is larger): text and icons stay sharp under a reduced render scale. Learned as the
+    // game shows them; a target made before it was known is made again at the right size.
+    std::unordered_set<u64> present_vas_, hud_depth_vas_;
+    u32 SurfaceScale(u64 gpu_va, u32 width, u32 height) const;
+    bool res_scale_fixed_ = false; // (set by the environment)
+    std::vector<VkSemaphore> rendered_; // by swapchain image: signalled by the frame's submit, waited for by its present
+    u32 split_lines_ = 0; // big kernels: blocks of this many lines and more become functions of their own (0: off)
     bool narrow_gmem_ = false; // compute kernels cut down to the memory windows a dispatch binds
     void LoadPipelineCache();
     void SavePipelineCache();
