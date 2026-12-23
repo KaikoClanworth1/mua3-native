@@ -3,7 +3,8 @@
 // Every folder in mods\ (next to mua3.exe) is one mod. Its RomFS files are found in any of the layouts players get
 // mods in: <mod>\romfs\..., <mod>\010060700AC50000\romfs\..., <mod>\atmosphere\contents\010060700AC50000\romfs\...,
 // <mod>\contents\010060700AC50000\romfs\..., or the RomFS folders (DATA, UI, ...) straight in <mod>. A whole
-// emulator mod folder (mods\010060700AC50000\<mod>\romfs) counts as one mod per subfolder.
+// emulator mod folder (mods\010060700AC50000\<mod>\romfs) counts as one mod per subfolder. Code patches: exefs\ next
+// to romfs\, or atmosphere\exefs_patches\<name>\.
 // mods\order.txt holds the load order (top to bottom, later mods win) and which mods are off ('-' in front).
 // The RomFS layer (services/fs.cpp) merges the enabled mods once, when the game first opens its RomFS: changes
 // apply at the next launch.
@@ -34,6 +35,9 @@ struct Mod {
     // Something to load: RomFS files or IPS patches. (A mod list should say "no game files" only when this is false.)
     bool HasFiles() const { return !romfs.empty() || !ips.empty(); }
 };
+
+// A folder of the game's own RomFS (DATA, UI, ACTION, ...), any case: part of a mod's files, never a mod's name.
+bool IsGameFolder(const std::string& name);
 
 // The mods folder (mods\ in the working directory, next to mua3.exe and mua3.ini).
 fs::path ModsDir();

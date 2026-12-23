@@ -23,6 +23,7 @@ By hand:
    | `010060700AC50000\romfs\...` | most mod downloads |
    | `atmosphere\contents\010060700AC50000\romfs\...` | a modded Switch's SD card |
    | `contents\010060700AC50000\romfs\...` | |
+   | `atmosphere\exefs_patches\<any name>\<build id>.ips` | a modded Switch's code patches, next to the above |
    | `DATA\`, `UI\`, `ACTION\`, ... directly | the game's own folders |
 
    A mod zip that extracts into one extra folder level is found too. A whole emulator folder works as well:
@@ -102,14 +103,14 @@ come, and turn on and off with `order.txt` like any mod.
   stops there with a log line, as for any code the port has no native version of).
 - The port's own changes to a function a patch also changes (camera speed and mouse look on the camera update, for a
   camera mod) wrap the patched version, so both work.
-- A patch that overwrites the game's table of system functions (its import names) would stop the game at start. It is
-  left out, and `mods.log` says so.
+- Part of a patch may rename the game's system functions, to send the calls to the mod's own code module (`subsdk8`).
+  That part is left out, and `mods.log` says so: the game uses its own functions, and the rest of the patch works.
 - Text patches (`.pchtxt`), other files in `exefs\` (replacing the program itself) and cheats are not supported.
 
 ## New characters (Slot Expansion)
 
 TheChrisYouKnow's **Slot Expansion** adds up to 20 new character slots (a second page on the hero select screen,
-ZL / ZR). New characters such as **Nova** are separate mods that each bring a `romfs\SLOTS\<number>\` folder; they
+ZL / ZR). New characters such as **Nova** are separate mods that each bring a `romfs\SLOTS\<name or number>\` folder; they
 only show up while Slot Expansion is installed and on. The launcher's MODS page and `mods.log` say "needs Slot
 Expansion" when a character mod is on without it.
 
@@ -117,6 +118,24 @@ Expansion" when a character mod is on without it.
   matter: they change different files.
 - Back up `save\` first. Before removing a character (or Slot Expansion), take the new characters off your teams
   and save, as their READMEs say.
+
+### MUA3 Character Creator
+
+Mods made with TheChrisYouKnow's **MUA3 Character Creator** (a page that makes new characters and changes the game's
+heroes) install like any other mod: drop the zip it saves on the MODS page. Both kinds work, the one for emulators and
+the one named "(Switch)", and a zip with several characters installs each one as its own mod.
+
+- Use **Slot Expansion 1.2** or newer, and its **MUA3 Native** download. The emulator and Switch downloads bring code
+  modules (`exefs\subsdk8`, `subsdk9`) that can't run here; the MODS page says so when one is installed.
+- The `.mua3char` file is the tool's project file, not a mod: open it in the Character Creator and save the mod there.
+- The first start after adding a character shows its "joins the alliance" card. If the game announces a hero of its own
+  at the same moment, a card can stay on screen: restart the game, it does not come back.
+
+### Voice lines
+
+Changed talking lines of the game's own heroes (`SOUND\Stream_Voice\<number>.ktss`, the "Voice Loader" format) work
+without any other mod. `mods.log` says how many were replaced, and why a line can't be used (it must be a one-channel
+`KTSS` sound with the number of a line the game has).
 
 ## What cannot work
 

@@ -267,6 +267,7 @@ private:
     bool on_demand_ = false;            // shader compiling on demand: no prewarm, no anticipation, no background workers
     bool queue_resident_ = true;        // Queue: the new shader's `resident`
     bool HasBytecodeFor(u64 hash, shader::Stage stage) const; // in the pack or its cache file
+    bool ForDriver(std::vector<u8>& blob); // vertex / pixel bytecode as this graphics driver gets it (true: changed)
     bool NarrowsGmem(); // the renderer narrows compute global memory helpers (AMD by default): base kernels wait (Compile)
     u32 evicted_ = 0;                   // shaders made non-resident at stage changes (log)
     std::chrono::steady_clock::time_point prewarm_start_;

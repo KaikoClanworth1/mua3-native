@@ -17,6 +17,7 @@
 #include "core/hle/pad_art.h"
 #include "core/hle/prompts.h"
 #include "core/hle/mods.h"
+#include "core/hle/mods_voice.h"
 #include "core/hle/service.h"
 #include "core/hle/video_output.h"
 #include "gpu/shader/anticipate.h"
@@ -202,6 +203,9 @@ public:
         fs::path host;
         u32 offset = 0;
         u64 data_off = 0;
+        std::shared_ptr<std::vector<u8>> mem; // set: the content served instead of the host file's (same size)
+        u64 host_size = 0;                    // set: the host file is this long, and more files follow in it:
+        std::vector<hle::mods::VoiceLine> parts;
     };
     struct Tree {
         std::vector<Dir> dirs = std::vector<Dir>(1);
@@ -333,8 +337,12 @@ public:
         std::memcpy(&meta_[fm_off], file_meta.data(), file_meta_size);
         extents_.clear();
         extents_.reserve(files.size());
-        for (auto& f : files)
-            extents_.emplace_back(f.data_off, f.size, std::move(f.host));
+        for (auto& f : files) {
+            extents_.emplace_back(f.data_off, f.host_size ? f.host_size : f.size, std::move(f.host));
+            extents_.back().mem = std::move(f.mem);
+            for (auto& p : f.parts)
+                extents_.emplace_back(f.data_off + p.off, p.size, std::move(p.host));
+        }
         size_ = data_off_ + data;
         LOG_INFO("fs", "Virtual RomFS: {} dirs, {} files, {:.2f} GB", dirs.size(), files.size(),
                  double(size_) / (1 << 30));
@@ -552,6 +560,7 @@ public:
             }
             LOG_INFO("mods", "Mod '{}' ({}): {} replaced, {} added", m.name, m.layout, m.overrides, m.addons);
         }
+        AddVoiceLines(t, dir_of, file_of, log);
         // new entries listed in name order among their siblings, as the game's own folders are
         for (auto& d : t.dirs) {
             std::stable_sort(d.dirs.begin(), d.dirs.end(), [&](u32 a, u32 b) { return t.dirs[a].name < t.dirs[b].name; });
@@ -570,6 +579,41 @@ public:
         Emit(out);
         hle::mods::WriteLog(mods, log);
         hle::mods::SetLoaded(std::move(mods));
+    }
+
+    // Mods' own talking lines: SOUND/Stream_Voice/<id>.ktss laid behind the game's voice package (mods_voice.h).
+    static void AddVoiceLines(Tree& t, const std::unordered_map<std::string, u32>& dir_of,
+                              const std::unordered_map<std::string, u32>& file_of, std::vector<std::string>& log) {
+        const auto dir = dir_of.find("sound/stream_voice");
+        const auto list = file_of.find("sound/stream_voice.ktsl2asbin"), pack = file_of.find("sound/stream_voice.ktsl2stbin");
+        if (dir == dir_of.end() || list == file_of.end() || pack == file_of.end())
+            return;
+        std::vector<hle::mods::VoiceLine> lines;
+        for (const u32 fi : t.dirs[dir->second].files)
+            if (Lower(t.files[fi].name).ends_with(".ktss"))
+                lines.push_back({t.files[fi].name, t.files[fi].host, t.files[fi].size});
+        if (lines.empty())
+            return;
+        File& l = t.files[list->second];
+        File& p = t.files[pack->second];
+        auto data = std::make_shared<std::vector<u8>>(size_t(l.size));
+        if (!HostRead(l.host, 0, data->data(), data->size())) {
+            LOG_WARN("mods", "Could not read {}: mods' voice lines are not used", l.name);
+            return;
+        }
+        const size_t before = log.size();
+        const u64 size = hle::mods::PlaceVoices(*data, p.size, lines, log);
+        for (size_t i = before; i < log.size(); i++)
+            LOG_WARN("mods", "{}", log[i]);
+        std::erase_if(lines, [](const auto& v) { return !v.off; });
+        if (lines.empty())
+            return;
+        log.push_back(fmt::format("{} voice line(s) of the game's heroes replaced", lines.size()));
+        LOG_INFO("mods", "{}", log.back());
+        l.mem = std::move(data);
+        p.host_size = p.size;
+        p.size = size;
+        p.parts = std::move(lines);
     }
 
     // RomFS path -> the host file served for it (a mod's, or the game's own)
@@ -702,7 +746,8 @@ public:
             if (rel == e.off && e.host.extension() == ".pld" && e.host.parent_path().parent_path().filename() == "STAGE")
                 gpu::shader::NoteStage(e.host.parent_path().filename().string()); // (STAGE/ST010/ST010_04.pld: ST010)
             if (!e.logged.exchange(true)) {
-                LOG_INFO("romfs", "open {} ({} bytes)", e.host.lexically_relative(root_).generic_string(), e.size);
+                const fs::path rel_path = e.host.lexically_relative(root_); // (empty: a mod's file on another path)
+                LOG_INFO("romfs", "open {} ({} bytes)", U8(rel_path.empty() ? e.host : rel_path), e.size);
                 // debug aid: MUA3_TRACE_OPEN=<text> logs the guest call stack of the first read of each RomFS file
                 // whose path contains <text>
                 static const char* trace_open = std::getenv("MUA3_TRACE_OPEN");
@@ -733,7 +778,10 @@ public:
                 continue;
             }
             const size_t n = size_t(std::min<u64>(size, e.off + e.size - rel));
-            HostRead(e.host, rel - e.off, dst, n);
+            if (e.mem)
+                std::memcpy(dst, e.mem->data() + (rel - e.off), n);
+            else
+                HostRead(e.host, rel - e.off, dst, n);
             hle::menu::PatchRomfsRead(e.host, rel - e.off, dst, n);
             hle::pad_art::PatchRomfsRead(e.host, rel - e.off, dst, n);
             hle::coop_menu::PatchRomfsRead(e.host, rel - e.off, dst, n);
@@ -746,9 +794,10 @@ private:
     struct Extent {
         u64 off, size;
         fs::path host;
+        std::shared_ptr<std::vector<u8>> mem; // (File::mem)
         mutable std::atomic<bool> logged{false};
         Extent(u64 o, u64 s, fs::path h) : off(o), size(s), host(std::move(h)) {}
-        Extent(Extent&& x) noexcept : off(x.off), size(x.size), host(std::move(x.host)) {}
+        Extent(Extent&& x) noexcept : off(x.off), size(x.size), host(std::move(x.host)), mem(std::move(x.mem)) {}
     };
     fs::path root_;
     std::unordered_map<std::string, fs::path> mod_files_; // lower-case RomFS path -> a mod's file served for it

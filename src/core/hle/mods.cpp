@@ -16,7 +16,8 @@ constexpr const char* kOrderFile = "order.txt";
 constexpr const char* kLogFile = "mods.log";
 // MUA3's RomFS top-level folders: a mod folder holding any of them is a bare RomFS
 constexpr const char* kTopDirs[] = {"ACTION", "AI",     "DATA",  "EVENT",        "Effect", "FONT", "MOVIE",
-                                    "SCENARIO", "SHADER", "SOUND", "STAGE", "STAGE_GADGET", "UI"};
+                                    "SCENARIO", "SHADER", "SOUND", "STAGE", "STAGE_GADGET", "UI",
+                                    "SLOTS"}; // (SLOTS: Slot Expansion's, new characters)
 
 std::string Lower(std::string s) {
     for (char& c : s)
@@ -63,6 +64,9 @@ void NoteUnsupported(const fs::path& base, Mod& m) {
                 m.ips.push_back(e.path());
             else if (ext == ".pchtxt")
                 m.unsupported.push_back("exefs\\" + U8(e.path().filename()) + " (text patch: not supported, IPS is)");
+            else if (Lower(U8(e.path().filename())).starts_with("subsdk"))
+                m.unsupported.push_back("exefs\\" + U8(e.path().filename()) + " (made for emulators and the Switch: if "
+                                        "the mod has a download for MUA3 Native, install that one instead)");
             else
                 m.unsupported.push_back("exefs\\" + U8(e.path().filename()) + " (replacing the game's code files is not "
                                         "possible: it is recompiled ahead of time)");
@@ -75,6 +79,17 @@ void NoteUnsupported(const fs::path& base, Mod& m) {
         if (ext == ".pchtxt")
             m.unsupported.push_back(U8(e.path().filename()) + " (text patch: not supported, IPS is)");
     }
+}
+
+// A modded Switch keeps code patches apart from the game files: atmosphere\exefs_patches\<any name>\<build id>.ips,
+// one folder per patch (a Character Creator mod saved "for Switch" has one for each character in it).
+void AddExefsPatches(const fs::path& dir, Mod& m) {
+    std::error_code ec;
+    for (const fs::path& base : {Child(dir, "atmosphere"), dir})
+        for (const fs::path& p : SubDirs(Child(base, "exefs_patches")))
+            for (auto& e : fs::directory_iterator(p, ec))
+                if (e.is_regular_file(ec) && Lower(U8(e.path().extension())) == ".ips")
+                    m.ips.push_back(e.path());
 }
 
 // Finds the RomFS folder of mod folder `dir` (see mods.h for the layouts). `depth`: a mod zip often extracts into
@@ -97,6 +112,7 @@ bool FindRomfs(const fs::path& dir, Mod& m, const std::string& prefix = {}, int 
         if (fs::path r = Child(t.base, "romfs"); !r.empty()) {
             m.romfs = r, m.layout = prefix + t.layout;
             NoteUnsupported(t.base, m);
+            AddExefsPatches(dir, m);
             return true;
         }
         if (!Child(t.base, "exefs").empty()) { // code patches only
@@ -107,6 +123,10 @@ bool FindRomfs(const fs::path& dir, Mod& m, const std::string& prefix = {}, int 
                 return true;
             }
         }
+    }
+    if (AddExefsPatches(dir, m); !m.ips.empty()) {
+        m.layout = prefix + "exefs_patches";
+        return true;
     }
     for (const char* top : kTopDirs)
         if (!Child(dir, top).empty()) {
@@ -209,6 +229,10 @@ void EnsureFolder(const fs::path& dir) {
          "files and cheats cannot work in this port.\r\n"
          "All mods off at once: [mods] enabled=0 in mua3.ini.\r\n"
          "More: https://github.com/KaikoClanworth1/mua3-native/blob/master/docs/mods.md\r\n";
+}
+
+bool IsGameFolder(const std::string& name) {
+    return std::any_of(std::begin(kTopDirs), std::end(kTopDirs), [&](const char* t) { return IEq(name, t); });
 }
 
 // Enabled(): mods_enabled.cpp (it reads the running game's settings; MUA3Setup compiles this file without them)
@@ -367,12 +391,19 @@ std::vector<std::string> Needs(const std::vector<Mod>& mods, const Mod& m) {
         auto it = std::find_if(mods.begin(), mods.end(), [](const Mod& o) {
             return Lower(o.name).find("slot expansion") != std::string::npos && !o.ips.empty();
         });
+        // (the Character Creator saves changed abilities of the game's own heroes there too: abilities.bin)
+        bool character = false;
+        std::error_code ec;
+        for (const fs::path& s : SubDirs(Child(m.romfs, "SLOTS")))
+            for (auto& e : fs::directory_iterator(s, ec))
+                character |= Lower(U8(e.path().filename())) == "character.bin";
+        const std::string what = character ? "adds a new character" : "changes heroes' abilities";
         if (!self && it == mods.end())
-            out.push_back("the Slot Expansion mod: this mod adds a new character (a SLOTS folder), which only shows "
-                          "up with Slot Expansion installed and on. Add it too");
+            out.push_back("the Slot Expansion mod: this mod " + what + " through it (a SLOTS folder), which only works "
+                          "with Slot Expansion installed and on. Add it too");
         else if (!self && !it->enabled)
-            out.push_back("the Slot Expansion mod, which is off: this mod adds a new character (a SLOTS folder), "
-                          "which only shows up with Slot Expansion on. Turn it on");
+            out.push_back("the Slot Expansion mod, which is off: this mod " + what + " through it (a SLOTS folder), "
+                          "which only works with Slot Expansion on. Turn it on");
     }
     return out;
 }
