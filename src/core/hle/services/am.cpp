@@ -273,6 +273,13 @@ public:
         Reg(0, "GetAppletStateChangedEvent", [this](Request& r) { r.PushCopy(state_event_); });
         Reg(1, "IsCompleted", [this](Request& r) { r.Push<u8>(completed_); });
         Reg(10, "Start", [this](Request& r) {
+            if (id_ == 0xe) // the error viewer: what the game wanted to show (the second block holds the error code)
+                for (size_t i = 1; i < in_.size(); i++) {
+                    std::string hex;
+                    for (size_t k = 0; k < std::min<size_t>(in_[i].size(), 24); k++)
+                        hex += fmt::format("{:02x}", in_[i][k]);
+                    LOG_INFO("am", "Error viewer argument {}: {} bytes, {}", i, in_[i].size(), hex);
+                }
             Complete();
             kernel::K().SignalEvent(*state_event_);
         });

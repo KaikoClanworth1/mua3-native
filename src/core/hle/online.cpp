@@ -144,6 +144,11 @@ void MapEndpoint(u32& ip, u16& port) {
         port = u16(ServerPort() + 2);
 }
 
+bool UdpAllowed(u32 ip) {
+    return PrivateAddress(ip) || ip == 0xFFFFFFFFu || (Enabled() && (ip == ServerIp() || !PrivateAddress(ServerIp())));
+}
+bool TcpAllowed(u32 ip) { return PrivateAddress(ip) || (Enabled() && ip == ServerIp()); }
+
 u64 AccountId() { return Get().id; }
 std::string IdToken() { return fmt::format("MUA3v1.{:016x}.{}", Get().id, Get().secret); }
 

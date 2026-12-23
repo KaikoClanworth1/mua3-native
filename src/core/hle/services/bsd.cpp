@@ -9,6 +9,7 @@
 #include <ws2tcpip.h>
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -255,8 +256,19 @@ public:
                 return;
             }
             sockaddr_in a = ToHost(r.ReadIn());
+            if (s.type == 1 && !online::TcpAllowed(ntohl(a.sin_addr.s_addr))) {
+                LOG_WARN("bsd", "Connect {}: a TCP connection to an address that is neither the online server nor "
+                                "local was refused", r.ArgAt<s32>(0));
+                Reply(r, -1, kENETUNREACH);
+                return;
+            }
             MapOnline(a);
-            ReplyWsa(r, connect(s.s, reinterpret_cast<sockaddr*>(&a), sizeof(a)));
+            const int ret = connect(s.s, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+            const int err = ret ? WSAGetLastError() : 0;
+            LOG_INFO("bsd", "Connect {} to port {}: {}", r.ArgAt<s32>(0), ntohs(a.sin_port),
+                     !ret ? "done" : err == WSAEWOULDBLOCK ? "in progress" : fmt::format("failed ({})", err));
+            WSASetLastError(err);
+            ReplyWsa(r, ret);
         });
         auto name = [](Request& r, bool peer) {
             Sock s;
@@ -437,6 +449,13 @@ private:
         sockaddr_in a = ToHost(r.ReadIn(1));
         MapOnline(a);
         const u32 ip = ntohl(a.sin_addr.s_addr);
+        if (!online::UdpAllowed(ip) && (ip & ldn_net::LanMask()) != (ldn_net::LanIp() & ldn_net::LanMask())) {
+            static std::atomic<int> logged{0};
+            if (logged++ < 5)
+                LOG_WARN("bsd", "SendTo {}: a datagram to an address that is not local was not sent", fd);
+            Reply(r, int(data.size()), 0);
+            return;
+        }
         if (ldn_net::Loopback() && IsBroadcast(ip)) { // every other game on this PC
             int sent = 0;
             for (u32 i = 1; i <= 16; i++) {

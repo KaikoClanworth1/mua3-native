@@ -45,8 +45,8 @@ public:
 
 // ---------------------------------------------------------------- sfdnsres
 // The serialized addrinfo list the system returns: per entry big-endian u32 magic, flags, family, socktype,
-// protocol, address length, then the address (sockaddr_in: u16 family, u16 port, u32 address, 8 zero bytes) and the
-// canonical name (one NUL when none); a zero u32 ends the list.
+// protocol, address length, then the address (AddrInfoList below) and the canonical name (one NUL when none); a
+// zero u32 ends the list.
 void PutBe32(std::vector<u8>& b, u32 v) {
     for (int s = 24; s >= 0; s -= 8)
         b.push_back(u8(v >> s));
@@ -62,9 +62,13 @@ std::vector<u8> AddrInfoList(u32 ip, u16 port) {
         PutBe32(b, type);
         PutBe32(b, proto);
         PutBe32(b, 16); // address length
-        PutBe16(b, 2);
-        PutBe16(b, port);
-        PutBe32(b, ip);
+        // sockaddr_in (length, family, port, address, 8 zero bytes): port and address low byte first here, because
+        // the system's library swaps every field once more on the way out, the already-swapped ones too
+        b.push_back(16);
+        b.push_back(2);
+        b.push_back(u8(port)), b.push_back(u8(port >> 8));
+        for (int s = 0; s <= 24; s += 8)
+            b.push_back(u8(ip >> s));
         b.insert(b.end(), 8, 0);
         b.push_back(0); // no canonical name
     }
@@ -72,7 +76,9 @@ std::vector<u8> AddrInfoList(u32 ip, u16 port) {
     return b;
 }
 
-// hostent: name, aliases (count + strings), address type, length, addresses (count + big-endian values)
+// hostent: name, aliases (count + strings), address type, length, addresses (count + values). The counts and
+// types are big endian, but each address is stored low byte first: the system's library swaps it once more than
+// it should, and the game's side undoes that. (Big endian here sent 127.0.0.1 out as 1.0.0.127.)
 std::vector<u8> HostEnt(const std::string& name, u32 ip) {
     std::vector<u8> b(name.begin(), name.end());
     b.push_back(0);
@@ -80,7 +86,8 @@ std::vector<u8> HostEnt(const std::string& name, u32 ip) {
     PutBe16(b, 2); // AF_INET
     PutBe16(b, 4);
     PutBe32(b, 1);
-    PutBe32(b, ip);
+    for (int s = 0; s <= 24; s += 8)
+        b.push_back(u8(ip >> s));
     return b;
 }
 
@@ -153,7 +160,10 @@ public:
             verify_ = r.ArgAt<u32>(0);
             LOG_INFO("ssl", "Verify option {:#x}", verify_);
         });
-        Reg(3, "SetIoMode", [this](Request& r) { io_mode_ = r.ArgAt<u32>(0); });
+        Reg(3, "SetIoMode", [this](Request& r) {
+            io_mode_ = r.ArgAt<u32>(0);
+            LOG_INFO("ssl", "Io mode {} ({})", io_mode_, io_mode_ == 2 ? "non-blocking" : "blocking");
+        });
         Reg(4, "GetSocketDescriptor", [this](Request& r) { r.Push<s32>(fd_); });
         Reg(5, "GetHostName", [this](Request& r) {
             r.WriteOut(host_.data(), host_.size());
@@ -187,6 +197,8 @@ public:
                     return;
                 }
             }
+            if (trace_ < 40)
+                LOG_INFO("ssl", "Write {} of {} bytes", n, data.size()), trace_++;
             r.Push<u32>(u32(n));
         });
         Reg(12, "Pending", [this](Request& r) { r.Push<s32>(Available() > 0 ? 1 : 0); });
@@ -251,6 +263,12 @@ private:
             r.SetError(kSslNoSocket);
             return;
         }
+        // non-blocking mode is the connection's own setting, whatever the socket's is: nothing to read is
+        // "would block" at once (the game's reader holds its lock while it asks)
+        if (io_mode_ == 2 && Available() <= 0) {
+            r.SetError(kSslWouldBlock);
+            return;
+        }
         std::vector<char> buf(std::min<size_t>(r.OutSize(), 0x10000));
         int n;
         if (tls_) {
@@ -270,6 +288,8 @@ private:
                 return;
             }
         }
+        if (trace_ < 40)
+            LOG_INFO("ssl", "Read {} bytes (room for {})", n, buf.size()), trace_++;
         if (n == 0 && !buf.empty()) {
             r.SetError(kSslClosed);
             return;
@@ -283,6 +303,7 @@ private:
     std::string host_;
     u32 verify_ = 3, io_mode_ = 1;
     std::unique_ptr<tls::Session> tls_;
+    int trace_ = 0; // the first reads and writes are logged (sizes only)
 };
 
 class SslContext final : public Service {
