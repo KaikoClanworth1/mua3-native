@@ -96,6 +96,8 @@ public:
     virtual void AddPatchModule(const recomp::Table* t, const char* name) {}
     // A module's code is in guest memory, game patches and code mods applied, before anything runs it.
     virtual void ModuleLoaded(const char* name, u64 base, u64 text, u64 text_size) {}
+    // Every module is loaded and its symbols are known (`find`: a function's address by name, 0 if none).
+    virtual void ModulesReady(const std::function<u64(const std::string&)>& find) {}
 };
 
 std::unique_ptr<CoreFactory> CreateDynarmicFactory(core::Memory& memory, size_t max_cores);

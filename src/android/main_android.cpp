@@ -15,6 +15,8 @@
 #include "core/kernel/kernel.h"
 #include "core/system.h"
 #include "gpu/gpu.h"
+#include "gpu/nvn_encoder.h"
+#include "gpu/renderer.h"
 #include "loader/verify.h"
 
 namespace {
@@ -32,6 +34,28 @@ void LogDevice() {
     LOG_INFO("Main", "memory pages {} KB, {} CPUs, {} MB of RAM", sysconf(_SC_PAGESIZE) >> 10, sysconf(_SC_NPROCESSORS_ONLN),
              (u64(sysconf(_SC_PHYS_PAGES)) * u64(sysconf(_SC_PAGESIZE))) >> 20);
 }
+
+// Until the Vulkan renderer exists: takes the game's draws and shows nothing, so the game runs its frames.
+class NullRenderer final : public gpu::Renderer {
+public:
+    void ClearColor(u32, const float[4]) override {}
+    void ClearDepthStencil(bool, bool, float, u8) override {}
+    void Draw() override { draws_++; }
+    void Present(const gpu::PresentInfo&) override {
+        const u64 n = ++frames_;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_ >= std::chrono::seconds(5)) {
+            const double s = std::chrono::duration<double>(now - last_).count();
+            LOG_INFO("Null", "{} frames presented ({:.1f} a second), {:.0f} draws a frame", n, double(n - last_frames_) / s,
+                     n > last_frames_ ? double(draws_ - last_draws_) / double(n - last_frames_) : 0.0);
+            last_ = now, last_frames_ = n, last_draws_ = draws_;
+        }
+    }
+
+private:
+    u64 frames_ = 0, draws_ = 0, last_frames_ = 0, last_draws_ = 0;
+    std::chrono::steady_clock::time_point last_ = std::chrono::steady_clock::now();
+};
 
 void Run(std::string folder) {
     if (chdir(folder.c_str()) != 0)
@@ -59,6 +83,9 @@ void Run(std::string folder) {
         LOG_ERROR("Main", "Load failed: {}", error);
         return;
     }
+    static NullRenderer renderer;
+    gpu::G().SetRenderer(&renderer);
+    gpu::InstallNvnEncoder(gpu::G());
     sys.Start();
     for (int t = 1;; t++) {
         std::this_thread::sleep_for(std::chrono::seconds(1));

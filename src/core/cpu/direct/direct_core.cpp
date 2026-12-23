@@ -14,6 +14,9 @@
 #include <csignal>
 #include <cstring>
 #include <mutex>
+#include <set>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <pthread.h>
@@ -24,6 +27,7 @@
 
 #include "core/cpu/cpu.h"
 #include "core/cpu/direct/direct_core.h"
+#include "core/hle/nvn/nvn_hle.h"
 #include "core/memory.h"
 
 extern "C" {
@@ -423,7 +427,88 @@ public:
         return tramp;
     }
 
+    // ---- NVN (the graphics API). The game asks the console's driver for each entry point by name:
+    // nvnBootstrapLoader("nvnDeviceGetProcAddress"), then that function for the other names. Both are hooked: for a
+    // name the port implements, the game gets the address of a stub that calls the host function, and the host
+    // function keeps the driver's own function to call (hle/nvn/nvn_hle.cpp). The driver's code is not patched.
+    void ModulesReady(const std::function<u64(const std::string&)>& find) override {
+        g_factory = this;
+        boot_hook_.pc = find("nvnBootstrapLoader");
+        if (!boot_hook_.pc) {
+            LOG_ERROR("NVN", "nvnBootstrapLoader not found in the game's modules: no graphics");
+            return;
+        }
+        boot_hook_.host = [](recomp::State& s) { g_factory->OnBootstrapLoader(s); };
+        Override(boot_hook_);
+    }
+
+    static std::string GuestString(u64 a) {
+        std::string s;
+        if (direct::g_mem->IsValid(a, 1))
+            for (const char* p = reinterpret_cast<const char*>(a); *p && s.size() < 96; p++)
+                s.push_back(*p);
+        return s;
+    }
+
+    // What the game gets for `name` whose driver function is `ptr`.
+    u64 ResolveNvn(const std::string& name, u64 ptr) {
+        if (!ptr || name.rfind("nvn", 0) != 0)
+            return ptr;
+        const recomp::Fn host = hle::nvn::Find(name, recomp::Fn::Guest(ptr), ptr);
+        if (!host || !host.host)
+            return ptr;
+        std::lock_guard lk(nvn_mutex_);
+        auto [it, fresh] = nvn_stubs_.try_emplace(host.host, 0);
+        if (fresh) {
+            std::lock_guard pl(direct::g_pool_mutex);
+            it->second = direct::MakeCallStub(&mua3_hook_common, 0, direct::Record{ptr, direct::Kind::Hook, 0, nullptr, host});
+            LOG_INFO("NVN", "{} -> host implementation (driver function {:#x})", name, ptr);
+        }
+        return it->second;
+    }
+
+    void OnBootstrapLoader(recomp::State& s) {
+        const std::string name = GuestString(s.x[0]);
+        boot_hook_.original.load()(s); // the driver's own lookup; returns to the caller
+        if (name == "nvnDeviceGetProcAddress" && s.x[0]) {
+            std::lock_guard lk(nvn_mutex_);
+            if (!getproc_pc_) {
+                getproc_pc_ = s.x[0];
+                getproc_original_ = OverrideWithHost(getproc_pc_, recomp::Fn([](recomp::State& st) { g_factory->OnGetProcAddress(st); }));
+                LOG_INFO("NVN", "NVN name lookup function at {:#x}", getproc_pc_);
+            }
+        } else {
+            s.x[0] = ResolveNvn(name, s.x[0]);
+        }
+    }
+
+    void OnGetProcAddress(recomp::State& s) {
+        const u64 device = s.x[0];
+        const std::string name = GuestString(s.x[1]);
+        const recomp::Fn original = recomp::Fn::Guest(getproc_original_);
+        original(s);
+        s.x[0] = ResolveNvn(name, s.x[0]);
+        bool all = false;
+        {
+            std::lock_guard lk(nvn_mutex_);
+            if (name.rfind("nvn", 0) == 0 && nvn_names_.insert(name).second && nvn_names_.size() == 519 && !nvn_missing_done_)
+                all = nvn_missing_done_ = true; // the game resolves 519 names
+        }
+        if (all) { // the host functions whose names the game never asks for still need their driver functions
+            LOG_INFO("NVN", "{} NVN entry points resolved", 519);
+            hle::nvn::ResolveMissing(s, original, getproc_original_, device, [this](const char* n, u64 ptr) { ResolveNvn(n, ptr); });
+        }
+    }
+
 private:
+    static inline DirectFactory* g_factory = nullptr;
+    FunctionOverride boot_hook_;
+    std::mutex nvn_mutex_;
+    u64 getproc_pc_ = 0, getproc_original_ = 0;
+    std::unordered_map<void (*)(recomp::State&), u64> nvn_stubs_;
+    std::set<std::string> nvn_names_;
+    bool nvn_missing_done_ = false;
+
     // The instruction `w` of address `at`, made to run elsewhere, followed by a branch to at + 4.
     static u64 MakeTrampoline(u64 at, u32 w) {
         using namespace direct;

@@ -181,6 +181,7 @@ bool System::Load(std::string& error) {
     }
     for (auto& mod : modules_)
         LoadSymbols(*memory_, mod);
+    kernel_->Cpus().ModulesReady([](const std::string& name) { return FindSymbol(name); });
     InstallTraces();
     for (auto& mod : modules_)
         if (mod.name == "main") {
