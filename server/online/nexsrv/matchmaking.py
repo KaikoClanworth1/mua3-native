@@ -220,6 +220,9 @@ class Matchmaking:
         log.info("pid %d created lobby %d: mode %d, attributes %s, max %d, system type %d, flags %#x, "
                  "%d bytes of game data", client.pid, s.gid, s.game_mode, s.attribs, s.max_participants,
                  s.system_type, s.flags, len(s.app_buffer))
+        # the creator's own "new participant" notice: the game waits for it before it sets up its side of the
+        # peer-to-peer session (its create job's "WaitNotification" step; without it the game gives up after 10 s)
+        self._notify(s, N_NEW_PARTICIPANT, client.pid, client.pid, "", s.count(), only=client.pid)
         return s
 
     def _join(self, client, s, count=1, message="", user_password=None, system_password=None):
@@ -240,6 +243,8 @@ class Matchmaking:
         client.gatherings.add(s.gid)
         log.info("pid %d joined lobby %d (%d of %d)", client.pid, s.gid, s.count(), s.max_participants)
         self._notify(s, N_NEW_PARTICIPANT, client.pid, client.pid, message[:256], s.count(), only=s.owner)
+        if s.owner != client.pid:   # and to the joiner itself (its join job waits for a notice too)
+            self._notify(s, N_NEW_PARTICIPANT, client.pid, client.pid, message[:256], s.count(), only=client.pid)
         return s
 
     def _delete(self, s, source):

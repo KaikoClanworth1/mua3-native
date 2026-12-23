@@ -56,6 +56,7 @@ class Peer:
         self.seq = 1
         self.call = 0
         self.inbox = []
+        self.pushed = []
 
     def _send(self, p):
         p.src_port, p.dst_port = self.client_port, self.server_port
@@ -88,7 +89,10 @@ class Peer:
         self.seq += 1
         while True:
             while self.inbox:
-                m = rmc.decode(self.inbox.pop(0).payload)
+                packet = self.inbox.pop(0)
+                m = rmc.decode(packet.payload)
+                if m.request:
+                    self.pushed.append(packet)    # a call from the server (a notification): kept for the test
                 if not m.request and m.call_id == self.call:
                     assert not m.error, "rmc error %#x" % m.error
                     return Reader(m.body)

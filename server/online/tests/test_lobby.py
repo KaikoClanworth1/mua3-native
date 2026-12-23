@@ -47,11 +47,12 @@ async def notifications(peer, wait=0.5):
     except asyncio.TimeoutError:
         pass
     out = []
-    for p in peer.inbox:
+    for p in peer.pushed + peer.inbox:
         m = rmc.decode(p.payload)
         if m.request:
             out.append((m.protocol, m.method, Reader(m.body)))
     peer.inbox.clear()
+    peer.pushed.clear()
     return out
 
 
@@ -65,6 +66,8 @@ async def main():
     param = Writer().write(session(7, [1, 2, 3, 4, 5, 6], 4).data()).u32(0).u32(0).u32(0).string("hi").u16(1)
     made = read_session(await a.call_rmc(109, 38, Writer().struct(param).data()))
     assert made["owner"] == pid_a and made["host"] == pid_a and len(made["key"]) == 32 and made["count"] == 1, made
+    n = await notifications(a)
+    assert len(n) == 1 and n[0][:2] == (14, 1), n     # the creator's own "new participant" notice
     print("created lobby", made["gid"])
 
     found = (await b.call_rmc(109, 52, criteria(["1", "", "", "", "", ""], "7").data())).list(read_session)

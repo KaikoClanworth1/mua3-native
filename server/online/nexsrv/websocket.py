@@ -122,8 +122,11 @@ async def accept(reader, writer, subprotocols=("NEX",), timeout=10.0):
             headers[k.strip().lower()] = v.strip()
     key = headers.get("sec-websocket-key", "")
     ok = (len(request) == 3 and request[0] == "GET" and headers.get("upgrade", "").lower() == "websocket"
-          and 16 <= len(key) <= 64)
+          and 1 <= len(key) <= 64)   # (the game's key is short: 3 characters, not the usual 24)
     if not ok:
+        import logging
+        logging.getLogger("ws").info("refused upgrade request: line %r, headers %s, key length %d", lines[0][:120],
+                                     sorted(headers), len(key))
         writer.write(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
         try:
             await writer.drain()

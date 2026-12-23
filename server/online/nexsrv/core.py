@@ -170,7 +170,8 @@ class Server:
         except StreamError:
             raise prudp.PacketError("bad rmc message")
         if not m.request:
-            return  # an answer to one of our requests
+            log.debug("answer to our call %d: %s", m.call_id, "error %#x" % m.error if m.error else "ok")
+            return
         handler = self.protocols.get(m.protocol)
         if auth != (m.protocol == PROTO_AUTH):
             handler = None
@@ -188,6 +189,11 @@ class Server:
             except StreamError:
                 log.info("protocol %d method %d: malformed request", m.protocol, m.method)
                 body, code = None, rmc.ERR_INVALID_ARGUMENT
+        if not auth:
+            # development trace (--verbose): which call, sizes, outcome; bodies may hold addresses, so never at info
+            log.debug("pid %s: protocol %d method %d (%d bytes) -> %s%s", getattr(client, "pid", "?"), m.protocol,
+                      m.method, len(m.body), "%d bytes" % len(body) if body is not None else "error %#x" % code,
+                      "  request " + m.body[:160].hex() if log.isEnabledFor(logging.DEBUG) else "")
         if m.protocol in rmc.NO_RESPONSE:
             return
         if body is None:

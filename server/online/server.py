@@ -56,6 +56,7 @@ class Listener:
         try:
             ws = await websocket.accept(reader, writer)
             if ws is None:
+                log.info("a connection did not ask for a WebSocket properly: dropped")
                 return
             log.info("websocket open: path %s", ws.path)
             buffer = bytearray()
