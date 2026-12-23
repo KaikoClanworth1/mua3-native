@@ -22,6 +22,7 @@ import re
 import statistics
 import subprocess
 import sys
+import threading
 import time
 
 ADB = r'D:\Android\sdk\platform-tools\adb.exe'
@@ -221,6 +222,35 @@ def measure(lines, samples, t_start, t_end):
     return r
 
 
+def record(folder, seconds, result):
+    """A screen recording of the game (it fills the screen), as frames: what the player saw, frame after frame."""
+    displays = re.findall(r'Display (\d+) ', sh('dumpsys SurfaceFlinger --display-id'))
+    state = sh('dumpsys device_state | grep -m1 mCommittedState')
+    display = displays[-1 if 'CLOSED' in state else 0] if displays else None
+    rec = '/data/local/tmp/mua3rec.mp4'
+    sh(f"screenrecord --time-limit {seconds} --bit-rate 20000000 {'--display-id ' + display if display else ''} {rec}", timeout=seconds + 30)
+    mp4 = os.path.join(folder, 'rec.mp4')
+    adb('pull', rec, mp4)
+    sh(f'rm -f {rec}')
+    frames = os.path.join(folder, 'frames')
+    os.makedirs(frames, exist_ok=True)
+    for f in os.listdir(frames):
+        os.remove(os.path.join(frames, f))
+    # every frame the recording holds, unchanged ones too (mpdecimate would hide a steady picture), half size
+    subprocess.run(['ffmpeg', '-loglevel', 'error', '-y', '-i', mp4, '-vsync', '0', '-vf', 'scale=iw/2:-1', os.path.join(frames, 'f%04d.png')],
+                   creationflags=NO_WINDOW)
+    from PIL import Image
+    reds = []
+    for f in sorted(os.listdir(frames)):
+        with Image.open(os.path.join(frames, f)) as im:
+            small = im.convert('RGB').resize((315, 135))
+            px = small.tobytes()
+            # strongly red pixels: the played hero's ground ring (and red effects)
+            reds.append(sum(1 for i in range(0, len(px), 3) if px[i] > 170 and px[i + 1] < 70 and px[i + 2] < 80))
+    result['record_frames'] = len(reds)
+    result['record_red'] = reds
+
+
 def run(a):
     name = a.name or f"ch{a.chapter}_{a.checkpoint.replace(':', '-')}"
     folder = os.path.join(OUT, name)
@@ -299,6 +329,7 @@ def run(a):
         t_fight = time.time()
         pid = g.pid()
         shots = 0
+        recorder = None
         while time.time() - t_fight < total and g.pid():
             el = time.time() - t_fight
             s = sample(pid)
@@ -308,11 +339,16 @@ def run(a):
             if s.get('thermal', 0) >= 4:  # (critical: stop before Android does)
                 r['stopped'] = f"thermal status {s['thermal']} after {round(el)} s"
                 break
+            if a.record and recorder is None and el >= a.warm + 8:
+                recorder = threading.Thread(target=record, args=(folder, a.record, r))
+                recorder.start()
             if el >= a.warm + a.measure * (shots + 1) / 4 and shots < 3:
                 shots += 1
                 g.cmd(f'fight 1|shot shots/fight{shots}.bmp|fight {int(total - el) + 30}', 0)  # (a shot between two moves)
             g.pump()
             time.sleep(max(0.0, 10 - (time.time() - s['t'])))
+        if recorder:
+            recorder.join()
         g.pump()
         r['t_measure'] = [fight_line + a.warm, fight_line + min(total, time.time() - t_fight)]
         if not g.pid():
@@ -379,6 +415,7 @@ def main():
     ap.add_argument('--keep-cache', action='store_true')
     ap.add_argument('--max-thermal', type=int, default=1, help='wait until the phone is this cool before starting')
     ap.add_argument('--leave-running', action='store_true')
+    ap.add_argument('--record', type=int, default=0, help='seconds of screen recording in the measured part (frames + red count)')
     sys.exit(run(ap.parse_args()))
 
 

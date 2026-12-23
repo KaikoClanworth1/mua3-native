@@ -124,6 +124,8 @@ int main(int, char**) {
     }
     if (std::getenv("MUA3_MUTE")) // (tests at night)
         cfg.mute = true;
+    if (const char* docked = std::getenv("MUA3_DOCKED")) // (tests: 0 = the game's handheld mode, 1280x720)
+        cfg.docked = std::atoi(docked) != 0;
     platform::Audio().Init(core::AudioBackend::SDL, cfg.mute ? 0 : cfg.volume);
     hle::SetAudioOutput([](const s16* pcm, size_t frames) { platform::Audio().Push(pcm, frames); },
                         [] { return platform::Audio().Queued(); });
