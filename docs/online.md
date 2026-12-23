@@ -154,8 +154,8 @@ this PC / local network until the owner decides otherwise.
 |---|---|---|---|
 | 1 | Server skeleton on this PC: WebSocket, PRUDP Lite, login | a scripted test client logs in | **done** (`server/online/tests/test_login.py`) |
 | 2 | Port reaches it: nifm, account token, nsd, name lookup, ssl; ONLINE opens | the game's login succeeds and the server log shows its calls | **done** on this PC, unencrypted on loopback (one copy of the port; TLS path not run) |
-| 3 | Lobbies: create, browse, join, leave, settings, password | two copies of the port see each other in one lobby | scripted two-player test passes (`tests/test_lobby.py`); one copy of the port creates a room and stays in its lobby; joining with a second copy not yet run |
-| 4 | Into a level: NAT traversal calls, Pia mesh | two copies of the port play one level (first milestone, screenshot) | not started |
+| 3 | Lobbies: create, browse, join, leave, settings, password | two copies of the port see each other in one lobby | scripted two-player test passes (`tests/test_lobby.py`); **done** on this PC: one copy creates a room, a second finds and enters it |
+| 4 | Into a level: NAT traversal calls, Pia mesh | two copies of the port play one level (first milestone, screenshot) | **reached** on this PC (both players stand in The Raft); longer play not yet tested |
 | 5 | Host migration, random matchmaking, invitations | each tested | not started |
 | 6 | ldn_mitm-compatible LAN (second route) | port and an emulator in one LAN lobby | written (`services/ldn.cpp`), not built or run; stand-in peer `tests/ldn_peer.py`; no emulator at hand |
 | 7 | Emulator on the original protocol | needs the owner's emulator and a changed build | not started |
@@ -185,6 +185,19 @@ this PC / local network until the owner decides otherwise.
 - **After the check**: the game reports its NAT type (protocol 3 method 5), replaces its station URL (protocol 11
   method 7), updates the room (`UpdateMatchmakeSessionPart`) and shows the lobby screen. It also asks for the
   voice chat server (`api-lp1.znc.srv.nintendo.net`), which the port refuses; the game carries on.
+
+- **Search**: `BrowseMatchmakeSession` with the mode, stage and difficulty as attribute ranges; the game sends the
+  result offset 0xFFFFFFFF for "none". A room only shows when the searching player picks the same stage.
+- **ReplaceURL**: after its NAT check the game replaces its registered address (port 1) with the real UDP port
+  and connection id. Other players must be given that address, with the `type` flag (2 public, 3 behind NAT);
+  without the flag the joining game drops the address.
+- **Who is in the room**: the game keeps its own list of a room's players from the type 3001 notices (param 1 the
+  room, param 2 the player) [main+0x1504370] and will not connect to a player missing from it
+  [main+0x150b3b0, main+0x1503650]. A joining player must therefore be sent a notice for everyone already there.
+- **Result (2026-12-23)**: two copies of the port on this PC (127.0.0.2 and 127.0.0.3, server on 127.0.0.1,
+  unencrypted) log in, one creates a room, the other finds and enters it, both show the two-player lobby, and
+  the host starts The Raft with both players in the level. Not checked: play beyond the first seconds, leaving,
+  host migration, more than two players, TLS, two PCs.
 
 ## 8. Open questions
 
