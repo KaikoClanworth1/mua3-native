@@ -563,6 +563,8 @@ void VulkanRenderer::Dispatch(const ComputeLaunch& l) {
     vkCmdDispatch(cmd, grid[0], grid[1], grid[2]);
     BufferBarrier(cmd);
     dispatches_++;
+    if (cs->info.writes_gmem)
+        g.BumpMemEpoch(); // (what was uploaded from that memory by address is no longer known to be current)
     // ---- results stay on the GPU (the CPU and host-side reads see them after the copy-back: Present, SyncGuest)
     for (u32 i = 0; i < shader::kGmemWindows && cs->info.writes_gmem; i++) {
         GpuBuf* w = win[i];

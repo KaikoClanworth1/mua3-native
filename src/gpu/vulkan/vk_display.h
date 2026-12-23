@@ -6,6 +6,9 @@
 // surface that comes and goes on a phone.
 #pragma once
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -45,6 +48,10 @@ public:
     bool Acquire(VkSemaphore ready, u32& index, VkImage& image);
     // Shows image `index` once `rendered` is signalled.
     void Present(u32 index, VkSemaphore rendered);
+    // The queue is used by one thread at a time: the renderer holds this around its submits, because on a PC the
+    // present itself runs on a thread of its own (it can take milliseconds in the window system, and the thread that
+    // records the next frame should not wait for it).
+    std::mutex& QueueMutex() { return queue_mutex_; }
     // A view of swapchain image `index` (made on first use, gone with the swapchain).
     VkImageView View(u32 index);
 
@@ -97,6 +104,18 @@ private:
     std::vector<std::string> extensions_; // the ones enabled on the device
     std::atomic<bool> foreground_{true}, resized_{false}, vsync_{true};
     bool validating_ = false;
+    // presentation on its own thread (not on Android, where the surface comes and goes under the same thread)
+    void PresentNow(u32 index, VkSemaphore rendered);
+    void WaitPresented();
+    void PresenterMain();
+    bool async_present_ = false;
+    std::thread presenter_;
+    std::mutex queue_mutex_, job_mutex_;
+    std::condition_variable job_cv_, done_cv_;
+    bool job_pending_ = false, job_quit_ = false;
+    u32 job_index_ = 0;
+    VkSemaphore job_rendered_ = VK_NULL_HANDLE;
+    std::atomic<int> present_result_{0}; // 1: surface lost, 2: out of date (acted on by ServiceSurface)
     bool custom_border_ = false;
     u64 swapchain_failures_ = 0;
 };

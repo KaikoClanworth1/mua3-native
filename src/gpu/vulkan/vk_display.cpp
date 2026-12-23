@@ -216,6 +216,12 @@ bool VkDisplay::Init(SDL_Window* window, std::string& error) {
         return false;
     }
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+#ifndef __ANDROID__
+    // MUA3_VK_SYNC_PRESENT=1 (testing): present on the renderer's own thread, as on a phone.
+    async_present_ = !std::getenv("MUA3_VK_SYNC_PRESENT");
+    if (async_present_)
+        presenter_ = std::thread([this] { PresenterMain(); });
+#endif
     return CreateSwapchain(error);
 }
 
@@ -389,7 +395,11 @@ bool VkDisplay::CreateSwapchain(std::string& error) {
 void VkDisplay::DestroySwapchain() {
     if (!device_)
         return;
-    vkDeviceWaitIdle(device_);
+    WaitPresented();
+    {
+        std::lock_guard lk(queue_mutex_);
+        vkDeviceWaitIdle(device_);
+    }
     for (VkImageView v : views_)
         if (v)
             vkDestroyImageView(device_, v, nullptr);
@@ -455,6 +465,11 @@ bool VkDisplay::RestoreSurface() {
 }
 
 void VkDisplay::ServiceSurface() {
+    WaitPresented();
+    if (const int r = present_result_.exchange(0); r == 1)
+        SurfaceLost();
+    else if (r == 2)
+        DestroySwapchain();
     const bool fg = foreground_.load(std::memory_order_acquire);
     if (!fg && surface_) {
         DropSurface();
@@ -467,6 +482,7 @@ void VkDisplay::ServiceSurface() {
 }
 
 bool VkDisplay::Acquire(VkSemaphore ready, u32& index, VkImage& image) {
+    WaitPresented();
     if (!swapchain_)
         return false;
     const VkResult r = vkAcquireNextImageKHR(device_, swapchain_, 1'000'000'000ull, ready, VK_NULL_HANDLE, &index);
@@ -483,21 +499,77 @@ bool VkDisplay::Acquire(VkSemaphore ready, u32& index, VkImage& image) {
     return true;
 }
 
-void VkDisplay::Present(u32 index, VkSemaphore rendered) {
+void VkDisplay::PresentNow(u32 index, VkSemaphore rendered) {
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
     pi.pWaitSemaphores = &rendered;
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &index;
-    const VkResult r = vkQueuePresentKHR(queue_, &pi);
+    VkResult r;
+    {
+        std::lock_guard lk(queue_mutex_);
+        r = vkQueuePresentKHR(queue_, &pi);
+    }
     if (r == VK_ERROR_SURFACE_LOST_KHR)
-        SurfaceLost();
+        present_result_ = 1;
     else if (r == VK_ERROR_OUT_OF_DATE_KHR) // (not on "suboptimal": that is every frame while a phone's compositor rotates for us)
-        DestroySwapchain();
+        present_result_ = 2;
+}
+
+void VkDisplay::Present(u32 index, VkSemaphore rendered) {
+    if (!async_present_) {
+        PresentNow(index, rendered);
+        if (const int r = present_result_.exchange(0); r == 1)
+            SurfaceLost();
+        else if (r == 2)
+            DestroySwapchain();
+        return;
+    }
+    std::lock_guard lk(job_mutex_);
+    job_index_ = index, job_rendered_ = rendered;
+    job_pending_ = true;
+    job_cv_.notify_one();
+}
+
+void VkDisplay::PresenterMain() {
+    for (;;) {
+        u32 index;
+        VkSemaphore rendered;
+        {
+            std::unique_lock lk(job_mutex_);
+            job_cv_.wait(lk, [&] { return job_pending_ || job_quit_; });
+            if (job_quit_)
+                return;
+            index = job_index_, rendered = job_rendered_;
+        }
+        PresentNow(index, rendered);
+        {
+            std::lock_guard lk(job_mutex_);
+            job_pending_ = false;
+        }
+        done_cv_.notify_all();
+    }
+}
+
+// The swapchain belongs to one thread at a time: whoever touches it next waits for a present still on its way.
+void VkDisplay::WaitPresented() {
+    if (!async_present_)
+        return;
+    std::unique_lock lk(job_mutex_);
+    done_cv_.wait(lk, [&] { return !job_pending_; });
 }
 
 void VkDisplay::Shutdown() {
+    if (presenter_.joinable()) {
+        WaitPresented();
+        {
+            std::lock_guard lk(job_mutex_);
+            job_quit_ = true;
+        }
+        job_cv_.notify_all();
+        presenter_.join();
+    }
     DropSurface();
     if (device_)
         vkDestroyDevice(device_, nullptr);

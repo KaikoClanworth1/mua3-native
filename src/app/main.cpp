@@ -313,6 +313,9 @@ int RunVulkan(core::Config& cfg, core::System& sys, const fs::path& input_script
     gpu::InstallNvnEncoder(gpu::G());
     g_vk_renderer = &renderer;
     sys.Start();
+    // Test aid: MUA3_PROFILE=<delay seconds> samples the GPU thread for 10 s.
+    if (const char* p = std::getenv("MUA3_PROFILE"))
+        common::StartSamplingProfiler(gpu::G().NativeThreadHandle(), "GPU thread", 10, std::atoi(p));
     if (!input_script.empty())
         std::thread([input_script, diagnostics] { RunInputScript(input_script, diagnostics); }).detach();
     const bool read_pads = !test_instance || std::getenv("MUA3_TEST_PADS") != nullptr;

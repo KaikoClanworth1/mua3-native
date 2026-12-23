@@ -465,6 +465,7 @@ void VulkanRenderer::BeginFrame() {
     f.uniform.used = f.vertex.used = f.staging.used = 0;
     f.cmds_used = 0;
     cb_cache_.clear();
+    cb_by_address_.clear();
     set_cache_.clear();
     BeginCommands(f);
     f.begun = true;
@@ -492,8 +493,11 @@ void VulkanRenderer::SubmitAndWait() {
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 2;
     si.pCommandBuffers = cmds;
-    if (const VkResult r = vkQueueSubmit(display_.Queue(), 1, &si, flush_fence_); r != VK_SUCCESS)
-        LOG_ERROR("Vulkan", "vkQueueSubmit failed ({})", int(r));
+    {
+        std::lock_guard queue_lock(display_.QueueMutex());
+        if (const VkResult r = vkQueueSubmit(display_.Queue(), 1, &si, flush_fence_); r != VK_SUCCESS)
+            LOG_ERROR("Vulkan", "vkQueueSubmit failed ({})", int(r));
+    }
     {
         const ProfScope wait(prof_.wait);
         vkWaitForFences(dev_, 1, &flush_fence_, VK_TRUE, UINT64_MAX);
@@ -1244,6 +1248,18 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
         const bool dyn = (s.info.cbuf_dyn_mask >> i) & 1;
         const u32 need = dyn ? 65536u : s.info.cbuf_rows[i] * 16u;
         const u32 size = u32(common::AlignUp(std::max(std::min({b.size, 65536u, need}), 16u), 16));
+        // The same guest buffer as an earlier upload of this frame, and nothing a submit reads has changed since (the
+        // memory epoch): that copy serves without looking at the bytes. (Not for the host's own driver buffers, which
+        // are written between draws without an epoch change.)
+        const u64 epoch = G().MemEpoch();
+        const bool by_address = b.address < Gpu::kHostBase;
+        const u64 akey = (b.address * 0x9E3779B97F4A7C15ull) ^ size;
+        if (by_address)
+            if (auto it = cb_by_address_.find(akey); it != cb_by_address_.end() && it->second.epoch == epoch && it->second.size == size) {
+                u.offset = it->second.offset, u.size = size;
+                cb_hits_++;
+                return u;
+            }
         SyncGuest(b.address, size);
         const u32 avail = std::min(size, b.size);
         static thread_local std::vector<u8> tmp;
@@ -1257,6 +1273,8 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
         const u64 key = Hash64(src, avail) ^ (u64(size) * 0x9E3779B97F4A7C15ull);
         if (auto it = cb_cache_.find(key); it != cb_cache_.end() && it->second.second == size) {
             u.offset = it->second.first, u.size = size;
+            if (by_address)
+                cb_by_address_[akey] = {it->second.first, size, epoch};
             cb_hits_++;
             return u;
         }
@@ -1270,6 +1288,8 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
         if (avail < size)
             std::memset(f.uniform.map + off + avail, 0, size - avail);
         cb_cache_[key] = {off, size};
+        if (by_address)
+            cb_by_address_[akey] = {off, size, epoch};
         cb_misses_++;
         u.offset = off, u.size = size;
         return u;
@@ -1597,7 +1617,8 @@ void VulkanRenderer::Draw() {
     if (!dr.count)
         return;
     // The source indices (the guest's, or first + i), then the host's list.
-    std::vector<u32> src;
+    static thread_local std::vector<u32> src, out;
+    src.clear(), out.clear();
     u32 min_v = 0, max_v = 0;
     u32 isize = m.index_format == 0 ? 1 : m.index_format == 1 ? 2 : 4;
     static thread_local std::vector<u8> raw_indices;
@@ -1650,7 +1671,6 @@ void VulkanRenderer::Draw() {
         min_v = dr.first;
         max_v = dr.first + dr.count - 1;
     }
-    std::vector<u32> out;
     auto at = [&](u32 i) { return dr.indexed ? src[i] : dr.first + i; };
     if (convert && !indirect) {
         const u32 n = dr.count;
@@ -1707,8 +1727,9 @@ void VulkanRenderer::Draw() {
 
     // ---- vertex layout and data. Each stream is uploaded from the first vertex the draw uses (indexed draws add
     // -min_v to their indices); streams compute kernels wrote are bound from their resident copy.
-    std::vector<VkVertexInputBindingDescription> vb;
-    std::vector<VkVertexInputAttributeDescription> va;
+    static thread_local std::vector<VkVertexInputBindingDescription> vb;
+    static thread_local std::vector<VkVertexInputAttributeDescription> va;
+    vb.clear(), va.clear();
     VkBuffer vbuf[17]{};
     VkDeviceSize voff[17]{};
     bool vused[17]{};
@@ -2188,8 +2209,11 @@ void VulkanRenderer::Present(const PresentInfo& p) {
         si.pSignalSemaphores = &f.rendered;
     }
     vkResetFences(dev_, 1, &f.fence);
-    if (const VkResult r = vkQueueSubmit(display_.Queue(), 1, &si, f.fence); r != VK_SUCCESS)
-        LOG_ERROR("Vulkan", "vkQueueSubmit failed ({})", int(r));
+    {
+        std::lock_guard queue_lock(display_.QueueMutex());
+        if (const VkResult r = vkQueueSubmit(display_.Queue(), 1, &si, f.fence); r != VK_SUCCESS)
+            LOG_ERROR("Vulkan", "vkQueueSubmit failed ({})", int(r));
+    }
     f.batch = batch_++;
     if (have)
         display_.Present(index, f.rendered);

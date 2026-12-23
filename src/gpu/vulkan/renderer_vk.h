@@ -329,6 +329,12 @@ private:
     // Per frame: constant buffer contents already in the frame's uniform memory (by content), and descriptor sets
     // already written (by what they hold): most draws share scene and material constants with the one before.
     std::unordered_map<u64, std::pair<u64, u32>> cb_cache_;
+    struct CbAt {
+        u64 offset = 0;
+        u32 size = 0;
+        u64 epoch = 0;
+    };
+    std::unordered_map<u64, CbAt> cb_by_address_; // by guest address and size, good while the memory epoch holds
     std::unordered_map<u64, VkDescriptorSet> set_cache_;
     u64 cb_hits_ = 0, cb_misses_ = 0, set_hits_ = 0, set_misses_ = 0;
     GpuBuf* ComputeBuffer(u64 addr, u32 size);
