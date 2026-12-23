@@ -339,13 +339,16 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
                 LOG_WARN("Mods", "{}", log.back());
                 continue;
             }
-            if (std::any_of(it.patch.records.begin(), it.patch.records.end(), [&](const ips::Record& r) {
+            // Renamed imports send the game's calls to a code module of the mod (exefs\subsdk8, ...), which can't run
+            // here. Without the new names the game's own functions are used, and the rest of the patch works.
+            if (std::erase_if(it.patch.records, [&](const ips::Record& r) {
                     return r.offset < imports.second && r.offset + r.bytes.size() > imports.first;
                 })) {
-                log.push_back(fmt::format("{}: exefs\\{} overwrites the game's table of system functions, which stops the "
-                                          "game at start: left out", m.name, U8(f.filename())));
+                log.push_back(fmt::format("{}: exefs\\{} replaces some of the game's system functions with a code module "
+                                          "that can't run here: that part is left out", m.name, U8(f.filename())));
                 LOG_WARN("Mods", "{}", log.back());
-                continue;
+                if (it.patch.records.empty())
+                    continue;
             }
             for (const ips::Record& r : it.patch.records) {
                 if (ips::TouchesPortPatches(r.offset, r.bytes.size()))
@@ -400,8 +403,10 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
             const u64 n = v.first;
             if (n == total[a] || n == total[b]) { // one holds the other's whole patch
                 const std::string& small = n == total[a] ? a : b;
-                log.push_back(fmt::format("{}: its code patch is already in {} (the same {} bytes): it changes nothing "
-                                          "more and can be turned off", small, small == a ? b : a, n));
+                // (a mod that also has game files still does its work: two characters made with the same tool)
+                const bool files = std::any_of(mods.begin(), mods.end(), [&](const Mod& m) { return m.name == small && !m.romfs.empty(); });
+                log.push_back(fmt::format("{}: its code patch is already in {} (the same {} bytes){}", small, small == a ? b : a, n,
+                                          files ? "" : ": it changes nothing more and can be turned off"));
             } else {
                 log.push_back(fmt::format("{} and {} both make {} byte(s) of the same change: no conflict", a, b, n));
             }
@@ -413,10 +418,40 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
     u64 key = 0xcbf29ce484222325ull;
     const u32 v = recomp::kModuleApiVersion;
     key = Fnv(key, &v, sizeof(v));
-    for (const Item& it : items) {
-        any_code |= it.code > 0;
-        key = Fnv(key, it.bytes.data(), it.bytes.size());
-        key = Fnv(key, "|", 1);
+    // The key is the patched code itself, not the list of files: new characters made with the same tool bring the same
+    // patches, and one more of them (or the same mods in another order) needs no new build.
+    std::vector<u8> merged; // the same as one IPS32 patch, for the module's build
+    {
+        std::map<u64, u8> code;
+        for (const Item& it : items) {
+            any_code |= it.code > 0;
+            for (const ips::Record& r : it.patch.records)
+                if (!ips::TouchesPortPatches(r.offset, r.bytes.size()))
+                    for (size_t k = 0; k < r.bytes.size(); k++)
+                        code[r.offset + k] = r.bytes[k];
+        }
+        std::vector<u8> flat;
+        flat.reserve(code.size() * 5);
+        for (const auto& [a, b] : code) {
+            for (int s = 0; s < 32; s += 8)
+                flat.push_back(u8(a >> s));
+            flat.push_back(b);
+        }
+        key = Fnv(key, flat.data(), flat.size());
+        merged = {'I', 'P', 'S', '3', '2'};
+        for (auto a = code.begin(); a != code.end();) {
+            std::vector<u8> run;
+            const u32 file_off = u32(a->first + 0x100);
+            for (u64 at = a->first; a != code.end() && a->first == at && run.size() < 0x8000; ++a, ++at)
+                run.push_back(a->second);
+            for (int s = 24; s >= 0; s -= 8)
+                merged.push_back(u8(file_off >> s));
+            merged.push_back(u8(run.size() >> 8));
+            merged.push_back(u8(run.size()));
+            merged.insert(merged.end(), run.begin(), run.end());
+        }
+        for (const char c : {'E', 'E', 'O', 'F'})
+            merged.push_back(u8(c));
     }
     static std::vector<LoadedModule> loaded; // (kept for the whole run)
     bool code_ok = !any_code;
@@ -430,10 +465,10 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
         const fs::path dir = ModsDir() / ".exefs" / fmt::format("{:016x}", key);
         std::string why;
         if (!fs::exists(dir / "module.dll", ec)) {
-            std::vector<fs::path> files;
-            for (const Item& it : items)
-                files.push_back(it.file);
-            if (!BuildModule(files, game_dir, dir, why)) {
+            const fs::path patch = ModsDir() / ".exefs" / "patches.ips";
+            fs::create_directories(patch.parent_path(), ec);
+            common::WriteFile(patch, merged);
+            if (!BuildModule({patch}, game_dir, dir, why)) {
                 log.push_back("the code patches could not be built: " + why);
                 LOG_ERROR("Mods", "{}", log.back());
             }

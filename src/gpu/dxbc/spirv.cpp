@@ -70,7 +70,7 @@ struct V { // a value: an id of type t; literals also carry their bits (constant
 
 class SpirvGen {
 public:
-    SpirvGen(Parser& p, Stage stage) : p_(p), stage_(stage) {}
+    SpirvGen(Parser& p, Stage stage, bool float64) : p_(p), stage_(stage), float64_(float64) {}
     std::vector<SpirvBinding> bindings; // filled by Run
 
     std::vector<u32> Run() {
@@ -159,6 +159,10 @@ private:
 
     Parser& p_;
     Stage stage_;
+    // The GPU has 64-bit floats. Without them the few programs with double arithmetic compute in 32-bit floats: a
+    // double there is a float, and asdouble / asuint convert between the 64-bit pattern and it (less precise).
+    bool float64_ = true;
+    static bool IsF(B b) { return b == B::Float || b == B::Double; }
     u32 next_id_ = 1;
     u32 glsl_ = 0, main_id_ = 0;
     std::vector<u32> decor_, types_, funcs_, body_, locals_;
@@ -253,6 +257,11 @@ private:
         case B::Int: return Type(spv::OpTypeInt, {32, 1});
         case B::Uint: return Type(spv::OpTypeInt, {32, 0});
         case B::Float: return Type(spv::OpTypeFloat, {32});
+        case B::Double:
+            if (!float64_)
+                return Type(spv::OpTypeFloat, {32});
+            caps_.insert(10); // Float64
+            return Type(spv::OpTypeFloat, {64});
         default: Fail("void value");
         }
     }
@@ -280,6 +289,11 @@ private:
         if (b == B::Bool) {
             v.bits = bits ? ~0u : 0u;
             v.id = Type(bits ? spv::OpConstantTrue : spv::OpConstantFalse, {Scalar(B::Bool)});
+        } else if (b == B::Double) { // (only zero: other double values come from conversions at run time)
+            if (bits)
+                Fail("double constant");
+            v.konst = false;
+            v.id = float64_ ? Type(spv::OpConstant, {Scalar(b), 0, 0}) : Type(spv::OpConstant, {Scalar(b), 0});
         } else {
             v.id = Type(spv::OpConstant, {Scalar(b), bits});
         }
@@ -375,6 +389,24 @@ private:
             return v;
         const Ty t{to.b, to.n};
         const B from = v.t.b;
+        if (to.b == B::Double || from == B::Double) { // doubles: always at run time
+            if (IsF(to.b) && IsF(from)) {
+                if (!float64_) { // (the same 32-bit type under both names)
+                    v.t.b = to.b;
+                    v.konst = false;
+                    return v;
+                }
+                return Op(115 /* OpFConvert */, t, {v.id});
+            }
+            if (to.b == B::Double) {
+                if (from == B::Bool)
+                    return Convert(Convert(v, {B::Float, v.t.n}), t);
+                return Op(from == B::Int ? spv::OpConvertSToF : spv::OpConvertUToF, t, {v.id});
+            }
+            if (to.b == B::Bool)
+                return Op(spv::OpFUnordNotEqual, t, {v.id, Zero(v.t).id});
+            return Op(to.b == B::Int ? spv::OpConvertFToS : spv::OpConvertFToU, t, {v.id});
+        }
         if (v.konst && to.n == 1) { // literals convert at compile time
             const u32 x = v.bits;
             float f;
@@ -423,6 +455,8 @@ private:
         return Op(spv::OpBitcast, {to, v.t.n}, {v.id});
     }
     static B Promote(B a, B b) {
+        if (a == B::Double || b == B::Double)
+            return B::Double;
         if (a == B::Float || b == B::Float)
             return B::Float;
         if (a == B::Uint || b == B::Uint)
@@ -712,7 +746,7 @@ private:
         const bool cmp = op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=";
         if (op == "<<" || op == ">>") {
             const B tb = a.t.b == B::Bool ? B::Int : a.t.b;
-            if (tb == B::Float)
+            if (IsF(tb))
                 Fail("shift of a float");
             a = Convert(a, {tb, n});
             b = Convert(b, {B::Uint, n});
@@ -726,7 +760,7 @@ private:
         }
         if (op == "&" || op == "|" || op == "^") {
             const B tb = (a.t.b == B::Bool && b.t.b == B::Bool) ? B::Bool : Promote(a.t.b, b.t.b);
-            if (tb == B::Float)
+            if (IsF(tb))
                 Fail("bitwise op on float");
             a = Convert(a, {tb, n});
             b = Convert(b, {tb, n});
@@ -738,7 +772,7 @@ private:
         a = Convert(a, {tb, n});
         b = Convert(b, {tb, n});
         const Ty rt{cmp ? B::Bool : tb, n};
-        if (tb == B::Float) {
+        if (IsF(tb)) {
             if (op == "+") return Arith(spv::OpFAdd, rt, a.id, b.id);
             if (op == "-") return Arith(spv::OpFSub, rt, a.id, b.id);
             if (op == "*") return Arith(spv::OpFMul, rt, a.id, b.id);
@@ -790,7 +824,7 @@ private:
             if (e->op == "-") {
                 if (v.konst && v.t.n == 1 && v.t.b != B::Bool)
                     return Const(v.t.b, v.t.b == B::Float ? v.bits ^ 0x80000000u : u32(-s32(v.bits)));
-                if (v.t.b == B::Float)
+                if (IsF(v.t.b))
                     return Op(spv::OpFNegate, v.t, {v.id});
                 v = Convert(v, {v.t.b == B::Bool ? B::Int : v.t.b, v.t.n});
                 return Op(spv::OpSNegate, v.t, {v.id});
@@ -800,7 +834,7 @@ private:
                 return Op(spv::OpLogicalNot, v.t, {v.id});
             }
             if (e->op == "~") {
-                if (v.t.b == B::Float)
+                if (IsF(v.t.b))
                     Fail("~ on a float");
                 if (v.t.b == B::Bool)
                     return Op(spv::OpLogicalNot, v.t, {v.id});
@@ -808,8 +842,11 @@ private:
             }
             Fail("unary " + e->op);
         }
-        case Expr::Binary:
-            return Binary(e->op, Eval(e->a[0].get()), Eval(e->a[1].get()));
+        case Expr::Binary: { // (the left operand first, whatever order the host compiler evaluates arguments in)
+            V l = Eval(e->a[0].get());
+            V r = Eval(e->a[1].get());
+            return Binary(e->op, l, r);
+        }
         case Expr::Cond: {
             V c = Eval(e->a[0].get());
             V x = Eval(e->a[1].get()), y = Eval(e->a[2].get());
@@ -909,6 +946,36 @@ private:
             PutV(body_, spv::OpCompositeConstruct, o);
             return r;
         }
+        if (n == "asdouble") { // asdouble(low word, high word)
+            V lo = Convert(Bits(Arg(e, 0), B::Uint), {B::Uint, 1}), hi = Convert(Bits(Arg(e, 1), B::Uint), {B::Uint, 1});
+            if (!float64_)
+                return DoubleBitsToFloat(lo, hi);
+            V both = Op(spv::OpCompositeConstruct, {B::Uint, 2}, {lo.id, hi.id});
+            return Op(spv::OpBitcast, {B::Double, 1}, {both.id});
+        }
+        if (n == "asuint" && e->a.size() == 3) { // asuint(double, out low word, out high word)
+            V d = Convert(Arg(e, 0), {B::Double, 1});
+            LValue lo = EvalLValue(e->a[1].get()), hi = EvalLValue(e->a[2].get());
+            V l, h;
+            if (float64_) {
+                V both = Op(spv::OpBitcast, {B::Uint, 2}, {d.id});
+                l = Op(spv::OpCompositeExtract, {B::Uint, 1}, {both.id, 0}), h = Op(spv::OpCompositeExtract, {B::Uint, 1}, {both.id, 1});
+            } else {
+                FloatToDoubleBits(d, l, h);
+            }
+            WriteLValue(lo, Convert(Bits(l, lo.t.b == B::Bool ? B::Uint : lo.t.b), lo.t));
+            WriteLValue(hi, Convert(Bits(h, hi.t.b == B::Bool ? B::Uint : hi.t.b), hi.t));
+            return Void();
+        }
+        if (n == "fma") { // (fused, as Direct3D's: one rounding)
+            V a = Arg(e, 0), b = Arg(e, 1), c = Arg(e, 2);
+            B tb = Promote(Promote(a.t.b, b.t.b), c.t.b);
+            if (!IsF(tb))
+                tb = B::Float;
+            const Ty t{tb, std::max({a.t.n, b.t.n, c.t.n})};
+            a = Convert(a, t), b = Convert(b, t), c = Convert(c, t);
+            return Ext(50 /* Fma */, t, {a.id, b.id, c.id});
+        }
         if (n == "asfloat" || n == "asuint" || n == "asint")
             return Bits(Arg(e, 0), n == "asfloat" ? B::Float : n == "asuint" ? B::Uint : B::Int);
         auto f1 = [&](u32 inst) {
@@ -935,7 +1002,8 @@ private:
         if (n == "cos") return f1(spv::Cos);
         if (n == "isnan" || n == "isinf") {
             V v = Arg(e, 0);
-            v = Convert(v, {B::Float, v.t.n});
+            if (!IsF(v.t.b))
+                v = Convert(v, {B::Float, v.t.n});
             return Op(n == "isnan" ? spv::OpIsNan : spv::OpIsInf, {B::Bool, v.t.n}, {v.id});
         }
         if (n == "rcp") {
@@ -945,7 +1013,7 @@ private:
         }
         if (n == "abs") {
             V v = Arg(e, 0);
-            if (v.t.b == B::Float)
+            if (IsF(v.t.b))
                 return Ext(spv::FAbs, v.t, {v.id});
             if (v.t.b == B::Uint)
                 return v;
@@ -1041,8 +1109,39 @@ private:
             Fail("unknown function " + n);
         return CallUser(e, fit->second);
     }
+    // Without 64-bit floats: the 32-bit float nearest (rounded toward zero) to the double with these two words, and
+    // the double's words for a 32-bit float (exact). Zero, infinities and NaN keep their kind; doubles too small for a
+    // float become zero, too large infinity.
+    V Sel(V c, V x, V y) { return Op(spv::OpSelect, x.t, {c.id, x.id, y.id}); }
+    V DoubleBitsToFloat(V lo, V hi) {
+        V sign = Binary("&", hi, ConstU(0x80000000u));
+        V e = Binary("&", Binary(">>", hi, ConstU(20)), ConstU(0x7FF));
+        V frac = Binary("&", hi, ConstU(0xFFFFF));
+        V m = Binary("|", Binary("<<", frac, ConstU(3)), Binary(">>", lo, ConstU(29)));
+        V fe = Binary("-", Bits(e, B::Int), ConstI(896)); // (1023 - 127)
+        V small = Binary("<=", fe, ConstI(0)), large = Binary(">=", fe, ConstI(255));
+        V nan = Binary("&&", Binary("==", e, ConstU(0x7FF)), Binary("!=", Binary("|", frac, lo), ConstU(0)));
+        V bits = Binary("|", Binary("<<", Bits(fe, B::Uint), ConstU(23)), m);
+        bits = Sel(large, Sel(nan, ConstU(0x7FC00000u), ConstU(0x7F800000u)), bits);
+        bits = Sel(small, ConstU(0), bits);
+        bits = Binary("|", bits, sign);
+        V f = Op(spv::OpBitcast, {B::Float, 1}, {bits.id});
+        f.t.b = B::Double;
+        return f;
+    }
+    void FloatToDoubleBits(V d, V& lo, V& hi) {
+        d.t.b = B::Float;
+        V b = Op(spv::OpBitcast, {B::Uint, 1}, {d.id});
+        V sign = Binary("&", b, ConstU(0x80000000u));
+        V e = Binary("&", Binary(">>", b, ConstU(23)), ConstU(0xFF));
+        V zero = Binary("==", e, ConstU(0)); // (zero, and the tiny denormals with it)
+        V m = Sel(zero, ConstU(0), Binary("&", b, ConstU(0x7FFFFF)));
+        V de = Sel(zero, ConstU(0), Sel(Binary("==", e, ConstU(0xFF)), ConstU(0x7FF), Binary("+", e, ConstU(896))));
+        hi = Binary("|", Binary("|", sign, Binary("<<", de, ConstU(20))), Binary(">>", m, ConstU(3)));
+        lo = Binary("<<", m, ConstU(29));
+    }
     V MinMax(bool min, Ty t, V a, V b) {
-        const u32 inst = t.b == B::Float ? (min ? spv::NMin : spv::NMax)
+        const u32 inst = IsF(t.b) ? (min ? spv::NMin : spv::NMax)
                        : t.b == B::Int ? (min ? spv::SMin : spv::SMax) : (min ? spv::UMin : spv::UMax);
         return Ext(inst, t, {a.id, b.id});
     }
@@ -1592,55 +1691,17 @@ private:
 
 } // namespace
 
-// Double precision. The translator writes each such instruction on a line of its own, as
-//   { double dv_ = <expression of asdouble(lo, hi)>; uint lo_, hi_; asuint(dv_, lo_, hi_); rA = lo_; rB = hi_; }
-// or   tmpb = <comparison of asdouble(..)>;
-// In the whole game (scripts/android/corpus_check.ps1: 3745 programs and 30 kernels) they occur only where the
-// decoder ran past a program's end into name strings, behind branches that are never taken, and phone GPUs (Adreno,
-// Mali) have no 64-bit floats. So such a line gives zero / false here instead of failing the whole shader. A shader
-// that really computes in doubles would need them emulated: `doubles` counts the lines so a caller can say so.
-static std::string WithoutDoubles(const std::string& source, u32& doubles) {
-    if (source.find("asdouble(") == std::string::npos)
-        return source;
-    std::string out;
-    out.reserve(source.size());
-    for (size_t at = 0; at < source.size();) {
-        size_t end = source.find('\n', at);
-        end = end == std::string::npos ? source.size() : end + 1;
-        const std::string_view line(source.data() + at, end - at);
-        at = end;
-        if (line.find("asdouble(") == std::string_view::npos) {
-            out += line;
-            continue;
-        }
-        doubles++;
-        const size_t store = line.find("asuint(dv_, lo_, hi_);");
-        if (store != std::string_view::npos) {
-            // (" rA = lo_; rB = hi_; }" follows)
-            std::string tail(line.substr(store + 22));
-            for (const char* part : {"lo_", "hi_"})
-                if (const size_t k = tail.find(part); k != std::string::npos)
-                    tail.replace(k, 3, "0u");
-            out += "{" + tail;
-        } else if (line.find("tmpb =") != std::string_view::npos) {
-            out += "tmpb = false;\n";
-        } else {
-            throw std::runtime_error("double precision in a form the SPIR-V generator does not know");
-        }
-    }
-    return out;
-}
-
 bool CompileHlslToSpirv(const std::string& source, Stage stage, std::vector<u32>& out, std::string& err,
-                        std::vector<SpirvBinding>* bindings, u32* doubles) {
+                        std::vector<SpirvBinding>* bindings, u32* doubles, bool float64) {
     try {
-        u32 dropped = 0;
-        const std::string text = WithoutDoubles(source, dropped);
-        if (doubles)
-            *doubles = dropped;
-        Parser p(Lex(text));
+        if (doubles) { // lines with double arithmetic (the caller may want to say so)
+            *doubles = 0;
+            for (size_t at = 0; (at = source.find("asdouble(", at)) != std::string::npos; at = source.find('\n', at))
+                (*doubles)++;
+        }
+        Parser p(Lex(source));
         p.ParseProgram();
-        SpirvGen g(p, stage);
+        SpirvGen g(p, stage, float64);
         out = g.Run();
         if (bindings)
             *bindings = std::move(g.bindings);

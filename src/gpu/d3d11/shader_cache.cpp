@@ -1295,18 +1295,78 @@ bool ShaderCache::NarrowsGmem() {
     return on;
 }
 
+// FXC marks what it built with D3DCOMPILE_SKIP_OPTIMIZATION (LoopFxcFlags, PCs with 8 logical CPUs or fewer) with a
+// flag that tells the graphics driver to leave it unoptimised as well. Clears it and signs the container again;
+// false: not set (or not a shader).
+static bool ClearSkipOptimization(std::vector<u8>& blob) {
+    constexpr u32 kSkipOptimization = 1u << 15; // (D3D11_1_SB_GLOBAL_FLAG_SKIP_OPTIMIZATION)
+    auto u32_at = [&](size_t o) { u32 v; std::memcpy(&v, &blob[o], 4); return v; };
+    if (blob.size() < 32 || std::memcmp(blob.data(), "DXBC", 4) != 0)
+        return false;
+    const u32 chunks = u32_at(28);
+    for (u32 i = 0; i < chunks && 36 + size_t(i) * 4 <= blob.size(); i++) {
+        const size_t c = u32_at(32 + i * 4);
+        if (c + 16 > blob.size() || (std::memcmp(&blob[c], "SHEX", 4) != 0 && std::memcmp(&blob[c], "SHDR", 4) != 0))
+            continue;
+        const size_t end = std::min(blob.size(), c + 8 + size_t(u32_at(c + 4)));
+        for (size_t o = c + 16; o + 4 <= end;) { // (after the version and the length; the flags are declared first)
+            u32 t = u32_at(o);
+            const u32 op = t & 0x7FF, len = (t >> 24) & 0x7F;
+            if (op == 0x6A) { // dcl_globalFlags
+                if (!(t & kSkipOptimization))
+                    return false;
+                t &= ~kSkipOptimization;
+                std::memcpy(&blob[o], &t, 4);
+                u32 sum[4];
+                dxbc::Checksum(blob.data(), blob.size(), sum);
+                std::memcpy(&blob[4], sum, 16);
+                return true;
+            }
+            if (op == 0x35 || !len) // (custom data: no flags before it)
+                return false;
+            o += size_t(len) * 4;
+        }
+        return false;
+    }
+    return false;
+}
+
+// AMD's Windows driver gets no shader marked "do not optimise": an RX 580 on a PC with 8 logical CPUs hung on the title
+// screen's lighting shader every time (report 20261223-044419-822146), the only AMD PC under Windows seen with marked
+// shaders. The Steam Deck's driver ignores the mark; other cards keep the bytecode they have. MUA3_CLEAR_SKIPOPT=0/1.
+bool ShaderCache::ForDriver(std::vector<u8>& blob) {
+    static const bool on = [this] {
+        if (const char* e = std::getenv("MUA3_CLEAR_SKIPOPT"); e && (*e == '0' || *e == '1'))
+            return *e == '1';
+        ComPtr<IDXGIDevice> dd;
+        ComPtr<IDXGIAdapter> ad;
+        DXGI_ADAPTER_DESC desc{};
+        const bool amd = SUCCEEDED(dev_->QueryInterface(IID_PPV_ARGS(&dd))) && SUCCEEDED(dd->GetAdapter(&ad)) &&
+                         SUCCEEDED(ad->GetDesc(&desc)) && desc.VendorId == 0x1002;
+        return amd && !UnderWine();
+    }();
+    if (!on || !ClearSkipOptimization(blob))
+        return false;
+    static std::once_flag once;
+    std::call_once(once, [] { LOG_INFO("Shader", "unoptimised loop shaders: the graphics driver may optimise them"); });
+    return true;
+}
+
 bool ShaderCache::HasBytecodeFor(u64 hash, shader::Stage stage) const {
     return pack_dxbc_.count(hash) ||
            fs::exists(cache_dir_ / fmt::format("{:016x}_{}_v{}.dxbc", hash, StageTarget(stage), kTranslatorVersion));
 }
 
 bool ShaderCache::GetBytecode(const HostShader& s, std::vector<u8>& out) {
-    if (PackGet(PackDxbc, s.hash, out))
+    if (PackGet(PackDxbc, s.hash, out)) {
+        ForDriver(out);
         return true;
+    }
     out = common::ReadFile(CachePath(s, StageTarget(s.stage)));
     if (out.empty())
         return false;
     PackPut(PackDxbc, s.hash, out); // folded in: the next launch reads it from the pack
+    ForDriver(out);
     return true;
 }
 
@@ -1581,6 +1641,8 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
             }
         }
     }
+    if (s.stage != shader::Stage::Compute)
+        ForDriver(blob);
     if (s.prewarm && s.stage != shader::Stage::Compute) {
         // Nobody is waiting for it: the driver object (~2.8 MB of driver memory each) is created at first use. Not
         // resident (by stage, another stage's): built into the pack only, read back at its first use.
@@ -2520,7 +2582,9 @@ void ShaderCache::StartDriverRewarm() {
         const u32 type = DxbcProgramType(pack_ + e.offset, e.size);
         if (type != 0 && type != 1)
             continue;
-        const u64 h = Hash64(pack_ + e.offset, e.size);
+        std::vector<u8> b(pack_ + e.offset, pack_ + e.offset + e.size); // (as the driver gets it, see WarmDriverCache)
+        ForDriver(b);
+        const u64 h = Hash64(b.data(), b.size());
         if (!warmed.count(h))
             blobs.push_back({e.offset, e.size, h});
     }
@@ -2575,8 +2639,10 @@ void ShaderCache::DriverRewarm(std::vector<WarmBlob> blobs, std::string version,
                      "goes on", i, blobs.size());
             return;
         }
-        const u8* b = pack_ + blobs[i].offset;
-        const u32 n = blobs[i].size;
+        std::vector<u8> code(pack_ + blobs[i].offset, pack_ + blobs[i].offset + blobs[i].size);
+        ForDriver(code);
+        const u8* b = code.data();
+        const u32 n = u32(code.size());
         std::shared_lock dl(device_mutex_);
         if (DxbcProgramType(b, n) == 1) {
             ComPtr<ID3D11VertexShader> o;
