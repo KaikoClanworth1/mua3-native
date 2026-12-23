@@ -210,3 +210,20 @@ slowest 400 ms). Double precision appears only in bytes decoded past a program's
 Next, with the phone: check controls, sound and level geometry; then compute dispatch (physics, particles, lights),
 texel buffers, integer texture variants, a target sampled while bound, texture eviction; then fold/unfold, the launcher,
 install from the player's own dump, movies.
+
+## Status, 2026-12-23 (later)
+
+Seen on the Fold 7 since the last note:
+- On-screen controls work (buttons, left stick, camera drag); the D-pad sits in the left side bar, clear of the HUD.
+- Sound plays (owner confirmed).
+- The first level shows its geometry (culling pass), about 45 frames a second until the phone gets hot (thermal status 3:
+  about 22).
+- Home and back: the game waits and resumes (SDL's life cycle events only reach an event watcher).
+- Unfolding: a new swapchain at the inner screen's size. The picture stays centred there (owner's choice).
+- The launcher: home screen, Check the game files, Play; the game runs in its own process.
+
+The Vulkan renderer and the SPIR-V generator now belong to the Vulkan chat (branch claude/vulkan-119cc6); this branch
+merges it for renderer updates.
+
+Open here: the install from a dump on the phone (built, being tested), settings, report a problem, updates, movies,
+menu label text, the heat in levels, the controls' fade with a controller, one unexplained pause menu.
