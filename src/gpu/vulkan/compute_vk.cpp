@@ -266,7 +266,12 @@ VkBufferView VulkanRenderer::ComputeBufferView(u64 gpu_va, u64 size, VkFormat fo
         return VK_NULL_HANDLE;
     auto view = [&](GpuBuf& b) -> VkBufferView {
         const u64 off = gpu_va - b.addr;
-        if (off % bpb || off % std::max<u64>(limits_.minTexelBufferOffsetAlignment, 1))
+        // (debug: MUA3_VK_TEXEL_ALIGN=<bytes> stands in for a driver with a coarser rule, e.g. 64)
+        static const u64 forced = [] {
+            const char* e = std::getenv("MUA3_VK_TEXEL_ALIGN");
+            return e ? u64(std::max(std::atoi(e), 1)) : 1ull;
+        }();
+        if (off % bpb || off % std::max<u64>(limits_.minTexelBufferOffsetAlignment, forced))
             return VK_NULL_HANDLE;
         const u64 key = off ^ (size << 27) ^ (u64(format) << 54);
         auto& v = b.views[key];
@@ -291,20 +296,64 @@ VkBufferView VulkanRenderer::ComputeBufferView(u64 gpu_va, u64 size, VkFormat fo
         overlaps = true;
         if (gpu_va < b.addr || gpu_va + size > b.addr + b.size)
             continue;
-        if ((gpu_va - b.addr) % bpb)
-            return VK_NULL_HANDLE;
         if (ComputeBuffer(b.addr, b.size) != &b)
             return VK_NULL_HANDLE;
-        return view(b);
+        if (const VkBufferView v = view(b))
+            return v;
+        return CopiedTableView(b, gpu_va, size, format, bpb);
     }
     // A texel buffer that straddles compute buffers (particle pools): one resident buffer over the range, merged on
     // the GPU, instead of landing the compute results on the CPU for an upload (a blocking wait).
     if (overlaps && size <= (64u << 20))
         if (GpuBuf* m = ComputeBuffer(gpu_va, u32(size)); m && m->addr <= gpu_va && gpu_va + size <= m->addr + m->size) {
             m->gpu_written = true; // (its contents are now what the texture reads)
-            return view(*m);
+            if (const VkBufferView v = view(*m))
+                return v;
+            return CopiedTableView(*m, gpu_va, size, format, bpb);
         }
     return VK_NULL_HANDLE;
+}
+
+// A table inside a kernel's resident buffer at an offset the driver takes no view at (a phone's alignment rule for
+// texel buffers): a buffer of its own, filled by a copy on the GPU whenever the resident buffer changed. Reading
+// it from guest memory instead would first wait for the GPU to finish everything recorded so far.
+VkBufferView VulkanRenderer::CopiedTableView(GpuBuf& b, u64 gpu_va, u64 size, VkFormat format, u32 bpb) {
+    size = std::min<u64>(size, u64(limits_.maxTexelBufferElements) * bpb);
+    if (!size || bpb == 12 || !FormatHas(format, 0, VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT))
+        return VK_NULL_HANDLE;
+    CopiedTable& t = copied_tables_[(gpu_va * 0x9E3779B97F4A7C15ull) ^ (size << 20) ^ u64(format)];
+    if (!t.view || t.size != size) {
+        BeginFrame();
+        if (t.view)
+            Cur().retired_buffer_views.push_back(t.view), t.view = VK_NULL_HANDLE;
+        if (t.buf.buffer)
+            Retire(t.buf);
+        t.buf = MakeBuffer(common::AlignUp(size, 16), VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+        VkBufferViewCreateInfo bvi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+        bvi.buffer = t.buf.buffer;
+        bvi.format = format;
+        bvi.range = size;
+        if (!t.buf.buffer || vkCreateBufferView(dev_, &bvi, nullptr, &t.view) != VK_SUCCESS) {
+            t.view = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+        t.size = size;
+        t.source_uid = 0;
+        if (Once(fmt::format("copiedtable{:x}", gpu_va)))
+            LOG_INFO("Vulkan", "table {:#x} ({} bytes) inside a kernel's buffer at {:#x}: served by a copy on the GPU (no view at offset {:#x})", gpu_va, size,
+                     b.addr, gpu_va - b.addr);
+    }
+    if (t.source_uid != b.uid || t.source_stamp != b.Stamp() || t.source_offset != gpu_va - b.addr) {
+        EndPass("table copied from a kernel's buffer");
+        VkCommandBuffer cmd = Cur().draw;
+        const VkBufferCopy region{gpu_va - b.addr, 0, size};
+        vkCmdCopyBuffer(cmd, b.buf.buffer, t.buf.buffer, 1, &region);
+        BufferBarrier(cmd);
+        t.source_uid = b.uid, t.source_stamp = b.Stamp(), t.source_offset = gpu_va - b.addr;
+        table_copies_++;
+    }
+    t.last_use = frame_counter_;
+    return t.view;
 }
 
 // ================================================================ copy-backs to guest memory

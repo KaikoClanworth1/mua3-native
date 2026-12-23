@@ -643,6 +643,7 @@ void VulkanRenderer::BeginFrame() {
     f.uniform.used = f.vertex.used = f.staging.used = 0;
     f.cmds_used = 0;
     cb_cache_.clear();
+    last_drv_valid_ = false;
     cb_by_address_.clear();
     set_cache_.clear();
     if (f.queries)
@@ -1902,14 +1903,27 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
         switch (b.kind) {
         case dxbc::SpirvBinding::UniformBuffer:
             if (b.reg == kDriverCb) {
-                const u64 key = ContentHash(drv, kDriverBytes) ^ 0x44525621ull;
-                u64 off;
-                if (auto it = cb_cache_.find(key); it != cb_cache_.end() && it->second.second == kDriverBytes) {
-                    bi = {f.uniform.buffer, it->second.first, kDriverBytes};
-                } else if (Alloc(f.uniform, kDriverBytes, align, off)) {
-                    std::memcpy(f.uniform.map + off, drv, kDriverBytes);
-                    cb_cache_[key] = {off, kDriverBytes};
-                    bi = {f.uniform.buffer, off, kDriverBytes};
+                // (the block of the draw's other stage, and of most draws around it, is the one uploaded last)
+                if (last_drv_valid_ && std::memcmp(drv, last_drv_, kDriverBytes) == 0) {
+                    bi = {f.uniform.buffer, last_drv_offset_, kDriverBytes};
+                } else {
+                    const u64 key = ContentHash(drv, kDriverBytes) ^ 0x44525621ull;
+                    u64 off;
+                    bool have = false;
+                    if (auto it = cb_cache_.find(key); it != cb_cache_.end() && it->second.second == kDriverBytes) {
+                        off = it->second.first;
+                        have = true;
+                    } else if (Alloc(f.uniform, kDriverBytes, align, off)) {
+                        std::memcpy(f.uniform.map + off, drv, kDriverBytes);
+                        cb_cache_[key] = {off, kDriverBytes};
+                        have = true;
+                    }
+                    if (have) {
+                        bi = {f.uniform.buffer, off, kDriverBytes};
+                        std::memcpy(last_drv_, drv, kDriverBytes);
+                        last_drv_offset_ = off;
+                        last_drv_valid_ = true;
+                    }
                 }
             } else if (b.reg < 18) {
                 if (const Uploaded& u = upload_cb(b.reg); u.size)
@@ -2542,7 +2556,8 @@ void VulkanRenderer::Draw() {
             da.imageView = depth->img.view;
             da.imageLayout = layout;
             da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-            da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            // (bound read-only: nothing to write back; on a tiled GPU a store of the whole target saved)
+            da.storeOp = depth_ro ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
             da.clearValue.depthStencil = depth->clear_ds_value;
             sa = da;
             if (depth->clear_depth)
@@ -2996,6 +3011,20 @@ void VulkanRenderer::Present(const PresentInfo& p) {
             copyback_pages_ = copyback_pages_changed_ = copyback_bytes_written_ = 0;
             result_waits_.clear();
             copybacks_queued_ = copyback_bytes_ = 0;
+            if (table_copies_)
+                LOG_INFO("Vulkan", "tables copied on the GPU from kernels' buffers: {:.1f} a frame ({} kept)", double(table_copies_) / 600.0, copied_tables_.size());
+            table_copies_ = 0;
+            for (auto it = copied_tables_.begin(); it != copied_tables_.end();) {
+                if (it->second.last_use + 900 < frame_counter_) {
+                    if (it->second.view)
+                        Cur().retired_buffer_views.push_back(it->second.view);
+                    if (it->second.buf.buffer)
+                        Retire(it->second.buf);
+                    it = copied_tables_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
         }
         LOG_INFO("Vulkan", "texel buffers compared by content: {} KB a frame; {} found rewritten unseen by the write tracking in the last 600 frames",
                  tb_compared_bytes_ / 600 >> 10, tb_found_changed_);

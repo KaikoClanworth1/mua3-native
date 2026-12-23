@@ -256,6 +256,9 @@ private:
         VkBuffer vbuf[17], index_buffer;
         VkDeviceSize voff[17];
     } dyn_{};
+    u32 last_drv_[392]{}; // the driver block uploaded last this frame (kDriverBytes)
+    u64 last_drv_offset_ = 0;
+    bool last_drv_valid_ = false;
     u64 pass_first_draw_ = 0;
     u32 pass_trace_index_ = 0;
     std::unordered_map<const char*, u64> pass_ends_; // (GPU times: what ended the passes)
@@ -412,6 +415,14 @@ private:
     // The resident buffer holding [addr, addr + size), up to date with CPU writes, for drawing from directly.
     GpuBuf* ResidentBuffer(u64 addr, u64 size);
     VkBufferView ComputeBufferView(u64 gpu_va, u64 size, VkFormat format, u32 bpb);
+    struct CopiedTable {
+        Buffer buf;
+        VkBufferView view = VK_NULL_HANDLE;
+        u64 size = 0, source_uid = 0, source_stamp = 0, source_offset = 0, last_use = 0;
+    };
+    std::unordered_map<u64, CopiedTable> copied_tables_;
+    u64 table_copies_ = 0;
+    VkBufferView CopiedTableView(GpuBuf& b, u64 gpu_va, u64 size, VkFormat format, u32 bpb);
     bool MakeGpuBuf(GpuBuf& b, u32 capacity);
     void FreeGpuBuf(GpuBuf& b);
     void Reupload(GpuBuf& b, bool all, u32 from = 0);
