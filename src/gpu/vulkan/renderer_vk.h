@@ -12,11 +12,13 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -152,13 +154,17 @@ private:
         shader::TranslateResult info; // (hlsl cleared)
         std::vector<dxbc::SpirvBinding> bindings;
         u64 hash = 0;
-        // compute: its pipeline
+        bool compiled = true; // (a compute base program is compiled at its first dispatch: most run as a variant)
+        // compute: its pipeline, built by a worker thread (kBuilding until it is there)
         VkPipeline pipeline = VK_NULL_HANDLE;
         VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+        std::atomic<int> pipe_state{kNone};
     };
+    enum : int { kNone, kBuilding, kReady, kFailed };
     struct Pipeline {
         VkPipeline pipeline = VK_NULL_HANDLE;
         VkPipelineLayout layout = VK_NULL_HANDLE;
+        std::atomic<int> state{kBuilding};
     };
     struct Frame {
         VkCommandPool pool = VK_NULL_HANDLE;
@@ -220,7 +226,7 @@ private:
     // ---- shaders
     Shader* LoadShader(shader::Stage stage, u64 addr, const DrawState& m);
     // The variant of `base` for these vertex attribute kinds and integer texture slots (`base` itself for none).
-    Shader* GetVariant(Shader* base, u64 attr_kinds, u32 tex_uint, u32 tex_sint);
+    Shader* GetVariant(Shader* base, u64 attr_kinds, u32 tex_uint, u32 tex_sint, u32 gmem_windows = 0);
     Shader* BuildShader(shader::Stage stage, const u8* code, size_t size, const shader::TranslateOptions* opt);
     bool Compile(Shader& s, std::string hlsl);
     bool GeometryEmits(u64 addr);
@@ -396,7 +402,26 @@ private:
     // before comes back in well under a millisecond instead of tens or hundreds.
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
     fs::path pipeline_cache_path_;
-    u64 pipelines_built_ = 0, pipelines_saved_ = 0;
+    std::atomic<u64> pipelines_built_{0};
+    u64 pipelines_saved_ = 0;
+    // Pipelines are built by worker threads: a driver's compiler takes from milliseconds to tens of seconds (the big
+    // compute kernels on a phone), and the GPU thread must not stand still that long. A draw or dispatch whose
+    // pipeline is not there yet waits a little (a frame's budget, for what the disk cache answers at once) and is
+    // then left out until it is. MUA3_VK_SYNC_BUILD=1: built in place, as before.
+    std::vector<std::thread> builders_;
+    std::deque<std::function<void()>> build_jobs_;
+    std::mutex build_mutex_;
+    std::condition_variable build_cv_, built_cv_;
+    bool build_quit_ = false, build_sync_ = false;
+    s64 build_wait_ns_ = 0;
+    u64 waiting_draws_ = 0, waiting_dispatches_ = 0;
+    void StartBuilders();
+    void QueueBuild(std::function<void()> job);
+    // True once `state` is kReady; waits for it within this frame's budget.
+    bool AwaitBuild(const std::atomic<int>& state);
+    void EnsureCompiled(Shader& s);
+    void QueueComputePipeline(Shader& s);
+    bool narrow_gmem_ = false; // compute kernels cut down to the memory windows a dispatch binds
     void LoadPipelineCache();
     void SavePipelineCache();
     struct Watched {
