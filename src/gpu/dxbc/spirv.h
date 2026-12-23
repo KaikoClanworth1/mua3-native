@@ -23,7 +23,8 @@ struct SpirvBinding {
 };
 
 // Compiles `source` (entry point `main`) for `stage`. On failure returns false and sets `err`.
+// `float64`: the GPU has 64-bit floats (shaderFloat64); without them the few programs with double arithmetic fail.
 bool CompileHlslToSpirv(const std::string& source, Stage stage, std::vector<u32>& out, std::string& err,
-                        std::vector<SpirvBinding>* bindings = nullptr);
+                        std::vector<SpirvBinding>* bindings = nullptr, bool float64 = true);
 
 } // namespace gpu::dxbc

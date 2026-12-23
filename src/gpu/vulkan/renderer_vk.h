@@ -1,11 +1,17 @@
 // The Vulkan renderer (PC and Android): gpu::Renderer over Vulkan 1.3, mirroring what gpu/d3d11/renderer_d3d11.cpp
 // does for the game's draws.
 //
-// Everything here runs on the GPU thread, the swapchain included. One command buffer pair per frame: texture and
-// buffer uploads go into the first, draws into the second, both submitted at Present.
+// Everything here runs on the GPU thread, the swapchain included. Commands are recorded into a pair of command
+// buffers (texture uploads into the first, everything else in order into the second) and submitted at Present, or
+// earlier when the host has to read something the GPU computed (SubmitAndWait).
+//
+// Files: renderer_vk.cpp (device helpers, targets, shaders, draws, present), textures_vk.cpp (textures, texel buffers,
+// samplers), compute_vk.cpp (compute dispatches, the guest memory they write kept on the GPU, the culling pass).
 #pragma once
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -14,6 +20,7 @@
 #include <vulkan/vulkan.h>
 
 #include "gpu/dxbc/spirv.h"
+#include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/renderer.h"
 #include "gpu/shader/translator.h"
@@ -29,10 +36,16 @@ public:
     void ClearColor(u32 rt, const float color[4]) override;
     void ClearDepthStencil(bool depth, bool stencil, float depth_value, u8 stencil_value) override;
     void Draw() override;
+    void Dispatch(const ComputeLaunch& l) override;
     void Present(const PresentInfo& p) override;
     void InvalidateRegion(u64 gpu_va, u64 size) override;
     u64 CodeGeneration() const override { return code_generation_; }
     void CheckShaderCode() override;
+    void SyncRegion(u64 gpu_va, u64 size) override { SyncGuest(gpu_va, size); }
+    u32 CullListCount(u64 index_addr) override {
+        auto it = cull_lists_.find(index_addr);
+        return it == cull_lists_.end() ? 0 : it->second.count;
+    }
 
     // ---- test and debug aids (any thread)
     // The next presented frame, at the game's own size, as a .bmp (mua3_cmd "shot").
@@ -50,6 +63,7 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
         u8* map = nullptr;
         u64 size = 0, used = 0;
+        bool readback = false;
     };
     struct Image {
         VkImage image = VK_NULL_HANDLE;
@@ -67,6 +81,16 @@ private:
         u32 format = 0;
         bool depth = false;
         u64 last_use = 0;
+        u64 write_serial = 1; // bumped by every draw or clear that may write it
+        // What a draw samples while the surface is one of its own targets: a snapshot taken before the pass.
+        Image copy;
+        VkImageView copy_view = VK_NULL_HANDLE; // depth: the copy's depth aspect (else copy.view)
+        u64 copy_serial = 0, copy_pass = 0;
+        u32 copy_barrier = 0;
+        // A copy of the top-left region for textures that alias the target with a smaller size.
+        Image sub;
+        VkImageView sub_view = VK_NULL_HANDLE;
+        u64 sub_serial = 0;
     };
     struct Texture {
         Image img;
@@ -76,13 +100,26 @@ private:
         bool dirty = false, ok = false;
         u64 last_use = 0;
     };
+    struct TexelBuffer { // a typed buffer the shaders fetch from (the guest's buffer textures)
+        Buffer buf;
+        VkBufferView view = VK_NULL_HANDLE;
+        std::vector<std::pair<u64, u64>> ranges;
+        u64 gpu_va = 0, bytes = 0;
+        bool dirty = false, ok = false;
+        u64 last_use = 0;
+    };
     struct Shader {
         bool ok = false;
+        shader::Stage stage = shader::Stage::Vertex;
+        u32 tex_uint = 0, tex_sint = 0; // texture slots declared with integer types (a variant)
         VkShaderModule module = VK_NULL_HANDLE;
         VkDescriptorSetLayout layout = VK_NULL_HANDLE;
         shader::TranslateResult info; // (hlsl cleared)
         std::vector<dxbc::SpirvBinding> bindings;
         u64 hash = 0;
+        // compute: its pipeline
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
     };
     struct Pipeline {
         VkPipeline pipeline = VK_NULL_HANDLE;
@@ -90,53 +127,247 @@ private:
     };
     struct Frame {
         VkCommandPool pool = VK_NULL_HANDLE;
+        std::vector<VkCommandBuffer> cmds; // reused every time the frame comes round
+        u32 cmds_used = 0;
         VkCommandBuffer upload = VK_NULL_HANDLE, draw = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         VkSemaphore acquired = VK_NULL_HANDLE, rendered = VK_NULL_HANDLE;
-        VkDescriptorPool descriptors = VK_NULL_HANDLE;
+        std::vector<VkDescriptorPool> pools; // descriptor sets of the frame: more pools as a frame needs them
+        u32 pool_index = 0;
         Buffer uniform, vertex, staging;
         std::vector<Buffer> big_staging;   // uploads too large for the ring: freed when the frame comes round again
         std::vector<Image> retired_images; // replaced surfaces and textures, likewise
         std::vector<VkImageView> retired_views;
         std::vector<Buffer> retired_buffers;
+        std::vector<VkBufferView> retired_buffer_views;
+        u64 batch = 0; // the batch its last submit carried (see batch_)
         bool begun = false;
     };
 
     // ---- device helpers
     u32 MemoryType(u32 type_bits, VkMemoryPropertyFlags flags) const;
-    Buffer MakeBuffer(u64 size, VkBufferUsageFlags usage, bool host_visible);
+    Buffer MakeBuffer(u64 size, VkBufferUsageFlags usage, bool host_visible, bool readback = false);
+    void SyncForRead(const Buffer& b);
     void DestroyBuffer(Buffer& b);
     bool MakeImage(Image& img, VkImageType type, VkFormat format, u32 w, u32 h, u32 d, u32 layers, u32 levels,
                    VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageViewType view_type, VkImageAspectFlags aspect);
     VkImageView MakeView(const Image& img, VkImageViewType type, VkImageAspectFlags aspect);
     void Retire(Image& img);
+    void Retire(Buffer& b);
     void Transition(VkCommandBuffer cmd, Image& img, VkImageLayout to);
+    // After commands that wrote buffers (a copy, a compute kernel): what comes next in the batch sees the result.
+    void BufferBarrier(VkCommandBuffer cmd);
+    bool FormatHas(VkFormat f, VkFormatFeatureFlags image, VkFormatFeatureFlags buffer = 0) const;
 
     // ---- frame
     Frame& Cur() { return frames_[frame_index_]; }
     void BeginFrame();
+    void BeginCommands(Frame& f);
     void EndPass();
+    // Submits what was recorded so far and waits until the GPU has run it; recording goes on in the same frame.
+    void SubmitAndWait();
+    bool BatchDone(u64 batch);
+    void WaitBatch(u64 batch);
     bool Alloc(Buffer& ring, u64 size, u64 align, u64& offset);
     // `size` bytes of staging memory for an upload in this frame: the buffer and the offset in it.
     u8* Stage(u64 size, VkBuffer& buffer, u64& offset);
 
-    // ---- resources
+    // ---- targets
     Surface* GetSurface(u64 gpu_va, u32 width, u32 height, u32 format, u32 tile, bool depth);
     Surface* FindSurfaceByGpu(u64 gpu_va);
+    void DropSurfaceImages(Surface& s);
+    // The view a draw samples for a texture that is the render target `s`, `w` x `h` as the texture sees it. May copy
+    // (ends the pass). `in_place`: set when it is the draw's own depth target, to be bound read-only for this draw.
+    VkImageView SurfaceView(Surface& s, u32 w, u32 h, bool& in_place);
+    bool IsTarget(const Surface* s) const;
+
+    // ---- shaders
     Shader* LoadShader(shader::Stage stage, u64 addr, const DrawState& m);
-    Shader* BuildShader(shader::Stage stage, const u8* code, size_t size, const shader::TranslateOptions* opt, u64 variant,
-                        const DrawState& m);
+    // The variant of `base` for these vertex attribute kinds and integer texture slots (`base` itself for none).
+    Shader* GetVariant(Shader* base, u64 attr_kinds, u32 tex_uint, u32 tex_sint);
+    Shader* BuildShader(shader::Stage stage, const u8* code, size_t size, const shader::TranslateOptions* opt);
+    bool Compile(Shader& s, std::string hlsl);
     bool GeometryEmits(u64 addr);
+    size_t WatchCode(u64 gpu_va, size_t size);
+    void ForgetCode();
+    // This stage's texture handles and descriptors for the draw or dispatch, read once.
+    struct StageTextures {
+        u32 handle[32]{};
+        u32 tic[32][8]{};
+        bool have[32]{};
+    };
+    void ReadStageTextures(const Shader& s, const ConstBufferBinding* cb, u64 tic_base, StageTextures& out);
+    // Which of the shader's texture slots hold integer formats (its declarations have to match).
+    void IntegerTextures(const Shader& s, const StageTextures& st, u32& tex_uint, u32& tex_sint);
+
+    // ---- textures (textures_vk.cpp)
     Texture* GetTexture(const u32* tic, const shader::TextureUse& use);
     void DecodeTexture(Texture& t, const u32* tic, const shader::TextureUse& use);
+    TexelBuffer* GetTexelBuffer(const u32* tic);
+    VkBufferView DummyBufferView(int int_kind);
     VkSampler GetSampler(const u32* tsc, bool shadow);
-    VkImageView DummyView(shader::TexDim dim, bool array);
-    VkDescriptorSet BindStage(Shader& s, u32 cb_stage, const DrawState& m, const float viewport[4]);
+    // What an unbound texture reads: `int_kind` as the shader declares it (0 float, 1 uint, 2 sint).
+    VkImageView DummyView(shader::TexDim dim, bool array, int int_kind = 0);
+    void EvictIdle();
+    void MarkTexturesDirty(u64 gpu_va, u64 size);
+
+    // ---- one stage's resources
+    struct StageInput {
+        const ConstBufferBinding* cb = nullptr; // [18]
+        u64 tic_base = 0, tsc_base = 0;
+        const StageTextures* textures = nullptr;
+        // compute: the storage buffers behind uN
+        VkBuffer uav[shader::kGmemWindows]{};
+        u64 uav_size[shader::kGmemWindows]{};
+    };
+    struct StageResources {
+        std::vector<VkDescriptorImageInfo> images; // per binding (textures and samplers)
+        std::vector<VkBufferView> texel_views;     // per binding (typed buffers)
+    };
+    // Reads what the stage samples and makes it ready (uploads, copies, layouts). Before the pass: may end it.
+    void PrepareStage(Shader& s, const StageInput& in, u32* drv, StageResources& res, bool& depth_in_place);
+    VkDescriptorSet BindStage(Shader& s, const StageInput& in, const u32* drv, StageResources& res);
+    VkDescriptorSet AllocSet(VkDescriptorSetLayout layout);
     Pipeline* GetPipeline(Shader* vs, Shader* ps, const DrawState& m, VkPrimitiveTopology topology, bool restart, u64 vertex_key,
                           const std::vector<VkVertexInputBindingDescription>& vb,
                           const std::vector<VkVertexInputAttributeDescription>& va, u32 color_count, const VkFormat* color_formats,
                           VkFormat depth_format);
-    void ForgetCode();
+
+    // ---- compute and the guest memory it writes (compute_vk.cpp)
+    // Guest memory compute kernels write (NVN storage buffers, image storage): buffers that stay on the GPU, so chained
+    // kernels, texel-buffer reads and draws use results without a round trip through guest memory. Results are copied
+    // back once a frame; CPU writes (dirty channel 1) re-upload the touched pages.
+    struct GpuBuf {
+        u64 addr = 0;
+        u32 size = 0, capacity = 0;
+        Buffer buf;
+        std::vector<u8> snapshot; // guest contents as of the last sync, to write back only what kernels changed
+        struct CpuRange {
+            u32 off;
+            u64 cpu, size;
+        };
+        std::vector<CpuRange> cpu_ranges;
+        std::vector<std::pair<u32, u32>> cpu_pages; // (offset, size) runs the CPU wrote while results were in flight
+        u32 in_flight = 0;            // queued copy-backs not yet applied to guest memory
+        bool gpu_dirty = false;       // kernels wrote it since the last copy-back was queued
+        u32 serial = 0;               // bumped by every upload from guest memory
+        std::vector<u32> page_serial; // per 4 KiB page: serial of its last upload
+        bool stale = false;           // an overlapping buffer was written: re-upload everything
+        bool retired = false;         // lies inside a larger buffer that now serves its windows
+        bool gpu_written = false;
+        std::unordered_map<u64, VkBufferView> views; // typed views for texel buffers
+        u64 last_use = 0;
+    };
+    struct Readback {
+        GpuBuf* b;
+        Buffer staging;
+        u32 size, serial;
+        u64 batch; // landed once this batch has run
+    };
+    GpuBuf* ComputeBuffer(u64 addr, u32 size);
+    // The resident buffer holding [addr, addr + size), up to date with CPU writes, for drawing from directly.
+    GpuBuf* ResidentBuffer(u64 addr, u64 size);
+    VkBufferView ComputeBufferView(u64 gpu_va, u64 size, VkFormat format, u32 bpb);
+    bool MakeGpuBuf(GpuBuf& b, u32 capacity);
+    void FreeGpuBuf(GpuBuf& b);
+    void Reupload(GpuBuf& b, bool all, u32 from = 0);
+    void UploadRange(GpuBuf& b, u32 off, u32 n, const u8* data);
+    void FlushGpuBuf(GpuBuf& b);
+    void QueueReadback(GpuBuf& b);
+    void ApplyReadback(GpuBuf& b, const u8* now, u32 size, u32 serial);
+    void PollReadbacks(bool wait, const GpuBuf* until = nullptr);
+    // Before reading guest memory on the host: lands compute results overlapping the range.
+    void SyncGuest(u64 gpu_va, u64 size);
+    void EmulateCullingGs();
+    void EvictCullLists();
+    // Non-indexed quads with indirect arguments (particles): a one-thread compute pass turns the arguments into those
+    // of an indexed draw over a fixed quad -> triangle index list.
+    bool PrepareQuadIndirect(GpuBuf& args, u32 off);
+
+    VkDisplay& display_;
+    VkDevice dev_ = VK_NULL_HANDLE;
+    VkPhysicalDeviceMemoryProperties mem_props_{};
+    VkPhysicalDeviceLimits limits_{};
+    std::array<Frame, 2> frames_;
+    u32 frame_index_ = 0;
+    u64 frame_counter_ = 0;
+    // Batches of commands, numbered in submission order: batch_ is the one being recorded, everything up to
+    // completed_batch_ has run on the GPU.
+    u64 batch_ = 1, completed_batch_ = 0;
+    VkFence flush_fence_ = VK_NULL_HANDLE;
+    u64 flushes_ = 0; // SubmitAndWait calls (a cost: logged)
+
+    // the render pass in progress (dynamic rendering)
+    bool in_pass_ = false;
+    std::array<Surface*, 8> pass_color_{};
+    Surface* pass_depth_ = nullptr;
+    bool pass_depth_ro_ = false;
+    u32 pass_count_ = 0;
+    u64 pass_serial_ = 1; // bumped whenever a pass begins
+    // the targets of the draw being prepared (SurfaceView asks), and the count of target sets seen (a new one is
+    // a new pass as the game sees it, whatever the host's own passes do)
+    std::array<Surface*, 9> draw_targets_{};
+    u64 target_pass_ = 1;
+    u64 surface_writes_ = 1;
+
+    std::unordered_map<u64, std::unique_ptr<Surface>> surfaces_;
+    std::unordered_map<u64, std::unique_ptr<Texture>> textures_;
+    std::unordered_map<u64, std::unique_ptr<TexelBuffer>> texel_buffers_;
+    std::unordered_map<u64, VkSampler> samplers_;
+    std::unordered_map<u64, std::unique_ptr<Shader>> shaders_;      // by code hash (and variant)
+    std::unordered_map<u64, std::string> shader_hlsl_;              // base shaders' text, for their variants
+    std::unordered_map<u64, Shader*> shader_by_addr_;               // by address and stage
+    std::unordered_map<u64, Shader*> compute_by_key_;
+    std::unordered_map<u64, bool> geometry_emits_;
+    std::unordered_map<u64, Pipeline> pipelines_;
+    struct Watched {
+        u64 cpu = 0, size = 0, hash = 0;
+    };
+    std::unordered_map<u64, Watched> watched_; // by gpu address: shader code the address caches depend on
+    u64 code_generation_ = 1;
+
+    std::vector<std::unique_ptr<GpuBuf>> gbufs_;
+    std::deque<Readback> readbacks_;
+    std::vector<Buffer> staging_pool_;
+    bool gpu_dirty_any_ = false;
+    u64 dispatches_ = 0, readback_waits_ = 0;
+    struct CullList {
+        u32 count; // indices in the list
+        u32 frame; // frame_counter_ when it was last written
+    };
+    std::unordered_map<u64, CullList> cull_lists_;
+    struct CullSource {
+        u64 addr;       // the culling draw's own indices (the list is those, as u32)
+        u32 index_size; // bytes per source index
+        u32 count;
+    };
+    std::unordered_map<u64, CullSource> cull_src_; // culling list start -> where its indices really are
+    std::unique_ptr<Shader> quad_args_cs_;
+    Buffer quad_args_buf_, quad_index_buf_;
+    bool quad_failed_ = false;
+
+    Buffer zero_buffer_, default_attrib_;
+    Buffer scratch_buffer_; // what a kernel's unbound memory windows write into
+    std::unordered_map<int, VkBufferView> dummy_buffer_views_; // by sampled kind (float, uint, sint)
+    Image dummy_1d_[3], dummy_2d_[3], dummy_3d_[3], dummy_cube_[3]; // by int kind
+    std::unordered_map<u32, VkImageView> dummy_views_;
+    VkSampler dummy_sampler_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout empty_layout_ = VK_NULL_HANDLE;
+    std::unordered_map<std::string, int> logged_;
+    bool Once(const std::string& what) { return logged_[what]++ == 0; }
+    u64 skipped_draws_ = 0, drawn_ = 0;
+    // Where the GPU thread's time goes, per 600 frames (the periodic log line): nanoseconds in Draw, Dispatch, Present,
+    // waiting for the GPU, applying copy-backs; bytes copied back and uploaded to resident buffers.
+    struct Prof {
+        u64 draw = 0, dispatch = 0, present = 0, wait = 0, apply = 0, readback_bytes = 0, upload_bytes = 0;
+    } prof_;
+    struct ProfScope {
+        u64& acc;
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        explicit ProfScope(u64& a) : acc(a) {}
+        ~ProfScope() { acc += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()); }
+    };
+
     // Copies a target's texels out at the end of this frame's commands; written to `path` once the frame has run.
     void QueueDump(Surface& s, const fs::path& path);
     void WriteDumps();
@@ -150,43 +381,43 @@ private:
     std::vector<Dump> dumps_;
     std::mutex shot_mutex_;
     fs::path shot_path_;
-
-    VkDisplay& display_;
-    VkDevice dev_ = VK_NULL_HANDLE;
-    VkPhysicalDeviceMemoryProperties mem_props_{};
-    VkPhysicalDeviceLimits limits_{};
-    std::array<Frame, 2> frames_;
-    u32 frame_index_ = 0;
-    u64 frame_counter_ = 0;
-
-    // the render pass in progress (dynamic rendering)
-    bool in_pass_ = false;
-    std::array<Surface*, 8> pass_color_{};
-    Surface* pass_depth_ = nullptr;
-    u32 pass_count_ = 0;
-
-    std::unordered_map<u64, std::unique_ptr<Surface>> surfaces_;
-    std::unordered_map<u64, std::unique_ptr<Texture>> textures_;
-    std::unordered_map<u64, VkSampler> samplers_;
-    std::unordered_map<u64, std::unique_ptr<Shader>> shaders_;      // by code hash (and variant)
-    std::unordered_map<u64, Shader*> shader_by_addr_;               // by address, stage and variant
-    std::unordered_map<u64, bool> geometry_emits_;
-    std::unordered_map<u64, Pipeline> pipelines_;
-    struct Watched {
-        u64 cpu = 0, size = 0, hash = 0;
-    };
-    std::unordered_map<u64, Watched> watched_; // by gpu address: shader code the address caches depend on
-    u64 code_generation_ = 1;
-
-    Buffer zero_buffer_, default_attrib_;
-    VkBufferView dummy_buffer_view_ = VK_NULL_HANDLE;
-    Image dummy_2d_, dummy_3d_, dummy_cube_;
-    std::unordered_map<u32, VkImageView> dummy_views_;
-    VkSampler dummy_sampler_ = VK_NULL_HANDLE;
-    VkDescriptorSetLayout empty_layout_ = VK_NULL_HANDLE;
-    std::unordered_map<std::string, int> logged_;
-    bool Once(const std::string& what) { return logged_[what]++ == 0; }
-    u64 skipped_draws_ = 0, drawn_ = 0;
 };
+
+// Shared by the renderer's files.
+namespace vk {
+VkFormat ToVk(DXGI_FORMAT f);
+VkFormat AstcFormat(u32 bw, u32 bh, bool srgb);
+// 0: float or normalised, 1: unsigned integers, 2: signed integers.
+int IntKind(VkFormat f);
+VkCompareOp CompareOp(u32 f);
+VkStencilOp StencilOp(u32 o);
+VkBlendFactor BlendFactor(u32 f, bool alpha);
+VkBlendOp BlendOp(u32 e);
+// Vertex attribute register -> format. `kind`: 0 float input, 1 uint, 2 sint (the shader's input type has to match),
+// 3 / 4 the same "scaled" (converted to float in the shader), 5 = 10:10:10:2 signed normalised (unpacked in the shader).
+VkFormat AttribFormat(u32 f, u32& kind);
+// Texture image control (the guest's texture descriptor: 8 words).
+struct Tic {
+    const u32* w;
+    u32 Format() const { return w[0] & 0x7F; }
+    u32 RType() const { return (w[0] >> 7) & 7; }
+    u32 Swizzle() const { return (w[0] >> 19) & 0xFFF; }
+    u64 Address() const { return (u64(w[2] & 0xFFFF) << 32) | w[1]; }
+    u32 HeaderVersion() const { return (w[2] >> 21) & 7; }
+    u32 BlockHeight() const { return (w[3] >> 3) & 7; }
+    u32 BlockDepth() const { return (w[3] >> 6) & 7; }
+    u32 MaxMip() const { return (w[3] >> 28) & 0xF; }
+    u32 Pitch() const { return (w[3] & 0xFFFF) << 5; }
+    bool IsBuffer() const { return HeaderVersion() == 0; }
+    u32 Width() const { return (IsBuffer() ? ((w[3] & 0xFFFF) << 16) | (w[4] & 0xFFFF) : w[4] & 0xFFFF) + 1; }
+    bool Srgb() const { return (w[4] >> 22) & 1; }
+    u32 Type() const { return (w[4] >> 23) & 0xF; }
+    u32 Height() const { return (w[5] & 0xFFFF) + 1; }
+    u32 Depth() const { return ((w[5] >> 16) & 0x3FFF) + 1; }
+};
+constexpr u32 kDriverCb = 13;
+constexpr u32 kDriverBytes = 1568; // the translator's "Driver" cbuffer (shader/translator.cpp), in u32 words:
+constexpr u32 kDrvAttrib = 4, kDrvSwizzle = 196, kDrvMisc = 324, kDrvGmem = 328, kDrvImage = 360;
+} // namespace vk
 
 } // namespace gpu

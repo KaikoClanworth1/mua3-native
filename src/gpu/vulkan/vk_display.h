@@ -63,6 +63,8 @@ public:
     // The GPU shares the system's memory (phones, integrated graphics).
     bool UnifiedMemory() const { return props_.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU; }
     bool Validating() const { return validating_; }
+    // Samplers may name any border colour (VK_EXT_custom_border_color, without a format).
+    bool CustomBorderColors() const { return custom_border_; }
 
 private:
     bool PickGpu(std::string& error);
@@ -89,6 +91,7 @@ private:
     std::vector<std::string> extensions_; // the ones enabled on the device
     std::atomic<bool> foreground_{true}, resized_{false}, vsync_{true};
     bool validating_ = false;
+    bool custom_border_ = false;
     u64 swapchain_failures_ = 0;
 };
 

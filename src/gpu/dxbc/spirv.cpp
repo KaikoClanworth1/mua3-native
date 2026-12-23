@@ -70,7 +70,7 @@ struct V { // a value: an id of type t; literals also carry their bits (constant
 
 class SpirvGen {
 public:
-    SpirvGen(Parser& p, Stage stage) : p_(p), stage_(stage) {}
+    SpirvGen(Parser& p, Stage stage, bool float64) : p_(p), stage_(stage), float64_(float64) {}
     std::vector<SpirvBinding> bindings; // filled by Run
 
     std::vector<u32> Run() {
@@ -159,6 +159,8 @@ private:
 
     Parser& p_;
     Stage stage_;
+    bool float64_ = true; // the GPU has 64-bit floats (the few programs with double arithmetic need them)
+    static bool IsF(B b) { return b == B::Float || b == B::Double; }
     u32 next_id_ = 1;
     u32 glsl_ = 0, main_id_ = 0;
     std::vector<u32> decor_, types_, funcs_, body_, locals_;
@@ -253,6 +255,11 @@ private:
         case B::Int: return Type(spv::OpTypeInt, {32, 1});
         case B::Uint: return Type(spv::OpTypeInt, {32, 0});
         case B::Float: return Type(spv::OpTypeFloat, {32});
+        case B::Double:
+            if (!float64_)
+                Fail("double arithmetic on a GPU without 64-bit floats");
+            caps_.insert(10); // Float64
+            return Type(spv::OpTypeFloat, {64});
         default: Fail("void value");
         }
     }
@@ -280,6 +287,11 @@ private:
         if (b == B::Bool) {
             v.bits = bits ? ~0u : 0u;
             v.id = Type(bits ? spv::OpConstantTrue : spv::OpConstantFalse, {Scalar(B::Bool)});
+        } else if (b == B::Double) { // (only zero: other double values come from conversions at run time)
+            if (bits)
+                Fail("double constant");
+            v.konst = false;
+            v.id = Type(spv::OpConstant, {Scalar(b), 0, 0});
         } else {
             v.id = Type(spv::OpConstant, {Scalar(b), bits});
         }
@@ -375,6 +387,18 @@ private:
             return v;
         const Ty t{to.b, to.n};
         const B from = v.t.b;
+        if (to.b == B::Double || from == B::Double) { // doubles: always at run time
+            if (IsF(to.b) && IsF(from))
+                return Op(115 /* OpFConvert */, t, {v.id});
+            if (to.b == B::Double) {
+                if (from == B::Bool)
+                    return Convert(Convert(v, {B::Float, v.t.n}), t);
+                return Op(from == B::Int ? spv::OpConvertSToF : spv::OpConvertUToF, t, {v.id});
+            }
+            if (to.b == B::Bool)
+                return Op(spv::OpFUnordNotEqual, t, {v.id, Zero(v.t).id});
+            return Op(to.b == B::Int ? spv::OpConvertFToS : spv::OpConvertFToU, t, {v.id});
+        }
         if (v.konst && to.n == 1) { // literals convert at compile time
             const u32 x = v.bits;
             float f;
@@ -423,6 +447,8 @@ private:
         return Op(spv::OpBitcast, {to, v.t.n}, {v.id});
     }
     static B Promote(B a, B b) {
+        if (a == B::Double || b == B::Double)
+            return B::Double;
         if (a == B::Float || b == B::Float)
             return B::Float;
         if (a == B::Uint || b == B::Uint)
@@ -712,7 +738,7 @@ private:
         const bool cmp = op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=";
         if (op == "<<" || op == ">>") {
             const B tb = a.t.b == B::Bool ? B::Int : a.t.b;
-            if (tb == B::Float)
+            if (IsF(tb))
                 Fail("shift of a float");
             a = Convert(a, {tb, n});
             b = Convert(b, {B::Uint, n});
@@ -726,7 +752,7 @@ private:
         }
         if (op == "&" || op == "|" || op == "^") {
             const B tb = (a.t.b == B::Bool && b.t.b == B::Bool) ? B::Bool : Promote(a.t.b, b.t.b);
-            if (tb == B::Float)
+            if (IsF(tb))
                 Fail("bitwise op on float");
             a = Convert(a, {tb, n});
             b = Convert(b, {tb, n});
@@ -738,7 +764,7 @@ private:
         a = Convert(a, {tb, n});
         b = Convert(b, {tb, n});
         const Ty rt{cmp ? B::Bool : tb, n};
-        if (tb == B::Float) {
+        if (IsF(tb)) {
             if (op == "+") return Arith(spv::OpFAdd, rt, a.id, b.id);
             if (op == "-") return Arith(spv::OpFSub, rt, a.id, b.id);
             if (op == "*") return Arith(spv::OpFMul, rt, a.id, b.id);
@@ -790,7 +816,7 @@ private:
             if (e->op == "-") {
                 if (v.konst && v.t.n == 1 && v.t.b != B::Bool)
                     return Const(v.t.b, v.t.b == B::Float ? v.bits ^ 0x80000000u : u32(-s32(v.bits)));
-                if (v.t.b == B::Float)
+                if (IsF(v.t.b))
                     return Op(spv::OpFNegate, v.t, {v.id});
                 v = Convert(v, {v.t.b == B::Bool ? B::Int : v.t.b, v.t.n});
                 return Op(spv::OpSNegate, v.t, {v.id});
@@ -800,7 +826,7 @@ private:
                 return Op(spv::OpLogicalNot, v.t, {v.id});
             }
             if (e->op == "~") {
-                if (v.t.b == B::Float)
+                if (IsF(v.t.b))
                     Fail("~ on a float");
                 if (v.t.b == B::Bool)
                     return Op(spv::OpLogicalNot, v.t, {v.id});
@@ -909,6 +935,29 @@ private:
             PutV(body_, spv::OpCompositeConstruct, o);
             return r;
         }
+        if (n == "asdouble") { // asdouble(low word, high word)
+            V lo = Convert(Bits(Arg(e, 0), B::Uint), {B::Uint, 1}), hi = Convert(Bits(Arg(e, 1), B::Uint), {B::Uint, 1});
+            V both = Op(spv::OpCompositeConstruct, {B::Uint, 2}, {lo.id, hi.id});
+            return Op(spv::OpBitcast, {B::Double, 1}, {both.id});
+        }
+        if (n == "asuint" && e->a.size() == 3) { // asuint(double, out low word, out high word)
+            V d = Convert(Arg(e, 0), {B::Double, 1});
+            LValue lo = EvalLValue(e->a[1].get()), hi = EvalLValue(e->a[2].get());
+            V both = Op(spv::OpBitcast, {B::Uint, 2}, {d.id});
+            V l = Op(spv::OpCompositeExtract, {B::Uint, 1}, {both.id, 0}), h = Op(spv::OpCompositeExtract, {B::Uint, 1}, {both.id, 1});
+            WriteLValue(lo, Convert(Bits(l, lo.t.b == B::Bool ? B::Uint : lo.t.b), lo.t));
+            WriteLValue(hi, Convert(Bits(h, hi.t.b == B::Bool ? B::Uint : hi.t.b), hi.t));
+            return Void();
+        }
+        if (n == "fma") { // (fused, as Direct3D's: one rounding)
+            V a = Arg(e, 0), b = Arg(e, 1), c = Arg(e, 2);
+            B tb = Promote(Promote(a.t.b, b.t.b), c.t.b);
+            if (!IsF(tb))
+                tb = B::Float;
+            const Ty t{tb, std::max({a.t.n, b.t.n, c.t.n})};
+            a = Convert(a, t), b = Convert(b, t), c = Convert(c, t);
+            return Ext(50 /* Fma */, t, {a.id, b.id, c.id});
+        }
         if (n == "asfloat" || n == "asuint" || n == "asint")
             return Bits(Arg(e, 0), n == "asfloat" ? B::Float : n == "asuint" ? B::Uint : B::Int);
         auto f1 = [&](u32 inst) {
@@ -940,7 +989,7 @@ private:
         }
         if (n == "abs") {
             V v = Arg(e, 0);
-            if (v.t.b == B::Float)
+            if (IsF(v.t.b))
                 return Ext(spv::FAbs, v.t, {v.id});
             if (v.t.b == B::Uint)
                 return v;
@@ -1037,7 +1086,7 @@ private:
         return CallUser(e, fit->second);
     }
     V MinMax(bool min, Ty t, V a, V b) {
-        const u32 inst = t.b == B::Float ? (min ? spv::NMin : spv::NMax)
+        const u32 inst = IsF(t.b) ? (min ? spv::NMin : spv::NMax)
                        : t.b == B::Int ? (min ? spv::SMin : spv::SMax) : (min ? spv::UMin : spv::UMax);
         return Ext(inst, t, {a.id, b.id});
     }
@@ -1588,11 +1637,11 @@ private:
 } // namespace
 
 bool CompileHlslToSpirv(const std::string& source, Stage stage, std::vector<u32>& out, std::string& err,
-                        std::vector<SpirvBinding>* bindings) {
+                        std::vector<SpirvBinding>* bindings, bool float64) {
     try {
         Parser p(Lex(source));
         p.ParseProgram();
-        SpirvGen g(p, stage);
+        SpirvGen g(p, stage, float64);
         out = g.Run();
         if (bindings)
             *bindings = std::move(g.bindings);

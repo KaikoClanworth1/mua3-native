@@ -1,0 +1,467 @@
+// The Vulkan renderer's textures: decoded from guest memory (block-linear, compressed, ASTC where the GPU lacks it),
+// texel buffers, samplers, what unbound slots read, and the eviction of what is no longer used.
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include "core/memory.h"
+#include "gpu/shader/harvest.h"
+#include "gpu/vulkan/renderer_vk.h"
+
+namespace gpu {
+
+using namespace vk;
+
+// ================================================================ what unbound slots read
+VkImageView VulkanRenderer::DummyView(shader::TexDim dim, bool array, int int_kind) {
+    const u32 key = (u32(dim) * 2 + (array ? 1 : 0)) * 3 + u32(int_kind);
+    if (auto it = dummy_views_.find(key); it != dummy_views_.end())
+        return it->second;
+    BeginFrame();
+    const VkFormat format = int_kind == 1 ? VK_FORMAT_R8G8B8A8_UINT : int_kind == 2 ? VK_FORMAT_R8G8B8A8_SINT : VK_FORMAT_R8G8B8A8_UNORM;
+    auto make = [&](Image& img, VkImageType type, u32 layers, VkImageCreateFlags flags, VkImageViewType vt) {
+        if (img.image)
+            return;
+        MakeImage(img, type, format, 1, 1, 1, layers, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, flags, vt,
+                  VK_IMAGE_ASPECT_COLOR_BIT);
+        VkCommandBuffer up = Cur().upload;
+        Transition(up, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkClearColorValue grey{{0.5f, 0.5f, 0.5f, 1.0f}};
+        if (int_kind)
+            grey = VkClearColorValue{}; // (integer textures: zeros)
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+        vkCmdClearColorImage(up, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &grey, 1, &range);
+        Transition(up, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    };
+    VkImageView v = VK_NULL_HANDLE;
+    if (dim == shader::TexDim::Tex3D) {
+        make(dummy_3d_[int_kind], VK_IMAGE_TYPE_3D, 1, 0, VK_IMAGE_VIEW_TYPE_3D);
+        v = dummy_3d_[int_kind].view;
+    } else if (dim == shader::TexDim::Cube) {
+        make(dummy_cube_[int_kind], VK_IMAGE_TYPE_2D, 6, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, VK_IMAGE_VIEW_TYPE_CUBE);
+        v = array && display_.Features().imageCubeArray ? MakeView(dummy_cube_[int_kind], VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, VK_IMAGE_ASPECT_COLOR_BIT)
+                                                        : dummy_cube_[int_kind].view;
+    } else if (dim == shader::TexDim::Tex1D) {
+        make(dummy_1d_[int_kind], VK_IMAGE_TYPE_1D, 1, 0, VK_IMAGE_VIEW_TYPE_1D);
+        v = array ? MakeView(dummy_1d_[int_kind], VK_IMAGE_VIEW_TYPE_1D_ARRAY, VK_IMAGE_ASPECT_COLOR_BIT) : dummy_1d_[int_kind].view;
+    } else {
+        make(dummy_2d_[int_kind], VK_IMAGE_TYPE_2D, 1, 0, VK_IMAGE_VIEW_TYPE_2D);
+        v = array ? MakeView(dummy_2d_[int_kind], VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_ASPECT_COLOR_BIT) : dummy_2d_[int_kind].view;
+    }
+    dummy_views_[key] = v;
+    return v;
+}
+
+VkBufferView VulkanRenderer::DummyBufferView(int int_kind) {
+    if (auto it = dummy_buffer_views_.find(int_kind); it != dummy_buffer_views_.end())
+        return it->second;
+    VkBufferViewCreateInfo bvi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+    bvi.buffer = zero_buffer_.buffer;
+    bvi.format = int_kind == 1 ? VK_FORMAT_R32G32B32A32_UINT : int_kind == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT;
+    bvi.range = 4096;
+    VkBufferView v = VK_NULL_HANDLE;
+    vkCreateBufferView(dev_, &bvi, nullptr, &v);
+    dummy_buffer_views_[int_kind] = v;
+    return v;
+}
+
+// ================================================================ textures
+namespace {
+// Three-component texels (no such sampled format on most GPUs) widened to four: alpha 1.
+void WidenRgb32(const u8* src, u8* dst, size_t texels, bool is_float) {
+    const u32 one = is_float ? 0x3F800000u : 1u;
+    for (size_t i = 0; i < texels; i++) {
+        std::memcpy(dst + i * 16, src + i * 12, 12);
+        std::memcpy(dst + i * 16 + 12, &one, 4);
+    }
+}
+} // namespace
+
+void VulkanRenderer::DecodeTexture(Texture& t, const u32* words, const shader::TextureUse& use) {
+    const Tic tic{words};
+    t.ok = false;
+    t.dirty = false;
+    const u32 type = tic.Type();
+    const TexFormatInfo fi = TicFormat(tic.Format(), tic.RType(), tic.Srgb());
+    const bool srgb = fi.dxgi == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    VkFormat vf = fi.astc ? AstcFormat(fi.block_w, fi.block_h, srgb) : ToVk(fi.dxgi);
+    const u32 bpb = fi.bytes_per_block;
+    auto fail = [&](const char* why) {
+        if (Once(fmt::format("tex{}{:#x}{}", why, tic.Format(), type)))
+            LOG_WARN("Vulkan", "texture at {:#x} not shown ({}): format {:#x}, type {}, {}x{}x{}", tic.Address(), why, tic.Format(), type,
+                     tic.Width(), tic.Height(), tic.Depth());
+    };
+    // ASTC on a GPU without it (every desktop card): decoded to RGBA8 here. Three 32-bit components: widened to four.
+    const bool astc_cpu = fi.astc && !display_.Features().textureCompressionASTC_LDR;
+    const bool widen = bpb == 12;
+    if (astc_cpu)
+        vf = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    if (widen)
+        vf = fi.dxgi == DXGI_FORMAT_R32G32B32_UINT ? VK_FORMAT_R32G32B32A32_UINT : fi.dxgi == DXGI_FORMAT_R32G32B32_SINT ? VK_FORMAT_R32G32B32A32_SINT
+                                                                                                                       : VK_FORMAT_R32G32B32A32_SFLOAT;
+    if (vf == VK_FORMAT_UNDEFINED)
+        return fail("format not handled");
+    if (fi.block_w == 4 && !fi.astc && !display_.Features().textureCompressionBC)
+        return fail("compressed format the GPU lacks");
+    const bool one_d = type == 0 || type == 4 || type == 6;
+    const u32 width = tic.Width(), height = one_d ? 1 : tic.Height();
+    u32 depth = 1, layers = 1;
+    if (type == 2)
+        depth = tic.Depth();
+    else if (type == 4 || type == 5)
+        layers = tic.Depth();
+    else if (type == 3)
+        layers = 6;
+    else if (type == 8)
+        layers = tic.Depth() * 6;
+    const u32 mips = type == 7 ? 1 : std::min<u32>(tic.MaxMip() + 1, 16);
+    const bool block_linear = tic.HeaderVersion() >= 3;
+    // The image and the view the shader's declaration needs (as the Direct3D renderer picks them).
+    VkImageType image_type = VK_IMAGE_TYPE_2D;
+    VkImageViewType vt = VK_IMAGE_VIEW_TYPE_2D;
+    VkImageCreateFlags flags = 0;
+    if (use.dim == shader::TexDim::Tex3D) {
+        if (type != 2)
+            return fail("used as a 3D texture");
+        image_type = VK_IMAGE_TYPE_3D, vt = VK_IMAGE_VIEW_TYPE_3D;
+    } else if (type == 2) {
+        return fail("a 3D texture used as another kind");
+    } else if (use.dim == shader::TexDim::Tex1D) {
+        if (height != 1)
+            return fail("used as a 1D texture");
+        image_type = VK_IMAGE_TYPE_1D, vt = use.array ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+    } else if (use.dim == shader::TexDim::Cube) {
+        if (layers % 6 != 0 || width != height)
+            return fail("used as a cube");
+        if (use.array && !display_.Features().imageCubeArray)
+            return fail("cube arrays, which the GPU lacks");
+        flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        vt = use.array ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE;
+    } else if (use.dim == shader::TexDim::Buffer) {
+        return fail("used as a buffer");
+    } else {
+        vt = use.array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    }
+    if (astc_cpu && (depth != 1 || one_d))
+        return fail("ASTC of this shape");
+    struct Level {
+        u32 w, h, d, bw, bh, bhl, bdl;
+        u64 offset, size;
+    };
+    std::vector<Level> levels;
+    u64 layer_size = 0;
+    auto pitch_of = [&](const Level& l) { return tic.IsBuffer() ? l.bw * bpb : tic.Pitch(); };
+    for (u32 mip = 0; mip < mips; mip++) {
+        Level l{};
+        l.w = std::max(1u, width >> mip), l.h = std::max(1u, height >> mip), l.d = std::max(1u, depth >> mip);
+        l.bw = (l.w + fi.block_w - 1) / fi.block_w, l.bh = (l.h + fi.block_h - 1) / fi.block_h;
+        l.bhl = tic.BlockHeight(), l.bdl = tic.BlockDepth();
+        while (l.bhl > 0 && (8u << (l.bhl - 1)) >= l.bh)
+            l.bhl--;
+        while (l.bdl > 0 && (1u << (l.bdl - 1)) >= l.d)
+            l.bdl--;
+        l.offset = layer_size;
+        l.size = block_linear ? BlockLinearSize(l.bw, l.bh, l.d, bpb, l.bhl, l.bdl) : u64(pitch_of(l)) * l.bh * l.d;
+        layer_size += l.size;
+        levels.push_back(l);
+    }
+    if (block_linear && layers > 1)
+        layer_size = common::AlignUp(layer_size, 512ull << (tic.BlockHeight() + tic.BlockDepth()));
+    const u64 total = layer_size * layers;
+    if (!total || total > (512ull << 20))
+        return fail("size");
+    // The guest memory behind it: watched for writes from now, then read.
+    t.gpu_va = tic.Address();
+    t.bytes = total;
+    t.ranges.clear();
+    for (u64 at = 0; at < total;) {
+        u64 run = 0;
+        const u64 cpu = G().As().TranslateRun(t.gpu_va + at, run);
+        if (!cpu || !run)
+            return fail("memory not mapped");
+        run = std::min(run, total - at);
+        t.ranges.emplace_back(cpu, run);
+        G().Mem().TrackWrites(cpu, run, 0);
+        at += run;
+    }
+    SyncGuest(t.gpu_va, total);
+    std::vector<u8> copy;
+    const u8* src = G().GpuPtr(t.gpu_va, total);
+    if (!src) {
+        copy.resize(total);
+        if (!G().ReadGpu(t.gpu_va, copy.data(), total))
+            return fail("memory not readable");
+        src = copy.data();
+    }
+    BeginFrame();
+    if (t.img.image)
+        Retire(t.img);
+    if (!MakeImage(t.img, image_type, vf, width, height, depth, layers, mips, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, flags, vt,
+                   VK_IMAGE_ASPECT_COLOR_BIT))
+        return fail("the driver refused the image");
+    t.view_type = vt;
+    VkCommandBuffer up = Cur().upload;
+    Transition(up, t.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    std::vector<VkBufferImageCopy> regions;
+    VkBuffer sb = VK_NULL_HANDLE;
+    // bytes of a level as the image takes them
+    auto out_size = [&](const Level& l) -> u64 {
+        if (astc_cpu)
+            return u64(l.w) * l.h * 4;
+        return u64(l.bw) * (widen ? 16 : bpb) * l.bh * l.d;
+    };
+    u64 linear_total = 0;
+    for (auto& l : levels)
+        linear_total += common::AlignUp(out_size(l), 16);
+    u64 so = 0;
+    u8* dst = Stage(linear_total * layers, sb, so);
+    static thread_local std::vector<u8> scratch;
+    u64 at = 0;
+    for (u32 layer = 0; layer < layers; layer++) {
+        for (u32 mip = 0; mip < mips; mip++) {
+            const Level& l = levels[mip];
+            const u8* s = src + u64(layer) * layer_size + l.offset;
+            const u32 row = l.bw * bpb;
+            const size_t lin_size = size_t(row) * l.bh * l.d;
+            const bool direct = !astc_cpu && !widen; // deswizzled straight into the staging memory
+            if (!direct && scratch.size() < lin_size)
+                scratch.resize(lin_size);
+            u8* lin = direct ? dst + at : scratch.data();
+            if (block_linear) {
+                Deswizzle(s, lin, l.bw, l.bh, l.d, bpb, l.bhl, l.bdl, row);
+            } else {
+                const u32 pitch = pitch_of(l);
+                for (u32 y = 0; y < l.bh * l.d; y++)
+                    std::memcpy(lin + u64(y) * row, s + u64(y) * pitch, std::min<u32>(row, pitch));
+            }
+            if (g_decoded_level_hook && bpb == 16 && !fi.astc && l.d == 1 && (type == 1 || type == 7))
+                g_decoded_level_hook(const_cast<u8*>(s), lin, l.bw, l.bh, block_linear, l.bhl, pitch_of(l));
+            if (astc_cpu)
+                DecodeAstc(lin, dst + at, l.w, l.h, fi.block_w, fi.block_h);
+            else if (widen)
+                WidenRgb32(lin, dst + at, size_t(l.bw) * l.bh * l.d, IntKind(vf) == 0);
+            VkBufferImageCopy r{};
+            r.bufferOffset = so + at;
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1};
+            r.imageExtent = {l.w, l.h, l.d};
+            regions.push_back(r);
+            at += common::AlignUp(out_size(l), 16);
+        }
+    }
+    vkCmdCopyBufferToImage(up, sb, t.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, u32(regions.size()), regions.data());
+    Transition(up, t.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    t.ok = true;
+}
+
+VulkanRenderer::Texture* VulkanRenderer::GetTexture(const u32* tic, const shader::TextureUse& use) {
+    const u64 key = Hash64(tic, 32) ^ (u64(use.dim) << 56) ^ (u64(use.array) << 60);
+    auto& slot = textures_[key];
+    if (!slot) {
+        slot = std::make_unique<Texture>();
+        DecodeTexture(*slot, tic, use);
+    } else {
+        for (auto& [cpu, n] : slot->ranges)
+            slot->dirty |= G().Mem().ConsumeDirty(cpu, n, 0);
+        if (slot->dirty)
+            DecodeTexture(*slot, tic, use);
+    }
+    slot->last_use = frame_counter_;
+    return slot.get();
+}
+
+// A buffer texture: the texels as a typed buffer. A rewritten one gets a new buffer (draws already recorded keep
+// reading the old one, which goes when its frame comes round again).
+VulkanRenderer::TexelBuffer* VulkanRenderer::GetTexelBuffer(const u32* words) {
+    const Tic tic{words};
+    const u64 key = Hash64(words, 32);
+    auto& slot = texel_buffers_[key];
+    if (!slot)
+        slot = std::make_unique<TexelBuffer>(), slot->dirty = true;
+    TexelBuffer& t = *slot;
+    t.last_use = frame_counter_;
+    for (auto& [cpu, n] : t.ranges)
+        t.dirty |= G().Mem().ConsumeDirty(cpu, n, 0);
+    if (!t.dirty)
+        return &t;
+    t.dirty = false;
+    const TexFormatInfo fi = TicFormat(tic.Format(), tic.RType(), tic.Srgb());
+    VkFormat vf = ToVk(fi.dxgi);
+    const u32 bpb = fi.bytes_per_block;
+    const bool widen = bpb == 12;
+    if (widen)
+        vf = fi.dxgi == DXGI_FORMAT_R32G32B32_UINT ? VK_FORMAT_R32G32B32A32_UINT : fi.dxgi == DXGI_FORMAT_R32G32B32_SINT ? VK_FORMAT_R32G32B32A32_SINT
+                                                                                                                       : VK_FORMAT_R32G32B32A32_SFLOAT;
+    auto fail = [&](const char* why) {
+        if (Once(fmt::format("tb{}{:#x}", why, tic.Format())))
+            LOG_WARN("Vulkan", "texel buffer at {:#x} not shown ({}): format {:#x}, {} texels", tic.Address(), why, tic.Format(), tic.Width());
+        t.ok = false;
+        return &t;
+    };
+    const u64 texels = std::min<u64>(tic.Width(), limits_.maxTexelBufferElements);
+    const u64 bytes = texels * bpb;
+    if (vf == VK_FORMAT_UNDEFINED || fi.block_w != 1 || !FormatHas(vf, 0, VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT))
+        return fail("format not usable for buffers on this GPU");
+    if (!bytes || bytes > (128ull << 20))
+        return fail("size");
+    t.gpu_va = tic.Address();
+    t.bytes = bytes;
+    t.ranges.clear();
+    for (u64 at = 0; at < bytes;) {
+        u64 run = 0;
+        const u64 cpu = G().As().TranslateRun(t.gpu_va + at, run);
+        if (!cpu || !run)
+            break; // (the rest reads zeros)
+        run = std::min(run, bytes - at);
+        t.ranges.emplace_back(cpu, run);
+        G().Mem().TrackWrites(cpu, run, 0);
+        at += run;
+    }
+    SyncGuest(t.gpu_va, bytes);
+    BeginFrame();
+    if (t.view)
+        Cur().retired_buffer_views.push_back(t.view), t.view = VK_NULL_HANDLE;
+    Retire(t.buf);
+    const u64 out_bytes = texels * (widen ? 16 : bpb);
+    t.buf = MakeBuffer(common::AlignUp(out_bytes, 16), VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    VkBuffer sb;
+    u64 so;
+    u8* dst = Stage(out_bytes, sb, so);
+    if (widen) {
+        std::vector<u8> raw(bytes);
+        const size_t got = G().ReadGpuPartial(t.gpu_va, raw.data(), bytes);
+        std::memset(raw.data() + got, 0, bytes - got);
+        WidenRgb32(raw.data(), dst, texels, IntKind(vf) == 0);
+    } else {
+        const size_t got = G().ReadGpuPartial(t.gpu_va, dst, bytes);
+        std::memset(dst + got, 0, bytes - got);
+    }
+    const VkBufferCopy region{so, 0, out_bytes};
+    vkCmdCopyBuffer(Cur().upload, sb, t.buf.buffer, 1, &region);
+    VkBufferViewCreateInfo bvi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+    bvi.buffer = t.buf.buffer;
+    bvi.format = vf;
+    bvi.range = out_bytes;
+    if (vkCreateBufferView(dev_, &bvi, nullptr, &t.view) != VK_SUCCESS)
+        return fail("the driver refused the view");
+    t.ok = true;
+    return &t;
+}
+
+void VulkanRenderer::MarkTexturesDirty(u64 gpu_va, u64 size) {
+    for (auto& [key, t] : textures_)
+        if (t->gpu_va < gpu_va + size && gpu_va < t->gpu_va + t->bytes)
+            t->dirty = true;
+    for (auto& [key, t] : texel_buffers_)
+        if (t->gpu_va < gpu_va + size && gpu_va < t->gpu_va + t->bytes)
+            t->dirty = true;
+}
+
+// Textures, texel buffers and render targets nothing used for a while give their memory back (a stage left behind,
+// the title after a level). Checked once a second.
+void VulkanRenderer::EvictIdle() {
+    constexpr u64 kIdleFrames = 900;
+    if (frame_counter_ % 60 != 0)
+        return;
+    BeginFrame();
+    u32 gone = 0;
+    for (auto it = textures_.begin(); it != textures_.end();) {
+        if (frame_counter_ - it->second->last_use > kIdleFrames) {
+            Retire(it->second->img);
+            it = textures_.erase(it);
+            gone++;
+        } else
+            ++it;
+    }
+    for (auto it = texel_buffers_.begin(); it != texel_buffers_.end();) {
+        if (frame_counter_ - it->second->last_use > kIdleFrames) {
+            if (it->second->view)
+                Cur().retired_buffer_views.push_back(it->second->view);
+            Retire(it->second->buf);
+            it = texel_buffers_.erase(it);
+            gone++;
+        } else
+            ++it;
+    }
+    for (auto it = surfaces_.begin(); it != surfaces_.end();) {
+        if (!it->second) {
+            it = surfaces_.erase(it);
+        } else if (frame_counter_ - it->second->last_use > kIdleFrames) {
+            DropSurfaceImages(*it->second);
+            it = surfaces_.erase(it);
+            gone++;
+        } else
+            ++it;
+    }
+    if (gone && Once(fmt::format("evict{}", frame_counter_ / 3600)))
+        LOG_INFO("Vulkan", "{} idle textures, buffers and targets released ({} textures, {} targets left)", gone, textures_.size(), surfaces_.size());
+}
+
+// ================================================================ samplers
+VkSampler VulkanRenderer::GetSampler(const u32* tsc, bool shadow) {
+    const u64 key = Hash64(tsc, 32) ^ (shadow ? 0x5AD0ull << 40 : 0);
+    if (auto it = samplers_.find(key); it != samplers_.end())
+        return it->second;
+    bool border_used = false;
+    auto wrap = [&](u32 m) {
+        switch (m) {
+        case 0: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        case 1: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+        case 3:
+        case 6: border_used = true; return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        case 5:
+        case 7: return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+        default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        }
+    };
+    VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    si.addressModeU = wrap(tsc[0] & 7);
+    si.addressModeV = wrap((tsc[0] >> 3) & 7);
+    si.addressModeW = wrap((tsc[0] >> 6) & 7);
+    const bool mag = (tsc[1] & 3) == 2, min = ((tsc[1] >> 4) & 3) == 2;
+    const u32 mip = (tsc[1] >> 6) & 3;
+    si.magFilter = mag ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    si.minFilter = min ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    si.mipmapMode = mip == 3 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    const u32 aniso = (tsc[0] >> 20) & 7;
+    if (aniso > 0 && mag && min && display_.Features().samplerAnisotropy) {
+        si.anisotropyEnable = VK_TRUE;
+        si.maxAnisotropy = std::min(float(1u << aniso), std::min(16.0f, limits_.maxSamplerAnisotropy));
+        si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR; // (Direct3D's anisotropic filter is linear in every direction)
+    }
+    si.mipLodBias = std::clamp(float(s32(((tsc[1] >> 12) & 0x1FFF) << 19) >> 19) / 256.0f, -limits_.maxSamplerLodBias, limits_.maxSamplerLodBias);
+    si.minLod = float(tsc[2] & 0xFFF) / 256.0f;
+    si.maxLod = mip == 1 ? 0.0f : float((tsc[2] >> 12) & 0xFFF) / 256.0f;
+    if (shadow) {
+        si.compareEnable = VK_TRUE;
+        si.compareOp = CompareOp(((tsc[0] >> 10) & 7) + 1);
+    }
+    // The border colour: one of the fixed three where it is one, else the exact colour where the driver can.
+    float border[4];
+    std::memcpy(border, &tsc[4], 16);
+    VkSamplerCustomBorderColorCreateInfoEXT custom{VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
+    const bool black = border[0] == 0 && border[1] == 0 && border[2] == 0, white = border[0] == 1 && border[1] == 1 && border[2] == 1;
+    if (black && border[3] == 0)
+        si.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    else if (black && border[3] == 1)
+        si.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+    else if (white && border[3] == 1)
+        si.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+    else if (border_used && display_.CustomBorderColors()) {
+        si.borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+        std::memcpy(custom.customBorderColor.float32, border, 16);
+        custom.format = VK_FORMAT_UNDEFINED;
+        si.pNext = &custom;
+    } else { // the nearest of the fixed ones
+        si.borderColor = border[3] < 0.5f ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
+                         : border[0] > 0.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+        if (border_used && Once("bordercolour"))
+            LOG_INFO("Vulkan", "a sampler's border colour ({}, {}, {}, {}) is approximated: the driver has no custom border colours", border[0],
+                     border[1], border[2], border[3]);
+    }
+    VkSampler s = VK_NULL_HANDLE;
+    vkCreateSampler(dev_, &si, nullptr, &s);
+    samplers_[key] = s;
+    return s;
+}
+
+} // namespace gpu

@@ -155,6 +155,7 @@ bool VkDisplay::Init(SDL_Window* window, std::string& error) {
     features_.occlusionQueryPrecise = has.occlusionQueryPrecise;
     features_.fullDrawIndexUint32 = has.fullDrawIndexUint32;
     features_.sampleRateShading = has.sampleRateShading;
+    features_.shaderFloat64 = has.shaderFloat64;
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     f13.dynamicRendering = VK_TRUE;
     VkPhysicalDeviceVulkan12Features has12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
@@ -185,8 +186,11 @@ bool VkDisplay::Init(SDL_Window* window, std::string& error) {
     }
     VkPhysicalDeviceCustomBorderColorFeaturesEXT border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     if (HasExtension("VK_EXT_custom_border_color")) {
-        border.customBorderColors = VK_TRUE;
-        border.customBorderColorWithoutFormat = VK_FALSE;
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        q.pNext = &border;
+        vkGetPhysicalDeviceFeatures2(gpu_, &q);
+        border.pNext = nullptr;
+        custom_border_ = border.customBorderColors && border.customBorderColorWithoutFormat;
         f13.pNext = &border;
     }
     VkPhysicalDeviceIndexTypeUint8FeaturesEXT index8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT};
@@ -282,10 +286,10 @@ void VkDisplay::LogGpu() {
              p.vendorID);
     LOG_INFO("Vulkan", "features: BC textures {}, ASTC {}, ETC2 {}, geometry shaders {}, tessellation {}, independent blend {}, "
                        "depth clamp {}, depth bias clamp {}, dual-source blend {}, anisotropy {}, multi-draw indirect {}, "
-                       "64-bit shader integers {}, image-cube arrays {}, fragment stores and atomics {}, vertex stores and atomics {}",
+                       "64-bit shader integers {}, 64-bit shader floats {}, image-cube arrays {}, fragment stores and atomics {}, vertex stores and atomics {}",
              f.textureCompressionBC, f.textureCompressionASTC_LDR, f.textureCompressionETC2, f.geometryShader, f.tessellationShader,
              f.independentBlend, f.depthClamp, f.depthBiasClamp, f.dualSrcBlend, f.samplerAnisotropy, f.multiDrawIndirect,
-             f.shaderInt64, f.imageCubeArray, f.fragmentStoresAndAtomics, f.vertexPipelineStoresAndAtomics);
+             f.shaderInt64, f.shaderFloat64, f.imageCubeArray, f.fragmentStoresAndAtomics, f.vertexPipelineStoresAndAtomics);
     const auto& l = p.limits;
     LOG_INFO("Vulkan", "limits: 2D textures {}, uniform buffer range {}, storage buffer range {}, per-stage samplers {}, "
                        "uniform buffers {}, storage buffers {}, colour attachments {}, uniform offset alignment {}, storage "
