@@ -61,7 +61,7 @@ def connected():
 
 
 def phone_state():
-    out = sh("dumpsys thermalservice | grep -m1 'Thermal Status'; dumpsys thermalservice | grep -m1 'mName=SKIN,'; dumpsys battery | grep -E '^  (level|status|AC powered|USB powered|Wireless powered):'")
+    out = sh("dumpsys thermalservice | grep -m1 'Thermal Status'; dumpsys thermalservice | sed -n '/Current temperatures from HAL/,/Current cooling/p' | grep -m1 'mName=SKIN,'; dumpsys battery | grep -E '^  (level|status|AC powered|USB powered|Wireless powered):'")
     st = {'thermal': -1, 'battery': -1, 'charging': False}
     if m := re.search(r'Thermal Status: (\d+)', out):
         st['thermal'] = int(m[1])
@@ -156,7 +156,7 @@ def thread_cpu(pid):
 
 def sample(pid):
     out = sh("cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage /sys/class/kgsl/kgsl-3d0/clock_mhz; "
-             "dumpsys thermalservice | grep -E 'Thermal Status|mName=(SKIN|AP|BAT),' | head -8", timeout=20)
+             "dumpsys thermalservice | grep -m1 'Thermal Status'; dumpsys thermalservice | sed -n '/Current temperatures from HAL/,/Current cooling/p' | grep -E 'mName=(SKIN|AP|BAT),'", timeout=20)
     s = {'t': time.time()}
     if m := re.search(r'(\d+) %', out):
         s['gpu_busy'] = int(m[1])
@@ -424,7 +424,7 @@ def main():
     ap.add_argument('--keep-cache', action='store_true')
     ap.add_argument('--max-thermal', type=int, default=1, help='wait until the phone is this cool before starting')
     ap.add_argument('--leave-running', action='store_true')
-    ap.add_argument('--max-skin', type=float, default=36.5, help='wait until the skin temperature is at most this (C) before starting')
+    ap.add_argument('--max-skin', type=float, default=33.0, help='wait until the skin temperature is at most this (C) before starting')
     ap.add_argument('--record', type=int, default=0, help='seconds of screen recording in the measured part (frames + red count)')
     sys.exit(run(ap.parse_args()))
 

@@ -64,3 +64,8 @@ temperature (37.5 C or less).
   longer seen on the two fastest cores (6-7). No gain shown; off by default, to be measured again in reverse order.
 - **Thread placement:** nothing is pinned. Without hints the renderer thread sits on cores 6-7 almost always; the
   game's main thread and its helpers move over cores 0-5.
+
+**Correction on temperatures (2026-12-23, 19:00):** the skin temperatures in the tables above (42-43 C) came from
+Android's cached list, which only changes when the thermal status changes; they show the last status step, not the
+live sensor. The thermal status itself was right. From here on the script reads the live sensor ("Current temperatures
+from HAL") and starts each run at 33 C or less; an idle phone on its charger sits near 31 C.
