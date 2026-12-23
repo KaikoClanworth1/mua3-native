@@ -504,6 +504,12 @@ std::string InstallMod(const fs::path& src, bool& ok) {
     std::string stem = src.filename().string();
     if (!fs::is_directory(src, ec))
         stem = src.stem().string();
+    // ("Nova (1).zip", a browser's name for a second download: still Nova)
+    if (const size_t p = stem.rfind(" ("); p != std::string::npos && p && stem.back() == ')' && p + 3 < stem.size() &&
+                                           std::all_of(stem.begin() + p + 2, stem.end() - 1, [](char c) { return c >= '0' && c <= '9'; }))
+        stem.resize(p);
+    if (stem.size() > 9 && stem.ends_with(" (Switch)")) // (the Character Creator's zip for a Switch: the same mod)
+        stem.resize(stem.size() - 9);
     fs::path into = tmp / stem;
     fs::create_directories(into, ec);
     if (fs::is_directory(src, ec)) {
@@ -531,6 +537,8 @@ std::string InstallMod(const fs::path& src, bool& ok) {
         }
     } else {
         fs::remove_all(tmp, ec);
+        if (const std::string e = Lower(src.extension().string()); e == ".mua3char" || e == ".mua3work")
+            return "That is a Character Creator project. Save the mod in the Character Creator, then drop its zip here.";
         return "Not a mod or DLC: drop a .zip, .7z or .rar archive, a mod's folder, or a DLC .nsp.";
     }
     // An archive that holds one folder (Mod Name\..., maybe with a README beside it): that folder is the mod, not a
@@ -553,8 +561,8 @@ std::string InstallMod(const fs::path& src, bool& ok) {
         if (!docs_only)
             break;
         const std::string n = dirs[0].filename().string(), l = Lower(n);
-        const bool layout = l == "romfs" || l == "exefs" || l == "atmosphere" || l == "contents" || l == Lower(hle::mods::kTitleId) ||
-                            std::none_of(n.begin(), n.end(), [](char c) { return std::islower(u8(c)); });
+        const bool layout = l == "romfs" || l == "exefs" || l == "exefs_patches" || l == "atmosphere" || l == "contents" ||
+                            l == Lower(hle::mods::kTitleId) || hle::mods::IsGameFolder(n);
         if (layout)
             break;
         for (const fs::path& f : files)
@@ -1227,12 +1235,12 @@ void ModsSection(ImDrawList* dl, const Layout& L) {
             const float sy = a.y + U(36);
             ldl->AddText(ImVec2(sx, sy), sc, sub.c_str());
             sx += ImGui::CalcTextSize(sub.c_str()).x;
-            std::string warn;
-            if (r.counted && r.lost > 0 && r.mod.enabled)
-                warn = r.lost == r.files ? fmt::format(" · overridden by {}", r.lost_to)
-                                         : fmt::format(" · {} of them overridden by {}", r.lost, r.lost_to);
+            std::string warn; // (what needs doing first: a long line is cut off at the end)
             if (r.counted && !r.needs.empty() && r.mod.enabled)
                 warn += " · needs Slot Expansion";
+            if (r.counted && r.lost > 0 && r.mod.enabled)
+                warn += r.lost == r.files ? fmt::format(" · overridden by {}", r.lost_to)
+                                         : fmt::format(" · {} of them overridden by {}", r.lost, r.lost_to);
             if (!r.mod.unsupported.empty())
                 warn += std::string(" · ") + (r.mod.unsupported.size() == 1 ? "1 part" : fmt::format("{} parts", r.mod.unsupported.size())) +
                         " not supported here (cheats / other parts)";
