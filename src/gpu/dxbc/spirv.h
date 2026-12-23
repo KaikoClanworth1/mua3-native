@@ -15,7 +15,15 @@ constexpr u32 kSpirvUavBase = 128;     // uN (RWByteAddressBuffer)
 // The descriptor set of each stage.
 constexpr u32 kSpirvVertexSet = 0, kSpirvPixelSet = 1, kSpirvComputeSet = 0;
 
+// A resource the module declares (only those the shader uses): what the pipeline's descriptor set layout needs.
+struct SpirvBinding {
+    enum Kind : u8 { UniformBuffer, Texture, TexelBuffer, Sampler, ReadBuffer, WriteBuffer } kind;
+    u32 binding = 0;  // in the stage's set
+    u32 reg = 0;      // the Direct3D register number (b / t / s / u)
+};
+
 // Compiles `source` (entry point `main`) for `stage`. On failure returns false and sets `err`.
-bool CompileHlslToSpirv(const std::string& source, Stage stage, std::vector<u32>& out, std::string& err);
+bool CompileHlslToSpirv(const std::string& source, Stage stage, std::vector<u32>& out, std::string& err,
+                        std::vector<SpirvBinding>* bindings = nullptr);
 
 } // namespace gpu::dxbc

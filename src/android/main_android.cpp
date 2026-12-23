@@ -1,6 +1,6 @@
 // MUA3 Native on Android: the game's entry, called by SDL's activity (android/java/.../GameActivity.java).
 // So far (docs/android_plan.md, steps 1-3): the window with its Vulkan swapchain, and the game running beside it
-// with a renderer that draws nothing.
+// with the Vulkan renderer (gpu/vulkan).
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
@@ -19,7 +19,7 @@
 #include "core/system.h"
 #include "gpu/gpu.h"
 #include "gpu/nvn_encoder.h"
-#include "gpu/renderer.h"
+#include "gpu/vulkan/renderer_vk.h"
 #include "loader/verify.h"
 
 namespace {
@@ -38,30 +38,8 @@ void LogDevice() {
              (u64(sysconf(_SC_PHYS_PAGES)) * u64(sysconf(_SC_PAGESIZE))) >> 20);
 }
 
-// Until the Vulkan renderer exists: takes the game's draws and shows nothing, so the game runs its frames.
-class NullRenderer final : public gpu::Renderer {
-public:
-    void ClearColor(u32, const float[4]) override {}
-    void ClearDepthStencil(bool, bool, float, u8) override {}
-    void Draw() override { draws_++; }
-    void Present(const gpu::PresentInfo&) override {
-        const u64 n = ++frames_;
-        const auto now = std::chrono::steady_clock::now();
-        if (now - last_ >= std::chrono::seconds(5)) {
-            const double s = std::chrono::duration<double>(now - last_).count();
-            LOG_INFO("Null", "{} frames presented ({:.1f} a second), {:.0f} draws a frame", n, double(n - last_frames_) / s,
-                     n > last_frames_ ? double(draws_ - last_draws_) / double(n - last_frames_) : 0.0);
-            last_ = now, last_frames_ = n, last_draws_ = draws_;
-        }
-    }
-
-private:
-    u64 frames_ = 0, draws_ = 0, last_frames_ = 0, last_draws_ = 0;
-    std::chrono::steady_clock::time_point last_ = std::chrono::steady_clock::now();
-};
-
 // Starts the game on the files in the current folder. False: it could not start (the log says why).
-bool StartGame() {
+bool StartGame(android::VkDisplay& display) {
     core::Config cfg;
     cfg.Load("mua3.ini");
     if (!std::getenv("MUA3_SKIP_DATA_CHECK")) {
@@ -80,7 +58,7 @@ bool StartGame() {
         LOG_ERROR("Main", "Load failed: {}", error);
         return false;
     }
-    static NullRenderer renderer;
+    static gpu::VulkanRenderer renderer(display);
     gpu::G().SetRenderer(&renderer);
     gpu::InstallNvnEncoder(gpu::G());
     sys.Start();
@@ -113,7 +91,7 @@ int main(int, char**) {
         LOG_ERROR("Main", "Vulkan: {}", error);
         return 1;
     }
-    const bool running = StartGame();
+    const bool running = StartGame(display);
 
     bool quit = false, foreground = true;
     u64 frame = 0;
@@ -128,11 +106,12 @@ int main(int, char**) {
                 break;
             case SDL_EVENT_WILL_ENTER_BACKGROUND: // the surface goes away with the screen (home, lock, folding)
                 foreground = false;
-                display.DropSurface();
+                display.SetForeground(false);
                 LOG_INFO("Main", "to the background");
                 break;
             case SDL_EVENT_DID_ENTER_FOREGROUND:
                 foreground = true;
+                display.SetForeground(true);
                 LOG_INFO("Main", "to the foreground");
                 break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -142,11 +121,9 @@ int main(int, char**) {
                 break;
             }
         }
-        // (a placeholder picture until the renderer draws: dark blue when the game started, dark red when not)
-        const float pulse = 0.10f + 0.05f * float((frame++ / 30) % 2);
-        const float color[4] = {running ? 0.02f : pulse * 2, 0.03f, running ? pulse : 0.03f, 1.0f};
-        if (!foreground || !display.PresentClear(color))
-            SDL_Delay(50);
+        // (the renderer shows the game's frames from its own thread; this one only handles events)
+        SDL_Delay(foreground ? 8 : 50);
+        (void)frame;
         if (running && std::chrono::steady_clock::now() >= next_dump && std::getenv("MUA3_WATCH")) {
             next_dump += std::chrono::seconds(15);
             core::Sys().Kern().DumpAllThreads();

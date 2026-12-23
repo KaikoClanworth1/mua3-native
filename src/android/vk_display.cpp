@@ -28,7 +28,7 @@ bool VkDisplay::Init(SDL_Window* window, std::string& error) {
     }
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "MUA3 Native";
-    app.apiVersion = VK_API_VERSION_1_1;
+    app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
     ici.enabledExtensionCount = ext_count;
@@ -69,6 +69,36 @@ bool VkDisplay::Init(SDL_Window* window, std::string& error) {
     }
     LogGpu();
 
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(gpu_, &props);
+    if (props.apiVersion < VK_API_VERSION_1_3) {
+        error = fmt::format("this phone's graphics driver has Vulkan {}.{}; the game needs 1.3", VK_VERSION_MAJOR(props.apiVersion),
+                            VK_VERSION_MINOR(props.apiVersion));
+        return false;
+    }
+    // What the renderer uses, where the GPU has it.
+    VkPhysicalDeviceFeatures has{};
+    vkGetPhysicalDeviceFeatures(gpu_, &has);
+    features_.independentBlend = has.independentBlend;
+    features_.samplerAnisotropy = has.samplerAnisotropy;
+    features_.depthBiasClamp = has.depthBiasClamp;
+    features_.depthClamp = has.depthClamp;
+    features_.textureCompressionBC = has.textureCompressionBC;
+    features_.textureCompressionASTC_LDR = has.textureCompressionASTC_LDR;
+    features_.robustBufferAccess = has.robustBufferAccess;
+    features_.imageCubeArray = has.imageCubeArray;
+    features_.dualSrcBlend = has.dualSrcBlend;
+    features_.fragmentStoresAndAtomics = has.fragmentStoresAndAtomics;
+    features_.vertexPipelineStoresAndAtomics = has.vertexPipelineStoresAndAtomics;
+    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    f13.dynamicRendering = VK_TRUE;
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    f12.samplerMirrorClampToEdge = VK_TRUE;
+    f12.pNext = &f13;
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    f2.features = features_;
+    f2.pNext = &f12;
+
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = queue_family_;
@@ -76,6 +106,7 @@ bool VkDisplay::Init(SDL_Window* window, std::string& error) {
     qci.pQueuePriorities = &priority;
     const char* dev_exts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.pNext = &f2;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = 1;
@@ -85,22 +116,6 @@ bool VkDisplay::Init(SDL_Window* window, std::string& error) {
         return false;
     }
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
-
-    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    pci.queueFamilyIndex = queue_family_;
-    vkCreateCommandPool(device_, &pci, nullptr, &pool_);
-    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    cai.commandPool = pool_;
-    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cai.commandBufferCount = 1;
-    vkAllocateCommandBuffers(device_, &cai, &cmd_);
-    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    vkCreateSemaphore(device_, &sci, nullptr, &acquired_);
-    vkCreateSemaphore(device_, &sci, nullptr, &rendered_);
-    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    vkCreateFence(device_, &fci, nullptr, &fence_);
     return CreateSwapchain(error);
 }
 
@@ -233,76 +248,49 @@ bool VkDisplay::RestoreSurface() {
     return true;
 }
 
-bool VkDisplay::PresentClear(const float rgba[4]) {
-    if (!swapchain_ && !RestoreSurface())
+void VkDisplay::ServiceSurface() {
+    const bool fg = foreground_.load(std::memory_order_acquire);
+    if (!fg && surface_)
+        DropSurface();
+    else if (fg && !swapchain_)
+        RestoreSurface();
+}
+
+bool VkDisplay::Acquire(VkSemaphore ready, u32& index, VkImage& image) {
+    if (!swapchain_)
         return false;
-    vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
-    u32 index = 0;
-    VkResult r = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, acquired_, VK_NULL_HANDLE, &index);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) {
-        if (r == VK_ERROR_SURFACE_LOST_KHR)
-            DropSurface();
-        else
+    const VkResult r = vkAcquireNextImageKHR(device_, swapchain_, 1'000'000'000ull, ready, VK_NULL_HANDLE, &index);
+    if (r == VK_ERROR_SURFACE_LOST_KHR) {
+        DropSurface();
+        return false;
+    }
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { // out of date, or no image within a second
+        if (r == VK_ERROR_OUT_OF_DATE_KHR)
             DestroySwapchain();
         return false;
     }
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)
-        return false;
-    vkResetFences(device_, 1, &fence_);
-    vkResetCommandBuffer(cmd_, 0);
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd_, &bi);
-    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.image = images_[index];
-    b.subresourceRange = range;
-    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-    VkClearColorValue color{{rgba[0], rgba[1], rgba[2], rgba[3]}};
-    vkCmdClearColorImage(cmd_, images_[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
-    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    b.dstAccessMask = 0;
-    vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-    vkEndCommandBuffer(cmd_);
-    const VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.waitSemaphoreCount = 1;
-    si.pWaitSemaphores = &acquired_;
-    si.pWaitDstStageMask = &wait;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd_;
-    si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &rendered_;
-    vkQueueSubmit(queue_, 1, &si, fence_);
+    image = images_[index];
+    return true;
+}
+
+void VkDisplay::Present(u32 index, VkSemaphore rendered) {
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &rendered_;
+    pi.pWaitSemaphores = &rendered;
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &index;
-    r = vkQueuePresentKHR(queue_, &pi);
+    const VkResult r = vkQueuePresentKHR(queue_, &pi);
     if (r == VK_ERROR_SURFACE_LOST_KHR)
         DropSurface();
     else if (r == VK_ERROR_OUT_OF_DATE_KHR) // (not on "suboptimal": that is every frame while the compositor rotates for us)
         DestroySwapchain();
-    return true;
 }
 
 void VkDisplay::Shutdown() {
     DropSurface();
-    if (device_) {
-        vkDestroyFence(device_, fence_, nullptr);
-        vkDestroySemaphore(device_, acquired_, nullptr);
-        vkDestroySemaphore(device_, rendered_, nullptr);
-        vkDestroyCommandPool(device_, pool_, nullptr);
+    if (device_)
         vkDestroyDevice(device_, nullptr);
-    }
     if (instance_)
         vkDestroyInstance(instance_, nullptr);
     device_ = VK_NULL_HANDLE;

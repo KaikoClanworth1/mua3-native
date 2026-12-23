@@ -1,6 +1,7 @@
 // The Android window's Vulkan side: instance, device, the surface's swapchain and its presentation.
 // (docs/android_plan.md, step 3. The renderer that draws the game's frames is built on this.)
 #pragma once
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -18,14 +19,16 @@ public:
     bool Init(SDL_Window* window, std::string& error);
     void Shutdown();
 
-    // The window's surface went away (the app left the screen, the phone was folded) / is there again.
-    void DropSurface();
-    bool RestoreSurface();
+    // The window's surface goes away with the screen (home, lock, folding) and comes back later. The main thread
+    // says so; the thread that draws (the renderer's) acts on it in ServiceSurface, before each frame it shows.
+    void SetForeground(bool on) { foreground_.store(on, std::memory_order_release); }
+    void ServiceSurface();
     bool HasSurface() const { return swapchain_ != VK_NULL_HANDLE; }
 
-    // One frame: the next swapchain image cleared to `rgba`, then shown. Rebuilds the swapchain when the surface
-    // changed size. False when there is no surface to draw on right now.
-    bool PresentClear(const float rgba[4]);
+    // The next swapchain image, signalled through `ready`. False: nothing to draw on right now.
+    bool Acquire(VkSemaphore ready, u32& index, VkImage& image);
+    // Shows image `index` once `rendered` is signalled.
+    void Present(u32 index, VkSemaphore rendered);
 
     VkInstance Instance() const { return instance_; }
     VkPhysicalDevice Gpu() const { return gpu_; }
@@ -34,10 +37,13 @@ public:
     u32 QueueFamily() const { return queue_family_; }
     VkExtent2D Extent() const { return extent_; }
     VkFormat Format() const { return format_.format; }
+    const VkPhysicalDeviceFeatures& Features() const { return features_; }
 
 private:
     bool CreateSwapchain(std::string& error);
     void DestroySwapchain();
+    void DropSurface();
+    bool RestoreSurface();
     void LogGpu();
 
     SDL_Window* window_ = nullptr;
@@ -51,10 +57,8 @@ private:
     VkSurfaceFormatKHR format_{};
     VkExtent2D extent_{};
     std::vector<VkImage> images_;
-    VkCommandPool pool_ = VK_NULL_HANDLE;
-    VkCommandBuffer cmd_ = VK_NULL_HANDLE;
-    VkSemaphore acquired_ = VK_NULL_HANDLE, rendered_ = VK_NULL_HANDLE;
-    VkFence fence_ = VK_NULL_HANDLE;
+    VkPhysicalDeviceFeatures features_{}; // the ones enabled on the device
+    std::atomic<bool> foreground_{true};
 };
 
 } // namespace android

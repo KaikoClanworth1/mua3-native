@@ -71,6 +71,7 @@ struct V { // a value: an id of type t; literals also carry their bits (constant
 class SpirvGen {
 public:
     SpirvGen(Parser& p, Stage stage) : p_(p), stage_(stage) {}
+    std::vector<SpirvBinding> bindings; // filled by Run
 
     std::vector<u32> Run() {
         auto mit = p_.funcs.find("main");
@@ -78,6 +79,8 @@ public:
             Fail("no main");
         const Func& main = mit->second;
         glsl_ = NewId();
+        for (auto& [name, f] : p_.funcs) // textures sampled with a depth comparison are declared as depth images
+            FindShadowTextures(f.body.get());
         // Globals.
         for (auto& [name, g] : p_.globals) {
             Var v;
@@ -172,6 +175,30 @@ private:
     std::vector<u32> out_targets_;   // the output variables they are copied to
     bool depth_out_ = false, uses_kill_ = false;
     std::set<u32> caps_;
+
+    std::set<std::string> shadow_textures_;
+    void FindShadowTextures(const Expr* e) {
+        if (!e)
+            return;
+        if (e->k == Expr::Method && !e->a.empty() && e->a[0]->k == Expr::Name &&
+            (e->op == "SampleCmp" || e->op == "SampleCmpLevelZero" || e->op == "GatherCmp"))
+            shadow_textures_.insert(e->a[0]->op);
+        for (auto& a : e->a)
+            FindShadowTextures(a.get());
+    }
+    void FindShadowTextures(const Stmt* st) {
+        if (!st)
+            return;
+        FindShadowTextures(st->e.get());
+        FindShadowTextures(st->inc.get());
+        for (auto& d : st->decls)
+            FindShadowTextures(d.init.get());
+        for (auto& b : st->body)
+            FindShadowTextures(b.get());
+        for (auto& c : st->cases)
+            for (auto& b : c.second)
+                FindShadowTextures(b.get());
+    }
 
     u32 NewId() { return next_id_++; }
     static void Put(std::vector<u32>& w, u32 op, std::initializer_list<u32> ops) {
@@ -566,6 +593,7 @@ private:
             it->second.id = GlobalVar(st, spv::Uniform);
             Decorate(it->second.id, spv::DescriptorSet, {Set()});
             Decorate(it->second.id, spv::Binding, {slot});
+            bindings.push_back({SpirvBinding::UniformBuffer, slot, slot});
         }
         return it->second;
     }
@@ -590,7 +618,7 @@ private:
             Fail("unknown resource " + n);
         return it->second;
     }
-    u32 ImageType(const Resource& r) {
+    u32 ImageType(const Resource& r, bool shadow) {
         u32 dim, arrayed = 0;
         if (r.dim == "Buffer") dim = 5;
         else if (r.dim == "Texture1D") dim = 0;
@@ -607,13 +635,14 @@ private:
             caps_.insert(46); // SampledBuffer
         if (dim == 3 && arrayed)
             caps_.insert(45); // SampledCubeArray
-        return Type(spv::OpTypeImage, {Scalar(r.elem.b), dim, 0, arrayed, 0, 1, 0});
+        return Type(spv::OpTypeImage, {Scalar(r.elem.b), dim, shadow ? 1u : 0u, arrayed, 0, 1, 0});
     }
     const ResVar& ResVarOf(const std::string& name) {
-        auto [it, fresh] = res_.try_emplace(name);
+        const Resource& r = Res(name);
+        // (samplers by register: a plain and a comparison one may share it, and are one descriptor)
+        auto [it, fresh] = res_.try_emplace(r.kind == ResKind::Sampler ? "sampler register " + std::to_string(r.reg) : name);
         if (!fresh)
             return it->second;
-        const Resource& r = Res(name);
         ResVar& v = it->second;
         u32 binding = r.reg;
         if (r.kind == ResKind::Sampler) {
@@ -621,7 +650,7 @@ private:
             v.id = GlobalVar(v.type, spv::UniformConstant);
             binding += kSpirvSamplerBase;
         } else if (r.kind == ResKind::Texture) {
-            v.type = ImageType(r);
+            v.type = ImageType(r, shadow_textures_.count(name) != 0);
             v.id = GlobalVar(v.type, spv::UniformConstant);
             binding += kSpirvTextureBase;
         } else {
@@ -640,6 +669,10 @@ private:
         }
         Decorate(v.id, spv::DescriptorSet, {Set()});
         Decorate(v.id, spv::Binding, {binding});
+        bindings.push_back({r.kind == ResKind::Sampler ? SpirvBinding::Sampler
+                            : r.kind == ResKind::Texture ? (r.dim == "Buffer" ? SpirvBinding::TexelBuffer : SpirvBinding::Texture)
+                            : r.kind == ResKind::RawBuffer ? SpirvBinding::ReadBuffer : SpirvBinding::WriteBuffer,
+                            binding, r.reg});
         return v;
     }
     u32 WordPtr(const std::string& buffer, V byte_address) {
@@ -1554,12 +1587,15 @@ private:
 
 } // namespace
 
-bool CompileHlslToSpirv(const std::string& source, Stage stage, std::vector<u32>& out, std::string& err) {
+bool CompileHlslToSpirv(const std::string& source, Stage stage, std::vector<u32>& out, std::string& err,
+                        std::vector<SpirvBinding>* bindings) {
     try {
         Parser p(Lex(source));
         p.ParseProgram();
         SpirvGen g(p, stage);
         out = g.Run();
+        if (bindings)
+            *bindings = std::move(g.bindings);
         return true;
     } catch (const std::exception& e) {
         err = e.what();
