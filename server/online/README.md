@@ -3,7 +3,8 @@
 A replacement server for the game's ONLINE mode, speaking the game's original protocol (NEX over a WebSocket).
 Background, evidence and the staged plan: [docs/online.md](../../docs/online.md).
 
-**State:** login works against a scripted client. Lobbies and play are not built yet. Not tested with the game.
+**State:** login, lobbies (create, browse, join, leave, ownership, passwords), probe forwarding and the NAT check
+ports work against scripted clients written from the documentation. Not yet tested with the game itself.
 
 ## Run
 
@@ -13,9 +14,12 @@ Python 3.8 or newer, nothing to install. Windows and Linux.
 python server.py                  # this PC only: 127.0.0.1:28443
 python server.py --host 0.0.0.0   # the local network too
 python tests/test_login.py        # a scripted login against the running server
+python tests/test_lobby.py        # two scripted players: create, find, join, leave
 ```
 
 Options: `--port`, `--data <folder>` (the accounts file), `--cert` / `--key` (TLS), `--guests`, `--verbose`.
+
+`--verbose` is for development only.
 
 Without `--cert` the connection is not encrypted: use that only on your own PC or network.
 
@@ -35,6 +39,8 @@ nexsrv/rmc.py        remote method calls and result codes
 nexsrv/streams.py    NEX data encoding
 nexsrv/kerberos.py   login tickets
 nexsrv/core.py       accounts, Authentication and Secure Connection protocols
+nexsrv/matchmaking.py  lobbies (MatchMaking, MatchMakingExt, MatchmakeExtension)
+nexsrv/nat.py        NAT traversal requests and the NAT check UDP ports (port + 1, port + 2)
 tests/               scripted clients
 ```
 
