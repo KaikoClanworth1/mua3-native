@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "core/hle/hud.h"
 #include "core/memory.h"
 #include "gpu/shader/harvest.h"
 #include "gpu/vulkan/renderer_vk.h"
@@ -124,8 +125,6 @@ void VulkanRenderer::DecodeTexture(Texture& t, const u32* words, const shader::T
         if (type != 2)
             return fail("used as a 3D texture");
         image_type = VK_IMAGE_TYPE_3D, vt = VK_IMAGE_VIEW_TYPE_3D;
-    } else if (type == 2) {
-        return fail("a 3D texture used as another kind");
     } else if (use.dim == shader::TexDim::Tex1D) {
         if (height != 1)
             return fail("used as a 1D texture");
@@ -142,6 +141,8 @@ void VulkanRenderer::DecodeTexture(Texture& t, const u32* words, const shader::T
     } else {
         vt = use.array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     }
+    // A 3D texture the shader declares as a 2D one (the game's 1x1x1 defaults): its first slice, as Direct3D shows it.
+    const bool first_slice = type == 2 && use.dim != shader::TexDim::Tex3D;
     if (astc_cpu && (depth != 1 || one_d))
         return fail("ASTC of this shape");
     struct Level {
@@ -196,7 +197,7 @@ void VulkanRenderer::DecodeTexture(Texture& t, const u32* words, const shader::T
     BeginFrame();
     if (t.img.image)
         Retire(t.img);
-    if (!MakeImage(t.img, image_type, vf, width, height, depth, layers, mips, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, flags, vt,
+    if (!MakeImage(t.img, image_type, vf, width, height, first_slice ? 1 : depth, layers, mips, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, flags, vt,
                    VK_IMAGE_ASPECT_COLOR_BIT))
         return fail("the driver refused the image");
     t.view_type = vt;
@@ -208,7 +209,7 @@ void VulkanRenderer::DecodeTexture(Texture& t, const u32* words, const shader::T
     auto out_size = [&](const Level& l) -> u64 {
         if (astc_cpu)
             return u64(l.w) * l.h * 4;
-        return u64(l.bw) * (widen ? 16 : bpb) * l.bh * l.d;
+        return u64(l.bw) * (widen ? 16 : bpb) * l.bh * (first_slice ? 1 : l.d);
     };
     u64 linear_total = 0;
     for (auto& l : levels)
@@ -223,7 +224,7 @@ void VulkanRenderer::DecodeTexture(Texture& t, const u32* words, const shader::T
             const u8* s = src + u64(layer) * layer_size + l.offset;
             const u32 row = l.bw * bpb;
             const size_t lin_size = size_t(row) * l.bh * l.d;
-            const bool direct = !astc_cpu && !widen; // deswizzled straight into the staging memory
+            const bool direct = !astc_cpu && !widen && !first_slice; // deswizzled straight into the staging memory
             if (!direct && scratch.size() < lin_size)
                 scratch.resize(lin_size);
             u8* lin = direct ? dst + at : scratch.data();
@@ -239,11 +240,13 @@ void VulkanRenderer::DecodeTexture(Texture& t, const u32* words, const shader::T
             if (astc_cpu)
                 DecodeAstc(lin, dst + at, l.w, l.h, fi.block_w, fi.block_h);
             else if (widen)
-                WidenRgb32(lin, dst + at, size_t(l.bw) * l.bh * l.d, IntKind(vf) == 0);
+                WidenRgb32(lin, dst + at, size_t(l.bw) * l.bh * (first_slice ? 1 : l.d), IntKind(vf) == 0);
+            else if (first_slice)
+                std::memcpy(dst + at, lin, size_t(row) * l.bh);
             VkBufferImageCopy r{};
             r.bufferOffset = so + at;
             r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1};
-            r.imageExtent = {l.w, l.h, l.d};
+            r.imageExtent = {l.w, l.h, first_slice ? 1 : l.d};
             regions.push_back(r);
             at += common::AlignUp(out_size(l), 16);
         }
@@ -298,7 +301,9 @@ VulkanRenderer::TexelBuffer* VulkanRenderer::GetTexelBuffer(const u32* words) {
         return &t;
     };
     const u64 texels = std::min<u64>(tic.Width(), limits_.maxTexelBufferElements);
-    const u64 bytes = texels * bpb;
+    // (a buffer texture is linear; a 1D texture read as a buffer is stored block-linear: its first row is taken out)
+    const bool block_linear = tic.HeaderVersion() >= 3;
+    const u64 bytes = block_linear ? BlockLinearSize(u32(texels), 1, 1, bpb, 0, 0) : texels * bpb;
     if (vf == VK_FORMAT_UNDEFINED || fi.block_w != 1 || !FormatHas(vf, 0, VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT))
         return fail("format not usable for buffers on this GPU");
     if (!bytes || bytes > (128ull << 20))
@@ -326,11 +331,20 @@ VulkanRenderer::TexelBuffer* VulkanRenderer::GetTexelBuffer(const u32* words) {
     VkBuffer sb;
     u64 so;
     u8* dst = Stage(out_bytes, sb, so);
-    if (widen) {
+    if (widen || block_linear) {
         std::vector<u8> raw(bytes);
         const size_t got = G().ReadGpuPartial(t.gpu_va, raw.data(), bytes);
         std::memset(raw.data() + got, 0, bytes - got);
-        WidenRgb32(raw.data(), dst, texels, IntKind(vf) == 0);
+        std::vector<u8> lin;
+        if (block_linear) {
+            lin.resize(texels * bpb);
+            Deswizzle(raw.data(), lin.data(), u32(texels), 1, 1, bpb, 0, 0, u32(texels * bpb));
+        }
+        const u8* texel_bytes = block_linear ? lin.data() : raw.data();
+        if (widen)
+            WidenRgb32(texel_bytes, dst, texels, IntKind(vf) == 0);
+        else
+            std::memcpy(dst, texel_bytes, texels * bpb);
     } else {
         const size_t got = G().ReadGpuPartial(t.gpu_va, dst, bytes);
         std::memset(dst + got, 0, bytes - got);
@@ -345,6 +359,47 @@ VulkanRenderer::TexelBuffer* VulkanRenderer::GetTexelBuffer(const u32* words) {
         return fail("the driver refused the view");
     t.ok = true;
     return &t;
+}
+
+// A copy of the decal table at `addr` with the characters' rings transparent (once a frame each: the game fills two
+// or three in turn). The table itself stays as the game wrote it.
+VkBufferView VulkanRenderer::DecalsWithoutRings(u64 addr, VkBufferView table) {
+    RingTable& r = ring_tables_[addr];
+    if (r.view && r.frame == frame_counter_)
+        return r.view;
+    constexpr u32 kFloats = hle::hud::kDecals * hle::hud::kDecalRows * 4;
+    static std::vector<float> data(kFloats);
+    SyncGuest(addr, kFloats * 4);
+    G().ReadGpuPartial(addr, data.data(), kFloats * 4);
+    if (hle::hud::HideRings(data.data()) == 0)
+        return table;
+    if (ring_tables_.size() > 16) { // (tables of earlier stages)
+        for (auto& [a, old] : ring_tables_) {
+            if (old.view)
+                Cur().retired_buffer_views.push_back(old.view);
+            Retire(old.buf);
+        }
+        ring_tables_.clear();
+        return DecalsWithoutRings(addr, table);
+    }
+    BeginFrame();
+    if (r.view)
+        Cur().retired_buffer_views.push_back(r.view), r.view = VK_NULL_HANDLE;
+    Retire(r.buf); // (draws already recorded keep reading the old copy)
+    r.buf = MakeBuffer(kFloats * 4, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    VkBuffer sb;
+    u64 so;
+    std::memcpy(Stage(kFloats * 4, sb, so), data.data(), kFloats * 4);
+    const VkBufferCopy region{so, 0, kFloats * 4};
+    vkCmdCopyBuffer(Cur().upload, sb, r.buf.buffer, 1, &region);
+    VkBufferViewCreateInfo bvi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+    bvi.buffer = r.buf.buffer;
+    bvi.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    bvi.range = kFloats * 4;
+    if (vkCreateBufferView(dev_, &bvi, nullptr, &r.view) != VK_SUCCESS)
+        return table;
+    r.frame = frame_counter_;
+    return r.view;
 }
 
 void VulkanRenderer::MarkTexturesDirty(u64 gpu_va, u64 size) {

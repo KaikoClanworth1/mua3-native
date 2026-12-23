@@ -8,10 +8,13 @@
 // Files: renderer_vk.cpp (device helpers, targets, shaders, draws, present), textures_vk.cpp (textures, texel buffers,
 // samplers), compute_vk.cpp (compute dispatches, the guest memory they write kept on the GPU, the culling pass).
 #pragma once
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -19,9 +22,11 @@
 
 #include <vulkan/vulkan.h>
 
+#include "core/memory.h"
 #include "gpu/dxbc/spirv.h"
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
+#include "gpu/overlay.h"
 #include "gpu/renderer.h"
 #include "gpu/shader/translator.h"
 #include "gpu/vulkan/vk_display.h"
@@ -47,6 +52,12 @@ public:
         return it == cull_lists_.end() ? 0 : it->second.count;
     }
 
+    // What is drawn over the shown frame (gpu/overlay.h).
+    using OverlayItem = gpu::OverlayItem;
+    std::function<void(std::vector<OverlayItem>&, u32 width, u32 height)> overlay_source; // GPU thread, at each present
+    // The atlas the glyph items show: one coverage byte per pixel. Any thread; taken up at the next present.
+    void SetOverlayAtlas(std::vector<u8> pixels, u32 width, u32 height);
+
     // ---- test and debug aids (any thread)
     // The next presented frame, at the game's own size, as a .bmp (mua3_cmd "shot").
     void RequestFrameShot(const fs::path& path) {
@@ -55,19 +66,43 @@ public:
     }
     // Every render target into rt_dump/ at the next present (mua3_cmd "dumprt").
     std::atomic<bool> dump_surfaces_{false};
+    // Logs the next N draws: programs, targets, and where each texture came from (mua3_cmd "tracedraws N"; the lines
+    // match the Direct3D renderer's TRACE lines, so two logs of one scene can be compared).
+    std::atomic<int> trace_draws_{0};
     u64 FramesShown() const { return frame_counter_; }
 
 private:
+    // Device memory comes in blocks handed out in pieces: a driver allows only a few thousand allocations (4096 on
+    // many), and each one is slow.
+    struct MemPiece {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        u64 offset = 0, size = 0;
+        u8* map = nullptr; // (host-visible memory)
+        u32 block = 0;     // 1 + its index in mem_blocks_; 0: an allocation of its own
+    };
+    struct MemBlock {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        u64 size = 0;
+        u8* map = nullptr;
+        u32 type = 0;
+        bool images = false;       // (images and buffers keep to blocks of their own: bufferImageGranularity)
+        std::map<u64, u64> free;   // offset -> size
+    };
+    std::vector<MemBlock> mem_blocks_;
+    bool AllocMemory(const VkMemoryRequirements& req, u32 type, bool images, MemPiece& out);
+    void FreeMemory(MemPiece& p);
+    u64 mem_allocated_ = 0; // bytes of device memory held (blocks and own allocations)
+
     struct Buffer {
         VkBuffer buffer = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
+        MemPiece mem;
         u8* map = nullptr;
         u64 size = 0, used = 0;
         bool readback = false;
     };
     struct Image {
         VkImage image = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
+        MemPiece mem;
         VkImageView view = VK_NULL_HANDLE;
         VkFormat format = VK_FORMAT_UNDEFINED;
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -152,6 +187,7 @@ private:
     bool MakeImage(Image& img, VkImageType type, VkFormat format, u32 w, u32 h, u32 d, u32 layers, u32 levels,
                    VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageViewType view_type, VkImageAspectFlags aspect);
     VkImageView MakeView(const Image& img, VkImageViewType type, VkImageAspectFlags aspect);
+    void DestroyImage(Image& img);
     void Retire(Image& img);
     void Retire(Buffer& b);
     void Transition(VkCommandBuffer cmd, Image& img, VkImageLayout to);
@@ -205,6 +241,14 @@ private:
     void DecodeTexture(Texture& t, const u32* tic, const shader::TextureUse& use);
     TexelBuffer* GetTexelBuffer(const u32* tic);
     VkBufferView DummyBufferView(int int_kind);
+    // HUD option "character rings" off: the decal table without them
+    struct RingTable {
+        Buffer buf;
+        VkBufferView view = VK_NULL_HANDLE;
+        u64 frame = 0;
+    };
+    std::unordered_map<u64, RingTable> ring_tables_;
+    VkBufferView DecalsWithoutRings(u64 addr, VkBufferView table);
     VkSampler GetSampler(const u32* tsc, bool shadow);
     // What an unbound texture reads: `int_kind` as the shader declares it (0 float, 1 uint, 2 sint).
     VkImageView DummyView(shader::TexDim dim, bool array, int int_kind = 0);
@@ -264,6 +308,29 @@ private:
         u32 size, serial;
         u64 batch; // landed once this batch has run
     };
+    // Index and vertex data by guest address, kept on the GPU while the game draws it frame after frame (geometry_vk.cpp).
+    struct GeomBuf {
+        u64 addr = 0;
+        u32 size = 0;
+        Buffer buf;
+        std::vector<GpuBuf::CpuRange> cpu_ranges;
+        u64 first_seen = ~0ull, last_use = 0;
+        u32 dirty_streak = 0;
+        bool streaming = false; // rewritten every frame: not kept
+        u32 index_size = 0, min_v = 0, max_v = 0;
+        VkIndexType index_type = VK_INDEX_TYPE_UINT16;
+    };
+    std::unordered_map<u64, GeomBuf> index_cache_, vertex_cache_;
+    bool RefreshGeometry(GeomBuf& b, VkBufferUsageFlags usage, bool& fill);
+    GeomBuf* CachedIndices(u64 addr, u32 count, u32 index_size, bool strip);
+    GeomBuf* CachedVertices(u64 addr, u32 size);
+    void EvictGeometry();
+    void UploadTo(Buffer& dst, u64 off, u64 n, const u8* data);
+    // Per frame: constant buffer contents already in the frame's uniform memory (by content), and descriptor sets
+    // already written (by what they hold): most draws share scene and material constants with the one before.
+    std::unordered_map<u64, std::pair<u64, u32>> cb_cache_;
+    std::unordered_map<u64, VkDescriptorSet> set_cache_;
+    u64 cb_hits_ = 0, cb_misses_ = 0, set_hits_ = 0, set_misses_ = 0;
     GpuBuf* ComputeBuffer(u64 addr, u32 size);
     // The resident buffer holding [addr, addr + size), up to date with CPU writes, for drawing from directly.
     GpuBuf* ResidentBuffer(u64 addr, u64 size);
@@ -271,7 +338,6 @@ private:
     bool MakeGpuBuf(GpuBuf& b, u32 capacity);
     void FreeGpuBuf(GpuBuf& b);
     void Reupload(GpuBuf& b, bool all, u32 from = 0);
-    void UploadRange(GpuBuf& b, u32 off, u32 n, const u8* data);
     void FlushGpuBuf(GpuBuf& b);
     void QueueReadback(GpuBuf& b);
     void ApplyReadback(GpuBuf& b, const u8* now, u32 size, u32 serial);
@@ -320,6 +386,13 @@ private:
     std::unordered_map<u64, Shader*> compute_by_key_;
     std::unordered_map<u64, bool> geometry_emits_;
     std::unordered_map<u64, Pipeline> pipelines_;
+    // The driver's compiled pipelines, kept on disk between runs (shader_cache/vulkan_<card>.bin): a pipeline built
+    // before comes back in well under a millisecond instead of tens or hundreds.
+    VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+    fs::path pipeline_cache_path_;
+    u64 pipelines_built_ = 0, pipelines_saved_ = 0;
+    void LoadPipelineCache();
+    void SavePipelineCache();
     struct Watched {
         u64 cpu = 0, size = 0, hash = 0;
     };
@@ -356,6 +429,7 @@ private:
     std::unordered_map<std::string, int> logged_;
     bool Once(const std::string& what) { return logged_[what]++ == 0; }
     u64 skipped_draws_ = 0, drawn_ = 0;
+    bool trace_draw_ = false; // this draw is being traced
     // Where the GPU thread's time goes, per 600 frames (the periodic log line): nanoseconds in Draw, Dispatch, Present,
     // waiting for the GPU, applying copy-backs; bytes copied back and uploaded to resident buffers.
     struct Prof {
@@ -367,6 +441,17 @@ private:
         explicit ProfScope(u64& a) : acc(a) {}
         ~ProfScope() { acc += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()); }
     };
+
+    void DrawOverlay(VkCommandBuffer cmd, u32 image_index);
+    VkPipeline overlay_pipeline_ = VK_NULL_HANDLE;
+    VkPipelineLayout overlay_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout overlay_set_layout_ = VK_NULL_HANDLE;
+    VkSampler overlay_sampler_ = VK_NULL_HANDLE;
+    bool overlay_failed_ = false;
+    std::mutex atlas_mutex_;
+    std::vector<u8> atlas_pending_;
+    u32 atlas_w_ = 0, atlas_h_ = 0;
+    Image atlas_;
 
     // Copies a target's texels out at the end of this frame's commands; written to `path` once the frame has run.
     void QueueDump(Surface& s, const fs::path& path);
@@ -415,6 +500,20 @@ struct Tic {
     u32 Height() const { return (w[5] & 0xFFFF) + 1; }
     u32 Depth() const { return ((w[5] >> 16) & 0x3FFF) + 1; }
 };
+// Pages of a buffer the CPU wrote since they were last tracked on `channel`, as (buffer offset, size) runs.
+template <class Ranges>
+void CollectCpuWrites(const Ranges& ranges, std::vector<std::pair<u32, u32>>& out, u32 channel = 1) {
+    auto& mem = G().Mem();
+    for (auto& r : ranges) {
+        if (!mem.ConsumeDirty(r.cpu, r.size, channel))
+            continue;
+        for (u64 p = r.cpu & ~0xFFFull; p < r.cpu + r.size; p += 0x1000) {
+            const u64 lo = std::max(p, r.cpu), hi = std::min(p + 0x1000, r.cpu + r.size);
+            if (mem.ConsumeDirty(lo, hi - lo, channel))
+                out.push_back({r.off + u32(lo - r.cpu), u32(hi - lo)});
+        }
+    }
+}
 constexpr u32 kDriverCb = 13;
 constexpr u32 kDriverBytes = 1568; // the translator's "Driver" cbuffer (shader/translator.cpp), in u32 words:
 constexpr u32 kDrvAttrib = 4, kDrvSwizzle = 196, kDrvMisc = 324, kDrvGmem = 328, kDrvImage = 360;

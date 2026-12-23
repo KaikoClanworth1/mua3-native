@@ -390,6 +390,10 @@ void VkDisplay::DestroySwapchain() {
     if (!device_)
         return;
     vkDeviceWaitIdle(device_);
+    for (VkImageView v : views_)
+        if (v)
+            vkDestroyImageView(device_, v, nullptr);
+    views_.clear();
     if (swapchain_)
         vkDestroySwapchainKHR(device_, swapchain_, nullptr);
     swapchain_ = VK_NULL_HANDLE;
@@ -403,9 +407,39 @@ void VkDisplay::DropSurface() {
     surface_ = VK_NULL_HANDLE;
 }
 
+// The window went away under the GPU thread, before the main thread has read "going to the background" from its
+// event queue (a phone). Until the main thread says the app is back (SetForeground(true), sent once the new surface
+// exists), there is no window to make a surface from.
+void VkDisplay::SurfaceLost() {
+#ifdef __ANDROID__
+    foreground_.store(false, std::memory_order_release);
+#endif
+    DropSurface();
+}
+
+VkImageView VkDisplay::View(u32 index) {
+    if (views_.size() < images_.size())
+        views_.resize(images_.size(), VK_NULL_HANDLE);
+    if (index >= views_.size())
+        return VK_NULL_HANDLE;
+    if (!views_[index]) {
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = images_[index];
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = format_.format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCreateImageView(device_, &vi, nullptr, &views_[index]);
+    }
+    return views_[index];
+}
+
 bool VkDisplay::RestoreSurface() {
     if (swapchain_)
         return true;
+#ifdef __ANDROID__
+    if (!surface_ && !SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr))
+        return false; // (no native window yet)
+#endif
     if (!surface_ && !SDL_Vulkan_CreateSurface(window_, instance_, nullptr, &surface_)) {
         surface_ = VK_NULL_HANDLE;
         return false;
@@ -437,7 +471,7 @@ bool VkDisplay::Acquire(VkSemaphore ready, u32& index, VkImage& image) {
         return false;
     const VkResult r = vkAcquireNextImageKHR(device_, swapchain_, 1'000'000'000ull, ready, VK_NULL_HANDLE, &index);
     if (r == VK_ERROR_SURFACE_LOST_KHR) {
-        DropSurface();
+        SurfaceLost();
         return false;
     }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { // out of date, or no image within a second
@@ -458,7 +492,7 @@ void VkDisplay::Present(u32 index, VkSemaphore rendered) {
     pi.pImageIndices = &index;
     const VkResult r = vkQueuePresentKHR(queue_, &pi);
     if (r == VK_ERROR_SURFACE_LOST_KHR)
-        DropSurface();
+        SurfaceLost();
     else if (r == VK_ERROR_OUT_OF_DATE_KHR) // (not on "suboptimal": that is every frame while a phone's compositor rotates for us)
         DestroySwapchain();
 }

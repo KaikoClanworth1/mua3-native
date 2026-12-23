@@ -31,6 +31,8 @@ public:
     void SetForeground(bool on) { foreground_.store(on, std::memory_order_release); }
     // The main thread saw the window change size: the swapchain is made again before the next frame.
     void NoteResize() { resized_.store(true, std::memory_order_release); }
+    void WindowResized() { NoteResize(); }
+    bool Foreground() const { return foreground_.load(std::memory_order_acquire); }
     // Waits for the display (FIFO) or shows frames at once. Takes effect with the next swapchain (any thread).
     void SetVsync(bool on) {
         if (vsync_.exchange(on) != on)
@@ -43,6 +45,8 @@ public:
     bool Acquire(VkSemaphore ready, u32& index, VkImage& image);
     // Shows image `index` once `rendered` is signalled.
     void Present(u32 index, VkSemaphore rendered);
+    // A view of swapchain image `index` (made on first use, gone with the swapchain).
+    VkImageView View(u32 index);
 
     VkInstance Instance() const { return instance_; }
     VkPhysicalDevice Gpu() const { return gpu_; }
@@ -71,6 +75,7 @@ private:
     bool CreateSwapchain(std::string& error);
     void DestroySwapchain();
     void DropSurface();
+    void SurfaceLost();
     bool RestoreSurface();
     void LogGpu();
 
@@ -86,6 +91,7 @@ private:
     VkSurfaceFormatKHR format_{};
     VkExtent2D extent_{};
     std::vector<VkImage> images_;
+    std::vector<VkImageView> views_;
     VkPhysicalDeviceFeatures features_{}; // the ones enabled on the device
     VkPhysicalDeviceProperties props_{};
     std::vector<std::string> extensions_; // the ones enabled on the device

@@ -11,23 +11,6 @@ namespace gpu {
 
 using namespace vk;
 
-namespace {
-// Pages of a buffer the CPU wrote since they were last tracked on `channel`, as (buffer offset, size) runs.
-template <class Ranges>
-void CollectCpuWrites(const Ranges& ranges, std::vector<std::pair<u32, u32>>& out, u32 channel = 1) {
-    auto& mem = G().Mem();
-    for (auto& r : ranges) {
-        if (!mem.ConsumeDirty(r.cpu, r.size, channel))
-            continue;
-        for (u64 p = r.cpu & ~0xFFFull; p < r.cpu + r.size; p += 0x1000) {
-            const u64 lo = std::max(p, r.cpu), hi = std::min(p + 0x1000, r.cpu + r.size);
-            if (mem.ConsumeDirty(lo, hi - lo, channel))
-                out.push_back({r.off + u32(lo - r.cpu), u32(hi - lo)});
-        }
-    }
-}
-} // namespace
-
 // ================================================================ resident buffers
 bool VulkanRenderer::MakeGpuBuf(GpuBuf& b, u32 capacity) {
     b.capacity = capacity;
@@ -44,22 +27,6 @@ void VulkanRenderer::FreeGpuBuf(GpuBuf& b) {
             Cur().retired_buffer_views.push_back(v);
     b.views.clear();
     Retire(b.buf);
-}
-
-void VulkanRenderer::UploadRange(GpuBuf& b, u32 off, u32 n, const u8* data) {
-    if (!n)
-        return;
-    prof_.upload_bytes += n;
-    BeginFrame();
-    EndPass();
-    VkBuffer sb;
-    u64 so;
-    u8* dst = Stage(n, sb, so);
-    std::memcpy(dst, data, n);
-    const VkBufferCopy region{so, off, n};
-    VkCommandBuffer cmd = Cur().draw; // (in order with the kernels and draws around it)
-    vkCmdCopyBuffer(cmd, sb, b.buf.buffer, 1, &region);
-    BufferBarrier(cmd);
 }
 
 void VulkanRenderer::Reupload(GpuBuf& b, bool all, u32 from) {
@@ -105,7 +72,8 @@ void VulkanRenderer::Reupload(GpuBuf& b, bool all, u32 from) {
             continue;
         n = std::min(n, b.size - off);
         g.ReadGpuPartial(b.addr + off, b.snapshot.data() + off, n);
-        UploadRange(b, off, n, b.snapshot.data() + off);
+        prof_.upload_bytes += n;
+        UploadTo(b.buf, off, n, b.snapshot.data() + off);
         for (u32 p = off >> 12; n && p <= (off + n - 1) >> 12 && p < b.page_serial.size(); p++)
             b.page_serial[p] = b.serial;
     }
@@ -196,7 +164,7 @@ VulkanRenderer::GpuBuf* VulkanRenderer::ComputeBuffer(u64 addr, u32 size) {
                 for (auto [o, n] : cpu_runs) {
                     n = std::min(n, nb->size - std::min(o, nb->size));
                     if (n)
-                        UploadRange(*nb, o, n, nb->snapshot.data() + o);
+                        UploadTo(nb->buf, o, n, nb->snapshot.data() + o);
                 }
                 if (nb->gpu_dirty)
                     gpu_dirty_any_ = true;
@@ -429,7 +397,7 @@ void VulkanRenderer::PollReadbacks(bool wait, const GpuBuf* until) {
         if (need)
             need--;
     }
-    while (staging_pool_.size() > 16) { // (the pool keeps what a frame's copy-backs need)
+    while (staging_pool_.size() > 96) { // (the pool keeps what a frame's copy-backs need)
         Retire(staging_pool_.front());
         staging_pool_.erase(staging_pool_.begin());
     }
@@ -618,9 +586,15 @@ bool VulkanRenderer::PrepareQuadIndirect(GpuBuf& args, u32 off) {
             "cbuffer Params : register(b0) {\n    uint4 params;\n};\n"
             "ByteAddressBuffer a : register(t0);\nRWByteAddressBuffer o : register(u0);\n"
             "[numthreads(1, 1, 1)]\nvoid main(uint3 ltid : SV_GroupThreadID, uint3 gid : SV_GroupID) {\n"
-            "    uint4 v = a.Load4(params.x);\n"
-            "    o.Store4(0u, uint4(v.x / 4u * 6u, v.y, 0u, v.z));\n"
-            "    o.Store(16u, v.w);\n}\n";
+            "    uint count = a.Load(params.x);\n"
+            "    uint instances = a.Load(params.x + 4u);\n"
+            "    uint first = a.Load(params.x + 8u);\n"
+            "    uint base = a.Load(params.x + 12u);\n"
+            "    o.Store(0u, count / 4u * 6u);\n"
+            "    o.Store(4u, instances);\n"
+            "    o.Store(8u, 0u);\n"
+            "    o.Store(12u, first);\n"
+            "    o.Store(16u, base);\n}\n";
         quad_args_cs_ = std::make_unique<Shader>();
         quad_args_cs_->stage = shader::Stage::Compute;
         quad_args_cs_->hash = 0x51554144; // ("QUAD", for the log and dumps)

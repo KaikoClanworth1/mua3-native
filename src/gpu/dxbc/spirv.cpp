@@ -32,7 +32,7 @@ enum : u32 {
     OpImageQuerySizeLod = 103, OpImageQuerySize = 104, OpImageQueryLod = 105, OpImageQueryLevels = 106,
     OpConvertFToU = 109, OpConvertFToS = 110, OpConvertSToF = 111, OpConvertUToF = 112, OpBitcast = 124, OpSNegate = 126,
     OpFNegate = 127, OpIAdd = 128, OpFAdd = 129, OpISub = 130, OpFSub = 131, OpIMul = 132, OpFMul = 133, OpUDiv = 134,
-    OpFDiv = 136, OpUMod = 137, OpUMulExtended = 151, OpSMulExtended = 152, OpLogicalNotEqual = 165, OpLogicalOr = 166,
+    OpFDiv = 136, OpUMod = 137, OpUMulExtended = 151, OpSMulExtended = 152, OpIsNan = 156, OpIsInf = 157, OpLogicalNotEqual = 165, OpLogicalOr = 166,
     OpLogicalAnd = 167, OpLogicalNot = 168, OpSelect = 169, OpIEqual = 170, OpINotEqual = 171, OpUGreaterThan = 172,
     OpSGreaterThan = 173, OpUGreaterThanEqual = 174, OpSGreaterThanEqual = 175, OpULessThan = 176, OpSLessThan = 177,
     OpULessThanEqual = 178, OpSLessThanEqual = 179, OpFOrdEqual = 180, OpFUnordNotEqual = 183, OpFOrdLessThan = 184,
@@ -159,7 +159,9 @@ private:
 
     Parser& p_;
     Stage stage_;
-    bool float64_ = true; // the GPU has 64-bit floats (the few programs with double arithmetic need them)
+    // The GPU has 64-bit floats. Without them the few programs with double arithmetic compute in 32-bit floats: a
+    // double there is a float, and asdouble / asuint convert between the 64-bit pattern and it (less precise).
+    bool float64_ = true;
     static bool IsF(B b) { return b == B::Float || b == B::Double; }
     u32 next_id_ = 1;
     u32 glsl_ = 0, main_id_ = 0;
@@ -257,7 +259,7 @@ private:
         case B::Float: return Type(spv::OpTypeFloat, {32});
         case B::Double:
             if (!float64_)
-                Fail("double arithmetic on a GPU without 64-bit floats");
+                return Type(spv::OpTypeFloat, {32});
             caps_.insert(10); // Float64
             return Type(spv::OpTypeFloat, {64});
         default: Fail("void value");
@@ -291,7 +293,7 @@ private:
             if (bits)
                 Fail("double constant");
             v.konst = false;
-            v.id = Type(spv::OpConstant, {Scalar(b), 0, 0});
+            v.id = float64_ ? Type(spv::OpConstant, {Scalar(b), 0, 0}) : Type(spv::OpConstant, {Scalar(b), 0});
         } else {
             v.id = Type(spv::OpConstant, {Scalar(b), bits});
         }
@@ -388,8 +390,14 @@ private:
         const Ty t{to.b, to.n};
         const B from = v.t.b;
         if (to.b == B::Double || from == B::Double) { // doubles: always at run time
-            if (IsF(to.b) && IsF(from))
+            if (IsF(to.b) && IsF(from)) {
+                if (!float64_) { // (the same 32-bit type under both names)
+                    v.t.b = to.b;
+                    v.konst = false;
+                    return v;
+                }
                 return Op(115 /* OpFConvert */, t, {v.id});
+            }
             if (to.b == B::Double) {
                 if (from == B::Bool)
                     return Convert(Convert(v, {B::Float, v.t.n}), t);
@@ -937,14 +945,21 @@ private:
         }
         if (n == "asdouble") { // asdouble(low word, high word)
             V lo = Convert(Bits(Arg(e, 0), B::Uint), {B::Uint, 1}), hi = Convert(Bits(Arg(e, 1), B::Uint), {B::Uint, 1});
+            if (!float64_)
+                return DoubleBitsToFloat(lo, hi);
             V both = Op(spv::OpCompositeConstruct, {B::Uint, 2}, {lo.id, hi.id});
             return Op(spv::OpBitcast, {B::Double, 1}, {both.id});
         }
         if (n == "asuint" && e->a.size() == 3) { // asuint(double, out low word, out high word)
             V d = Convert(Arg(e, 0), {B::Double, 1});
             LValue lo = EvalLValue(e->a[1].get()), hi = EvalLValue(e->a[2].get());
-            V both = Op(spv::OpBitcast, {B::Uint, 2}, {d.id});
-            V l = Op(spv::OpCompositeExtract, {B::Uint, 1}, {both.id, 0}), h = Op(spv::OpCompositeExtract, {B::Uint, 1}, {both.id, 1});
+            V l, h;
+            if (float64_) {
+                V both = Op(spv::OpBitcast, {B::Uint, 2}, {d.id});
+                l = Op(spv::OpCompositeExtract, {B::Uint, 1}, {both.id, 0}), h = Op(spv::OpCompositeExtract, {B::Uint, 1}, {both.id, 1});
+            } else {
+                FloatToDoubleBits(d, l, h);
+            }
             WriteLValue(lo, Convert(Bits(l, lo.t.b == B::Bool ? B::Uint : lo.t.b), lo.t));
             WriteLValue(hi, Convert(Bits(h, hi.t.b == B::Bool ? B::Uint : hi.t.b), hi.t));
             return Void();
@@ -982,6 +997,12 @@ private:
         if (n == "log2") return f1(spv::Log2);
         if (n == "sin") return f1(spv::Sin);
         if (n == "cos") return f1(spv::Cos);
+        if (n == "isnan" || n == "isinf") {
+            V v = Arg(e, 0);
+            if (!IsF(v.t.b))
+                v = Convert(v, {B::Float, v.t.n});
+            return Op(n == "isnan" ? spv::OpIsNan : spv::OpIsInf, {B::Bool, v.t.n}, {v.id});
+        }
         if (n == "rcp") {
             V v = Arg(e, 0);
             v = Convert(v, {B::Float, v.t.n});
@@ -1084,6 +1105,37 @@ private:
         if (fit == p_.funcs.end())
             Fail("unknown function " + n);
         return CallUser(e, fit->second);
+    }
+    // Without 64-bit floats: the 32-bit float nearest (rounded toward zero) to the double with these two words, and
+    // the double's words for a 32-bit float (exact). Zero, infinities and NaN keep their kind; doubles too small for a
+    // float become zero, too large infinity.
+    V Sel(V c, V x, V y) { return Op(spv::OpSelect, x.t, {c.id, x.id, y.id}); }
+    V DoubleBitsToFloat(V lo, V hi) {
+        V sign = Binary("&", hi, ConstU(0x80000000u));
+        V e = Binary("&", Binary(">>", hi, ConstU(20)), ConstU(0x7FF));
+        V frac = Binary("&", hi, ConstU(0xFFFFF));
+        V m = Binary("|", Binary("<<", frac, ConstU(3)), Binary(">>", lo, ConstU(29)));
+        V fe = Binary("-", Bits(e, B::Int), ConstI(896)); // (1023 - 127)
+        V small = Binary("<=", fe, ConstI(0)), large = Binary(">=", fe, ConstI(255));
+        V nan = Binary("&&", Binary("==", e, ConstU(0x7FF)), Binary("!=", Binary("|", frac, lo), ConstU(0)));
+        V bits = Binary("|", Binary("<<", Bits(fe, B::Uint), ConstU(23)), m);
+        bits = Sel(large, Sel(nan, ConstU(0x7FC00000u), ConstU(0x7F800000u)), bits);
+        bits = Sel(small, ConstU(0), bits);
+        bits = Binary("|", bits, sign);
+        V f = Op(spv::OpBitcast, {B::Float, 1}, {bits.id});
+        f.t.b = B::Double;
+        return f;
+    }
+    void FloatToDoubleBits(V d, V& lo, V& hi) {
+        d.t.b = B::Float;
+        V b = Op(spv::OpBitcast, {B::Uint, 1}, {d.id});
+        V sign = Binary("&", b, ConstU(0x80000000u));
+        V e = Binary("&", Binary(">>", b, ConstU(23)), ConstU(0xFF));
+        V zero = Binary("==", e, ConstU(0)); // (zero, and the tiny denormals with it)
+        V m = Sel(zero, ConstU(0), Binary("&", b, ConstU(0x7FFFFF)));
+        V de = Sel(zero, ConstU(0), Sel(Binary("==", e, ConstU(0xFF)), ConstU(0x7FF), Binary("+", e, ConstU(896))));
+        hi = Binary("|", Binary("|", sign, Binary("<<", de, ConstU(20))), Binary(">>", m, ConstU(3)));
+        lo = Binary("<<", m, ConstU(29));
     }
     V MinMax(bool min, Ty t, V a, V b) {
         const u32 inst = IsF(t.b) ? (min ? spv::NMin : spv::NMax)
@@ -1637,8 +1689,13 @@ private:
 } // namespace
 
 bool CompileHlslToSpirv(const std::string& source, Stage stage, std::vector<u32>& out, std::string& err,
-                        std::vector<SpirvBinding>* bindings, bool float64) {
+                        std::vector<SpirvBinding>* bindings, u32* doubles, bool float64) {
     try {
+        if (doubles) { // lines with double arithmetic (the caller may want to say so)
+            *doubles = 0;
+            for (size_t at = 0; (at = source.find("asdouble(", at)) != std::string::npos; at = source.find('\n', at))
+                (*doubles)++;
+        }
         Parser p(Lex(source));
         p.ParseProgram();
         SpirvGen g(p, stage, float64);

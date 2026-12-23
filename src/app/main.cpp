@@ -66,8 +66,8 @@ ImVec2 UiVec(float x, float y) { return ImVec2(x * g_ui, y * g_ui); }
 // Settings changed in the game's GRAPHICS page (core::System::UpdateConfig): the window mode and size, and the
 // overlay's FPS counter. The frame limiter reads the running config itself.
 // Hidden test instances keep their window as it is.
-void ApplyGameSettings(const core::Config& n, core::Config& cfg, platform::Display& display, platform::Input& input,
-                       bool keep_window) {
+// (The part that is not about the window, shared with the Vulkan loop: ApplyGameSettings below does both.)
+void ApplyInputAndSoundSettings(const core::Config& n, core::Config& cfg, platform::Input& input, bool keep_window) {
     cfg.show_fps = n.show_fps;
     cfg.fps_limit = n.fps_limit;
     cfg.vsync = n.vsync;
@@ -91,6 +91,11 @@ void ApplyGameSettings(const core::Config& n, core::Config& cfg, platform::Displ
     cfg.hud_off = n.hud_off;
     LOG_INFO("Main", "settings from the game: {} {}x{}, fps limit {}, show fps {}", n.fullscreen ? "fullscreen" : "window",
              n.width, n.height, n.fps_limit, n.show_fps);
+}
+
+void ApplyGameSettings(const core::Config& n, core::Config& cfg, platform::Display& display, platform::Input& input,
+                       bool keep_window) {
+    ApplyInputAndSoundSettings(n, cfg, input, keep_window);
     if (keep_window)
         return;
     SDL_Window* w = display.Window();
@@ -313,7 +318,24 @@ int RunVulkan(core::Config& cfg, core::System& sys, const fs::path& input_script
     const bool read_pads = !test_instance || std::getenv("MUA3_TEST_PADS") != nullptr;
     auto next_dump = std::chrono::steady_clock::now() + std::chrono::seconds(watch_seconds);
     bool quit = false, focused = true;
+    u32 settings_generation = sys.ConfigGeneration();
     while (!quit && !sys.ExitRequested()) {
+        if (const u32 g = sys.ConfigGeneration(); g != settings_generation) { // changed in the game's menus
+            settings_generation = g;
+            const core::Config n = sys.CfgSnapshot();
+            ApplyInputAndSoundSettings(n, cfg, input, test_instance);
+            display.SetVsync(n.vsync);
+            if (!test_instance) {
+                const bool fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+                if (n.fullscreen != fullscreen)
+                    SDL_SetWindowFullscreen(window, n.fullscreen);
+                if (!n.fullscreen && (n.width != cfg.width || n.height != cfg.height || n.fullscreen != cfg.fullscreen)) {
+                    SDL_SetWindowSize(window, n.width, n.height);
+                    SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+                }
+            }
+            cfg.width = n.width, cfg.height = n.height, cfg.fullscreen = n.fullscreen;
+        }
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             switch (e.type) {
@@ -486,6 +508,8 @@ void PollCommandFile(platform::Input* input) {
                 g_vk_renderer->RequestFrameShot(fs::u8path(arg));
             } else if (cmd == "dumprt" && g_vk_renderer) {
                 g_vk_renderer->dump_surfaces_ = true;
+            } else if (cmd == "tracedraws" && g_vk_renderer) { // tracedraws <N>: the next N draws into the log
+                g_vk_renderer->trace_draws_ = std::atoi(arg.c_str());
             } else if (cmd == "shotui" && g_display) { // the window as shown, overlay included
                 g_display->capture_path = fs::u8path(arg);
             } else if (cmd == "chapter") { // chapter <N> [S:P]: the debug save's next CONTINUE (MUA3_DEBUG_STAGE only)
