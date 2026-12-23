@@ -24,8 +24,10 @@
         <!-- CPU profiles over adb (simpleperf), as for any shipped app: sampling only, no debugging access. -->
         <profileable android:shell="true" />
 
-        <!-- Step 1 of docs/android_plan.md: starts the runtime and shows its log. The launcher and the game's own
-             activity replace it. -->
+        <!-- SDL reads SDL_ENV.* into its environment: landscape only. -->
+        <meta-data android:name="SDL_ENV.SDL_ORIENTATIONS" android:value="LandscapeLeft LandscapeRight" />
+
+        <!-- The entry until the launcher exists: checks for the game's files, then starts the game. -->
         <activity
             android:name=".BootActivity"
             android:exported="true"
@@ -36,5 +38,17 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- The game (SDL's activity). It handles every configuration change itself: folding or unfolding the
+             phone must not restart it. -->
+        <activity
+            android:name=".GameActivity"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:screenOrientation="sensorLandscape"
+            android:resizeableActivity="true"
+            android:preferMinimalPostProcessing="true"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|density|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation" />
     </application>
 </manifest>

@@ -1,6 +1,8 @@
-// MUA3 Native on Android: the runtime's entry (step 1 of docs/android_plan.md: no window yet, the game runs
-// without a renderer and the log shows how far it gets).
-#include <jni.h>
+// MUA3 Native on Android: the game's entry, called by SDL's activity (android/java/.../GameActivity.java).
+// So far (docs/android_plan.md, steps 1-3): the window with its Vulkan swapchain, and the game running beside it
+// with a renderer that draws nothing.
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
 
 #include <chrono>
 #include <string>
@@ -9,6 +11,7 @@
 #include <sys/system_properties.h>
 #include <unistd.h>
 
+#include "android/vk_display.h"
 #include "common/common.h"
 #include "common/crash.h"
 #include "core/config.h"
@@ -57,13 +60,8 @@ private:
     std::chrono::steady_clock::time_point last_ = std::chrono::steady_clock::now();
 };
 
-void Run(std::string folder) {
-    if (chdir(folder.c_str()) != 0)
-        return;
-    common::RotateLog("mua3", 10);
-    common::SetLogFile("mua3.log");
-    LogDevice();
-
+// Starts the game on the files in the current folder. False: it could not start (the log says why).
+bool StartGame() {
     core::Config cfg;
     cfg.Load("mua3.ini");
     if (!std::getenv("MUA3_SKIP_DATA_CHECK")) {
@@ -72,44 +70,88 @@ void Run(std::string folder) {
             for (auto& l : chk.lines)
                 LOG_ERROR("Main", "game data check failed: {}", l);
             LOG_ERROR("Main", "{}", chk.Message());
-            return;
+            return false;
         }
         LOG_INFO("Main", "game data check: {} checks passed", chk.checks);
     }
-
     static core::System sys(cfg); // (lives as long as the process)
     std::string error;
     if (!sys.Load(error)) {
         LOG_ERROR("Main", "Load failed: {}", error);
-        return;
+        return false;
     }
     static NullRenderer renderer;
     gpu::G().SetRenderer(&renderer);
     gpu::InstallNvnEncoder(gpu::G());
     sys.Start();
-    for (int t = 1;; t++) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-        if (t % 10 == 0)
-            sys.Kern().DumpAllThreads();
-    }
+    return true;
 }
 
 } // namespace
 
-extern "C" JNIEXPORT void JNICALL Java_io_github_kaikoclanworth1_mua3_BootActivity_nativeStart(JNIEnv* env, jclass, jstring folder,
-                                                                                              jobjectArray extras) {
-    const jsize n = env->GetArrayLength(extras);
-    for (jsize i = 0; i + 1 < n; i += 2) {
-        auto k = static_cast<jstring>(env->GetObjectArrayElement(extras, i));
-        auto v = static_cast<jstring>(env->GetObjectArrayElement(extras, i + 1));
-        const char* ks = env->GetStringUTFChars(k, nullptr);
-        const char* vs = env->GetStringUTFChars(v, nullptr);
-        setenv(ks, vs, 1);
-        env->ReleaseStringUTFChars(k, ks);
-        env->ReleaseStringUTFChars(v, vs);
+int main(int, char**) {
+    const char* folder = std::getenv("MUA3_FOLDER");
+    if (!folder || chdir(folder) != 0)
+        return 1;
+    common::RotateLog("mua3", 10);
+    common::SetLogFile("mua3.log");
+    LogDevice();
+
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+        LOG_ERROR("Main", "SDL_Init failed: {}", SDL_GetError());
+        return 1;
     }
-    const char* f = env->GetStringUTFChars(folder, nullptr);
-    std::string dir = f;
-    env->ReleaseStringUTFChars(folder, f);
-    std::thread(Run, std::move(dir)).detach();
+    SDL_Window* window = SDL_CreateWindow("MUA3 Native", 1280, 720, SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE);
+    if (!window) {
+        LOG_ERROR("Main", "no window: {}", SDL_GetError());
+        return 1;
+    }
+    android::VkDisplay display;
+    std::string error;
+    if (!display.Init(window, error)) {
+        LOG_ERROR("Main", "Vulkan: {}", error);
+        return 1;
+    }
+    const bool running = StartGame();
+
+    bool quit = false, foreground = true;
+    u64 frame = 0;
+    auto next_dump = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (!quit) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            switch (e.type) {
+            case SDL_EVENT_QUIT:
+            case SDL_EVENT_TERMINATING:
+                quit = true;
+                break;
+            case SDL_EVENT_WILL_ENTER_BACKGROUND: // the surface goes away with the screen (home, lock, folding)
+                foreground = false;
+                display.DropSurface();
+                LOG_INFO("Main", "to the background");
+                break;
+            case SDL_EVENT_DID_ENTER_FOREGROUND:
+                foreground = true;
+                LOG_INFO("Main", "to the foreground");
+                break;
+            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+                LOG_INFO("Main", "window is now {}x{} pixels", e.window.data1, e.window.data2);
+                break;
+            default:
+                break;
+            }
+        }
+        // (a placeholder picture until the renderer draws: dark blue when the game started, dark red when not)
+        const float pulse = 0.10f + 0.05f * float((frame++ / 30) % 2);
+        const float color[4] = {running ? 0.02f : pulse * 2, 0.03f, running ? pulse : 0.03f, 1.0f};
+        if (!foreground || !display.PresentClear(color))
+            SDL_Delay(50);
+        if (running && std::chrono::steady_clock::now() >= next_dump && std::getenv("MUA3_WATCH")) {
+            next_dump += std::chrono::seconds(15);
+            core::Sys().Kern().DumpAllThreads();
+        }
+    }
+    LOG_INFO("Main", "closing");
+    _exit(0); // (game threads are still running: no orderly teardown yet)
 }

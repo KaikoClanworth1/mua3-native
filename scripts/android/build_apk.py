@@ -99,6 +99,8 @@ def main():
 
     # Java
     sources = list((REPO / 'android' / 'java').rglob('*.java'))
+    # SDL's own activity classes, from the SDL the native side is built from
+    sources += list((MAIN / 'external' / 'SDL' / 'android-project' / 'app' / 'src' / 'main' / 'java').rglob('*.java'))
     (OUT / 'sources.txt').write_text('\n'.join(f'"{s.as_posix()}"' for s in sources))
     run(JAVA / 'bin' / 'javac.exe', '-nowarn', '-Xlint:-options', '-source', '8', '-target', '8', '-encoding', 'UTF-8',
         '-bootclasspath', PLATFORM_JAR, '-classpath', BUILD_TOOLS / 'core-lambda-stubs.jar', '-d', OUT / 'classes',
@@ -112,6 +114,7 @@ def main():
     # Native libraries without their debug info (the unstripped ones stay in build/android for crash symbols)
     libs = {
         'libmain.so': lib,
+        'libSDL3.so': NATIVE / 'SDL' / 'libSDL3.so',
         'libc++_shared.so': LLVM / 'sysroot' / 'usr' / 'lib' / 'aarch64-linux-android' / 'libc++_shared.so',
     }
     (OUT / 'lib').mkdir()

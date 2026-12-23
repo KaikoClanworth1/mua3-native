@@ -18,6 +18,14 @@ set(EXT ${ROOT}/external)
 
 add_subdirectory(${EXT}/dynarmic/externals/fmt ${CMAKE_BINARY_DIR}/fmt EXCLUDE_FROM_ALL)
 
+# SDL3 (window, input, audio): a shared library beside libmain.so, loaded by SDL's own activity (its Java side is
+# compiled into the APK by scripts/android/build_apk.py).
+set(SDL_SHARED ON CACHE BOOL "" FORCE)
+set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+add_subdirectory(${EXT}/SDL ${CMAKE_BINARY_DIR}/SDL EXCLUDE_FROM_ALL)
+
 execute_process(COMMAND git describe --tags --always --dirty WORKING_DIRECTORY "${ROOT}"
                 OUTPUT_VARIABLE MUA3_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 set(MUA3_VERSION_NAME "" CACHE STRING "Version shown by release builds (empty: git describe)")
@@ -55,5 +63,5 @@ target_compile_options(fmt PRIVATE -include cstdlib) # (this fmt uses malloc wit
 target_compile_options(main PRIVATE -fdeclspec)
 target_compile_options(main PRIVATE -march=armv8-a+crypto -fno-strict-aliasing -ffp-contract=off
                                     -Wno-unused-value -Wno-nonportable-include-path)
-target_link_libraries(main PRIVATE fmt::fmt log android)
+target_link_libraries(main PRIVATE fmt::fmt SDL3::SDL3-shared vulkan log android)
 target_link_options(main PRIVATE -Wl,--no-undefined)
