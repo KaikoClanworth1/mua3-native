@@ -125,7 +125,8 @@ public:
             FuncInfo* fi = queue_.back();
             queue_.pop_back();
             cur_fn_ = fi;
-            BeginFunction(fi->id, fn_void);
+            // ("KPart" functions are a big kernel cut into pieces for a driver's compiler: kept apart)
+            BeginFunction(fi->id, fn_void, fi->f->name.rfind("KPart", 0) == 0 ? 2u /* DontInline */ : 0u);
             scopes_.emplace_back();
             for (size_t i = 0; i < fi->f->params.size(); i++)
                 scopes_.back()[fi->f->params[i].name] = fi->params[i];
@@ -1632,10 +1633,10 @@ private:
     }
 
     // ---------------- functions and the module
-    void BeginFunction(u32 id, u32 fn_type) {
+    void BeginFunction(u32 id, u32 fn_type, u32 control = 0) {
         body_.clear();
         locals_.clear();
-        Put(funcs_, spv::OpFunction, {VoidType(), id, 0, fn_type});
+        Put(funcs_, spv::OpFunction, {VoidType(), id, control, fn_type});
         Put(funcs_, spv::OpLabel, {NewId()});
         terminated_ = false;
     }

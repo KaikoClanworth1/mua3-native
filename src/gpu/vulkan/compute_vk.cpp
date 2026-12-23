@@ -453,6 +453,13 @@ void VulkanRenderer::Dispatch(const ComputeLaunch& l) {
             LOG_WARN("Vulkan", "compute dispatches skipped: a kernel could not be built (what it computes is missing)");
         return;
     }
+    // Debug: MUA3_VK_SKIP_CS=<hash> leaves one kernel's dispatches out (to see on screen what it computes).
+    static const u64 skip_cs = [] {
+        const char* e = std::getenv("MUA3_VK_SKIP_CS");
+        return e ? std::strtoull(e, nullptr, 16) : 0ull;
+    }();
+    if (skip_cs && base->hash == skip_cs)
+        return;
     // ---- constant buffers (the launch's slots) and textures
     ConstBufferBinding cb[18]{};
     for (u32 i = 0; i < 8; i++)
@@ -489,7 +496,13 @@ void VulkanRenderer::Dispatch(const ComputeLaunch& l) {
             waiting_dispatches_++;
         return;
     }
-    const bool log = Once(fmt::format("dispatch{:x}", key)) && dispatches_ < 4000;
+    const bool log = Once(fmt::format("dispatch{:x}", key)) && (dispatches_ < 4000 || base->big_text);
+    if (log && base->big_text) // (what a big kernel works on: its tables)
+        for (auto& t : base->info.textures)
+            if (t.slot < 32 && tex.have[t.slot]) {
+                const Tic tic{tex.tic[t.slot]};
+                LOG_INFO("Vulkan", "  kernel {:016x} table {}: {:#x}, format {:#x}, {} wide", cs->hash, t.slot, tic.Address(), tic.Format(), tic.Width());
+            }
     if (log)
         LOG_INFO("Vulkan", "dispatch {:#x} cs {:016x} grid {}x{}x{} block {}x{}x{} shared {:#x}", prog, cs->hash, grid[0], grid[1], grid[2],
                  l.block[0], l.block[1], l.block[2], l.shared_bytes);
@@ -585,8 +598,14 @@ void VulkanRenderer::Dispatch(const ComputeLaunch& l) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cs->pipeline);
     if (set)
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cs->pipeline_layout, 0, 1, &set, 0, nullptr);
+    if (gpu_times_) {
+        if (!gpu_costs_.count(0xC000000000000000ull ^ cs->hash))
+            gpu_costs_[0xC000000000000000ull ^ cs->hash].name = fmt::format("kernel {:016x} (of {:016x})", cs->hash, base->hash);
+        GpuMark(0xC000000000000000ull ^ cs->hash);
+    }
     vkCmdDispatch(cmd, grid[0], grid[1], grid[2]);
     BufferBarrier(cmd);
+    GpuMark(1);
     dispatches_++;
     if (cs->info.writes_gmem)
         g.BumpMemEpoch(); // (what was uploaded from that memory by address is no longer known to be current)

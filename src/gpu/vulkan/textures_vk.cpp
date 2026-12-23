@@ -197,8 +197,16 @@ void VulkanRenderer::DecodeTexture(Texture& t, const u32* words, const shader::T
     BeginFrame();
     if (t.img.image)
         Retire(t.img);
+    // A 16-bit texture compared against (a baked shadow map): a depth format, the only kind Vulkan lets a
+    // comparison sampler read. (Direct3D compares R16 as it is.)
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    if (use.shadow && vf == VK_FORMAT_R16_UNORM && image_type == VK_IMAGE_TYPE_2D &&
+        FormatHas(VK_FORMAT_D16_UNORM, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT)) {
+        vf = VK_FORMAT_D16_UNORM;
+        aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    }
     if (!MakeImage(t.img, image_type, vf, width, height, first_slice ? 1 : depth, layers, mips, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, flags, vt,
-                   VK_IMAGE_ASPECT_COLOR_BIT))
+                   aspect))
         return fail("the driver refused the image");
     t.view_type = vt;
     VkCommandBuffer up = Cur().upload;
@@ -245,7 +253,7 @@ void VulkanRenderer::DecodeTexture(Texture& t, const u32* words, const shader::T
                 std::memcpy(dst + at, lin, size_t(row) * l.bh);
             VkBufferImageCopy r{};
             r.bufferOffset = so + at;
-            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1};
+            r.imageSubresource = {aspect, mip, layer, 1};
             r.imageExtent = {l.w, l.h, first_slice ? 1 : l.d};
             regions.push_back(r);
             at += common::AlignUp(out_size(l), 16);
@@ -284,6 +292,22 @@ VulkanRenderer::TexelBuffer* VulkanRenderer::GetTexelBuffer(const u32* words) {
     t.last_use = frame_counter_;
     for (auto& [cpu, n] : t.ranges)
         t.dirty |= G().Mem().ConsumeDirty(cpu, n, 0);
+    static const bool by_content = [] {
+        const char* e = std::getenv("MUA3_TB_BY_CONTENT"); // (=0: write tracking only)
+        return !e || std::atoi(e) != 0;
+    }();
+    if (!t.dirty && by_content && t.ok && !t.shadow.empty() && t.compared_frame != frame_counter_) {
+        t.compared_frame = frame_counter_;
+        static thread_local std::vector<u8> now;
+        now.resize(t.shadow.size());
+        const size_t got = G().ReadGpuPartial(t.gpu_va, now.data(), now.size());
+        std::memset(now.data() + got, 0, now.size() - got);
+        tb_compared_bytes_ += now.size();
+        if (std::memcmp(now.data(), t.shadow.data(), now.size()) != 0) {
+            t.dirty = true;
+            tb_found_changed_++;
+        }
+    }
     if (!t.dirty)
         return &t;
     t.dirty = false;
@@ -351,6 +375,13 @@ VulkanRenderer::TexelBuffer* VulkanRenderer::GetTexelBuffer(const u32* words) {
     }
     const VkBufferCopy region{so, 0, out_bytes};
     vkCmdCopyBuffer(Cur().upload, sb, t.buf.buffer, 1, &region);
+    t.shadow.clear();
+    if (bytes <= (1u << 20)) { // (the small ones are compared by content each frame; see TexelBuffer::shadow)
+        t.shadow.resize(bytes);
+        const size_t got = G().ReadGpuPartial(t.gpu_va, t.shadow.data(), bytes);
+        std::memset(t.shadow.data() + got, 0, bytes - got);
+        t.compared_frame = frame_counter_;
+    }
     VkBufferViewCreateInfo bvi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
     bvi.buffer = t.buf.buffer;
     bvi.format = vf;

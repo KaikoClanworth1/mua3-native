@@ -1,5 +1,6 @@
 #include "gpu/vulkan/renderer_vk.h"
 
+#include <string_view>
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -78,7 +79,6 @@ VulkanRenderer::VulkanRenderer(VkDisplay& display) : display_(display), dev_(dis
         vkCreateFence(dev_, &fci, nullptr, &f.fence);
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         vkCreateSemaphore(dev_, &sci, nullptr, &f.acquired);
-        vkCreateSemaphore(dev_, &sci, nullptr, &f.rendered);
         f.uniform = MakeBuffer(kUniformRing, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
         f.vertex = MakeBuffer(kVertexRing, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, true);
         f.staging = MakeBuffer(kStagingRing, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
@@ -115,16 +115,42 @@ VulkanRenderer::~VulkanRenderer() {
         vkDeviceWaitIdle(dev_); // (the process ends with the renderer: the driver frees the rest)
 }
 
+void VulkanRenderer::SetRenderScale(u32 thirds) {
+    if (res_scale_fixed_)
+        return;
+    thirds = std::clamp<u32>(thirds, 1, 12);
+    if (thirds != res_scale3_)
+        LOG_INFO("Vulkan", "render scale: {:.2f}x of the game's own size (screen-shaped targets made from now on)", thirds / 3.0);
+    res_scale3_ = thirds;
+}
+
 // ---- pipelines built off the GPU thread
 static constexpr u64 kHeavyBuild = 128 << 10; // bytes of SPIR-V from which a compute kernel counts as a long build
 void VulkanRenderer::StartBuilders() {
     build_sync_ = std::getenv("MUA3_VK_SYNC_BUILD") != nullptr;
+    {
+        u32 qn = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(display_.Gpu(), &qn, nullptr);
+        std::vector<VkQueueFamilyProperties> qs(qn);
+        vkGetPhysicalDeviceQueueFamilyProperties(display_.Gpu(), &qn, qs.data());
+        const u32 bits = display_.QueueFamily() < qn ? qs[display_.QueueFamily()].timestampValidBits : 0;
+        gpu_time_mask_ = bits >= 64 ? ~0ull : (1ull << bits) - 1;
+        gpu_times_ = std::getenv("MUA3_VK_GPU_TIMES") != nullptr;
+        if (gpu_times_)
+            LOG_INFO("Vulkan", "GPU times: {}", gpu_time_mask_ ? "on (timestamps at every pass and kernel)" : "this GPU's queue has no timestamps");
+    }
+    if (const char* e = std::getenv("MUA3_VK_SCALE3")) { // the render scale in thirds: 2 = two thirds, 3 = 1x, 6 = 2x
+        SetRenderScale(u32(std::max(std::atoi(e), 1)));
+        res_scale_fixed_ = true;
+    }
     // The compute kernels' memory helpers cover 8 windows; cut down to the windows a dispatch binds they are a
     // fraction of the size. On by default where the driver's compiler is slow on the full ones (phones, AMD);
     // MUA3_GMEM_NARROW=0/1 says otherwise.
     narrow_gmem_ = display_.IsAdreno() || display_.IsMali() || display_.IsAmd();
     if (const char* e = std::getenv("MUA3_GMEM_NARROW"))
         narrow_gmem_ = std::atoi(e) != 0;
+    if (const char* e = std::getenv("MUA3_VK_SPLIT")) // (trial: a big kernel's body in pieces of at least this many lines)
+        split_lines_ = u32(std::max(std::atoi(e), 0));
     if (build_sync_)
         return;
     const u32 n = display_.UnifiedMemory() ? 3 : 4;
@@ -552,14 +578,95 @@ void VulkanRenderer::BeginFrame() {
     cb_cache_.clear();
     cb_by_address_.clear();
     set_cache_.clear();
+    if (f.queries)
+        ReadGpuTimes(f);
     BeginCommands(f);
     f.begun = true;
+    if (gpu_times_ && gpu_time_mask_) {
+        if (!f.queries) {
+            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qi.queryCount = kGpuSpans;
+            vkCreateQueryPool(dev_, &qi, nullptr, &f.queries);
+        }
+        if (f.queries) {
+            vkCmdResetQueryPool(f.upload, f.queries, 0, kGpuSpans);
+            GpuMark(1, "uploads (textures, buffers) and work between passes", nullptr, f.upload);
+        }
+    }
+}
+
+// ---- GPU times
+void VulkanRenderer::GpuMark(u64 key, const char* kind, const Surface* target, VkCommandBuffer into) {
+    Frame& f = Cur();
+    if (!gpu_times_ || !f.queries || f.span_keys.size() >= kGpuSpans)
+        return;
+    if (key == 1 && !f.span_keys.empty() && f.span_keys.back() == 1)
+        return; // (still between passes)
+    if (!gpu_costs_.count(key)) {
+        GpuCost& c = gpu_costs_[key];
+        if (target)
+            c.name = fmt::format("{} {:#x} {}x{}{} format {:#x}", kind, target->gpu_va, target->width, target->height,
+                                 target->scale3 != 3 ? fmt::format(" (drawn at {}x{})", target->img.width, target->img.height) : "", target->format);
+        else
+            c.name = kind ? kind : "?";
+    }
+    vkCmdWriteTimestamp(into ? into : f.draw, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f.queries, u32(f.span_keys.size()));
+    f.span_keys.push_back(key);
+    gpu_span_key_ = key;
+}
+
+void VulkanRenderer::ReadGpuTimes(Frame& f) {
+    const size_t n = f.span_keys.size();
+    if (n >= 2) {
+        std::vector<u64> t(n);
+        if (vkGetQueryPoolResults(dev_, f.queries, 0, u32(n), n * 8, t.data(), 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            for (size_t i = 0; i + 1 < n; i++) {
+                GpuCost& c = gpu_costs_[f.span_keys[i]];
+                c.ticks += (t[i + 1] - t[i]) & gpu_time_mask_;
+                c.spans++;
+            }
+            gpu_cost_frames_++;
+        }
+    }
+    f.span_keys.clear();
+    if (!gpu_times_) {
+        vkDestroyQueryPool(dev_, f.queries, nullptr);
+        f.queries = VK_NULL_HANDLE;
+    }
+}
+
+void VulkanRenderer::LogGpuTimes() {
+    if (!gpu_cost_frames_)
+        return;
+    const double ms = double(display_.Properties().limits.timestampPeriod) / 1e6 / double(gpu_cost_frames_);
+    std::vector<const GpuCost*> list;
+    u64 total = 0, spans = 0;
+    for (auto& [k, c] : gpu_costs_) {
+        if (c.spans)
+            list.push_back(&c);
+        total += c.ticks;
+        spans += k != 1 ? c.spans : 0;
+    }
+    std::sort(list.begin(), list.end(), [](auto* a, auto* b) { return a->ticks > b->ticks; });
+    LOG_INFO("Vulkan", "GPU time per frame: {:.2f} ms in {:.1f} passes and kernels (over {} frames); the largest:", double(total) * ms,
+             double(spans) / double(gpu_cost_frames_), gpu_cost_frames_);
+    for (size_t i = 0; i < list.size() && i < 24; i++)
+        LOG_INFO("Vulkan", "  {:6.2f} ms  {:5.1f} spans {:6.1f} draws  {}", double(list[i]->ticks) * ms, double(list[i]->spans) / double(gpu_cost_frames_),
+                 double(list[i]->draws) / double(gpu_cost_frames_), list[i]->name);
+    LOG_INFO("Vulkan", "  clears per frame: {:.1f} as a pass's load operation, {:.1f} carried out on their own", double(clears_as_load_) / double(gpu_cost_frames_),
+             double(clears_flushed_) / double(gpu_cost_frames_));
+    clears_as_load_ = clears_flushed_ = 0;
+    for (auto& [k, c] : gpu_costs_)
+        c.ticks = c.spans = c.draws = 0;
+    gpu_cost_frames_ = 0;
 }
 
 void VulkanRenderer::EndPass() {
     if (!in_pass_)
         return;
     vkCmdEndRendering(Cur().draw);
+    GpuMark(1);
     in_pass_ = false;
     pass_count_ = 0;
     pass_color_ = {};
@@ -700,11 +807,23 @@ void VulkanRenderer::DropSurfaceImages(Surface& s) {
     Retire(s.sub);
 }
 
+// The render scale applies to screen-shaped targets (the frame and its half and quarter size passes); shadow maps,
+// tables and other square or tiny targets keep their size. (The Direct3D renderer's rule.)
+u32 VulkanRenderer::SurfaceScale(u64 gpu_va, u32 width, u32 height) const {
+    const bool screen_like = width >= 240 && height >= 135 && width > height && std::abs(int(width * 9) - int(height * 16)) <= int(width * 9 / 16);
+    if (!screen_like)
+        return 3;
+    if (present_vas_.count(gpu_va) || hud_depth_vas_.count(gpu_va))
+        return std::max<u32>(res_scale3_, 3);
+    return res_scale3_;
+}
+
 VulkanRenderer::Surface* VulkanRenderer::GetSurface(u64 gpu_va, u32 width, u32 height, u32 format, u32 tile, bool depth) {
     if (!gpu_va || !width || !height || width > 16384 || height > 16384)
         return nullptr;
     auto& slot = surfaces_[gpu_va];
-    if (slot && slot->img.width == width && slot->img.height == height && slot->format == format && slot->depth == depth) {
+    const u32 scale3 = SurfaceScale(gpu_va, width, height);
+    if (slot && slot->width == width && slot->height == height && slot->format == format && slot->depth == depth && slot->scale3 == scale3) {
         slot->last_use = frame_counter_;
         return slot.get();
     }
@@ -727,12 +846,15 @@ VulkanRenderer::Surface* VulkanRenderer::GetSurface(u64 gpu_va, u32 width, u32 h
     s->cpu_va = G().As().Translate(gpu_va);
     s->format = format;
     s->depth = depth;
+    s->width = width, s->height = height;
+    s->scale3 = scale3;
+    const u32 tw = s->Scaled(width), th = s->Scaled(height);
     s->last_use = frame_counter_;
     const bool stencil = vf == VK_FORMAT_D32_SFLOAT_S8_UINT || vf == VK_FORMAT_D24_UNORM_S8_UINT;
     const VkImageAspectFlags aspect = depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)) : VK_IMAGE_ASPECT_COLOR_BIT;
     const VkImageUsageFlags usage = (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (!MakeImage(s->img, VK_IMAGE_TYPE_2D, vf, width, height, 1, 1, 1, usage, 0, VK_IMAGE_VIEW_TYPE_2D, aspect)) {
+    if (!MakeImage(s->img, VK_IMAGE_TYPE_2D, vf, tw, th, 1, 1, 1, usage, 0, VK_IMAGE_VIEW_TYPE_2D, aspect)) {
         LOG_ERROR("Vulkan", "no image for a {}x{} target of format {:#x}", width, height, format);
         slot.reset();
         return nullptr;
@@ -750,12 +872,21 @@ VulkanRenderer::Surface* VulkanRenderer::GetSurface(u64 gpu_va, u32 width, u32 h
         if (G().ReadGpuPartial(gpu_va, raw.data(), size) == size) {
             VkBuffer sb;
             u64 so;
-            u8* dst = Stage(u64(width) * height * fi.bpp, sb, so);
-            Deswizzle(raw.data(), dst, width, height, 1, fi.bpp, bh, 0, width * fi.bpp);
+            u8* dst = Stage(u64(tw) * th * fi.bpp, sb, so);
+            if (s->scale3 == 3) {
+                Deswizzle(raw.data(), dst, width, height, 1, fi.bpp, bh, 0, width * fi.bpp);
+            } else { // (resized by the nearest texel)
+                std::vector<u8> lin(u64(width) * height * fi.bpp);
+                Deswizzle(raw.data(), lin.data(), width, height, 1, fi.bpp, bh, 0, width * fi.bpp);
+                for (u32 y = 0; y < th; y++)
+                    for (u32 x = 0; x < tw; x++)
+                        std::memcpy(dst + (u64(y) * tw + x) * fi.bpp,
+                                    &lin[(u64(std::min(y * 3 / s->scale3, height - 1)) * width + std::min(x * 3 / s->scale3, width - 1)) * fi.bpp], fi.bpp);
+            }
             VkBufferImageCopy r{};
             r.bufferOffset = so;
             r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            r.imageExtent = {width, height, 1};
+            r.imageExtent = {tw, th, 1};
             vkCmdCopyBufferToImage(up, sb, s->img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
             filled = true;
         }
@@ -771,8 +902,8 @@ VulkanRenderer::Surface* VulkanRenderer::GetSurface(u64 gpu_va, u32 width, u32 h
         }
     }
     Transition(up, s->img, depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    LOG_INFO("Vulkan", "{} target {:#x}: {}x{}, format {:#x}{}", depth ? "depth" : "colour", gpu_va, width, height, format,
-             filled ? ", from guest memory" : "");
+    LOG_INFO("Vulkan", "{} target {:#x}: {}x{}{}, format {:#x}{}", depth ? "depth" : "colour", gpu_va, width, height,
+             s->scale3 != 3 ? fmt::format(" (drawn at {}x{})", tw, th) : "", format, filled ? ", from guest memory" : "");
     slot = std::move(s);
     return slot.get();
 }
@@ -782,9 +913,11 @@ VulkanRenderer::Surface* VulkanRenderer::GetSurface(u64 gpu_va, u32 width, u32 h
 // depth target of a draw that writes no depth or stencil, which is bound read-only and sampled in place.
 VkImageView VulkanRenderer::SurfaceView(Surface& s, u32 w, u32 h, bool& in_place) {
     in_place = false;
+    FlushClear(s);
     VkCommandBuffer cmd = Cur().draw;
     const bool target = IsTarget(&s);
-    const bool whole = s.depth || !w || !h || w > s.img.width || h > s.img.height || (w == s.img.width && h == s.img.height);
+    const bool whole = s.depth || !w || !h || w > s.width || h > s.height || (w == s.width && h == s.height);
+    w = std::min(s.Scaled(w), s.img.width), h = std::min(s.Scaled(h), s.img.height); // (the region in the image's own texels)
     const VkImageAspectFlags copy_aspect = s.img.aspect;
     auto copy_into = [&](Image& dst, u32 cw, u32 ch) {
         EndPass();
@@ -859,9 +992,7 @@ void VulkanRenderer::ClearColor(u32 rt, const float color[4]) {
     if (!s)
         return;
     BeginFrame();
-    EndPass();
-    VkCommandBuffer cmd = Cur().draw;
-    Transition(cmd, s->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    EndPassOf(*s);
     VkClearColorValue v{};
     std::memcpy(v.float32, color, 16);
     if (const int kind = IntKind(s->img.format)) { // (integer targets take integer clear values)
@@ -871,9 +1002,38 @@ void VulkanRenderer::ClearColor(u32 rt, const float color[4]) {
             else
                 v.int32[i] = s32(color[i]);
     }
-    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdClearColorImage(cmd, s->img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &range);
+    s->clear_color = true; // (carried out as the next pass's load operation, or by FlushClear)
+    s->clear_color_value = v;
     s->write_serial = ++surface_writes_;
+}
+
+void VulkanRenderer::EndPassOf(const Surface& s) {
+    if (!in_pass_)
+        return;
+    bool bound = pass_depth_ == &s;
+    for (u32 i = 0; i < pass_count_; i++)
+        bound |= pass_color_[i] == &s;
+    if (bound)
+        EndPass();
+}
+
+void VulkanRenderer::FlushClear(Surface& s) {
+    if (!s.clear_color && !s.clear_depth && !s.clear_stencil)
+        return;
+    BeginFrame();
+    EndPass();
+    VkCommandBuffer cmd = Cur().draw;
+    Transition(cmd, s.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    if (s.clear_color) {
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, s.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &s.clear_color_value, 1, &range);
+    } else {
+        const VkImageAspectFlags aspects = (s.clear_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (s.clear_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+        const VkImageSubresourceRange range{aspects, 0, 1, 0, 1};
+        vkCmdClearDepthStencilImage(cmd, s.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &s.clear_ds_value, 1, &range);
+    }
+    s.clear_color = s.clear_depth = s.clear_stencil = false;
+    clears_flushed_++;
 }
 
 void VulkanRenderer::ClearDepthStencil(bool depth, bool stencil, float depth_value, u8 stencil_value) {
@@ -891,12 +1051,11 @@ void VulkanRenderer::ClearDepthStencil(bool depth, bool stencil, float depth_val
     if (!aspects)
         return;
     BeginFrame();
-    EndPass();
-    VkCommandBuffer cmd = Cur().draw;
-    Transition(cmd, s->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    const VkClearDepthStencilValue v{depth_value, stencil_value};
-    const VkImageSubresourceRange range{aspects, 0, 1, 0, 1};
-    vkCmdClearDepthStencilImage(cmd, s->img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &range);
+    EndPassOf(*s);
+    if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
+        s->clear_depth = true, s->clear_ds_value.depth = depth_value;
+    if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+        s->clear_stencil = true, s->clear_ds_value.stencil = stencil_value;
     s->write_serial = ++surface_writes_;
 }
 
@@ -1131,6 +1290,114 @@ VulkanRenderer::Shader* VulkanRenderer::BuildShader(shader::Stage stage, const u
     return &s;
 }
 
+// A big kernel's body, Run(), is one function of tens of thousands of lines, nested dozens of blocks deep; a phone
+// driver's compiler gives up on it. Here every block of `min_lines` lines and more becomes a function of its own
+// (inner blocks first, so the pieces stay small), called in its place. The translated code keeps all its state in
+// globals, so a piece needs no parameters; a `return` inside one has set return_flag, which the caller checks.
+// Blocks with a `break` or `continue` that belongs to a loop outside them stay where they are.
+void VulkanRenderer::SplitKernel(std::string& hlsl, u32 min_lines, u64 hash) {
+    const size_t run = hlsl.find("\nvoid Run() {\n");
+    const size_t end = run == std::string::npos ? run : hlsl.find("\n}\n", run);
+    if (end == std::string::npos)
+        return;
+    const size_t body_at = run + 14;
+    std::vector<std::string_view> lines;
+    for (size_t at = body_at; at < end + 1;) {
+        const size_t nl = hlsl.find('\n', at);
+        lines.emplace_back(hlsl.data() + at, nl - at);
+        at = nl + 1;
+    }
+    struct Node {
+        std::string_view head, tail;
+        bool loop = false, block = false, closed = false;
+        std::vector<Node> items; // (a plain line: head only)
+    };
+    auto trimmed = [](std::string_view l) {
+        const size_t a = l.find_first_not_of(' ');
+        return a == std::string_view::npos ? std::string_view{} : l.substr(a);
+    };
+    Node root;
+    std::vector<Node*> stack{&root};
+    bool sound = true;
+    for (size_t i = 0; i < lines.size() && sound; i++) {
+        const std::string_view l = lines[i], t = trimmed(l);
+        if (t == "return;" && (i == 0 || trimmed(lines[i - 1]) != "return_flag = true;"))
+            sound = false; // (a return the caller of a piece could not see)
+        const bool closes = !t.empty() && t[0] == '}', opens = !t.empty() && t.back() == '{';
+        if (closes) {
+            if (stack.size() < 2) {
+                sound = false;
+                break;
+            }
+            if (!opens)
+                stack.back()->tail = l, stack.back()->closed = true;
+            stack.pop_back();
+        }
+        if (opens) {
+            Node n;
+            n.head = l, n.block = true;
+            n.loop = t.find("for (") != std::string_view::npos || t.rfind("while", 0) == 0 || t.rfind("do", 0) == 0 || t.rfind("switch", 0) == 0;
+            stack.back()->items.push_back(std::move(n));
+            Node* added = &stack.back()->items.back();
+            stack.push_back(added);
+        } else if (!closes) {
+            Node n;
+            n.head = l;
+            stack.back()->items.push_back(std::move(n));
+        }
+    }
+    if (!sound || stack.size() != 1) {
+        LOG_WARN("Vulkan", "variant {:016x}: the kernel's body is not in the expected form, left in one piece", hash);
+        return;
+    }
+    std::string pieces;
+    u32 count = 0;
+    // Returns the block's lines (pieces cut out) and whether it holds a break / continue of a loop outside it.
+    std::function<bool(const Node&, std::vector<std::string>&)> gen = [&](const Node& n, std::vector<std::string>& out) {
+        bool outer_jump = false;
+        for (const Node& it : n.items) {
+            if (!it.block) {
+                out.emplace_back(it.head);
+                const std::string_view t = trimmed(it.head);
+                outer_jump |= t == "break;" || t == "continue;" || t.find(" break; }") != std::string_view::npos || t.find(" continue; }") != std::string_view::npos;
+                continue;
+            }
+            std::vector<std::string> inner;
+            const bool jumps = gen(it, inner);
+            if (!it.loop)
+                outer_jump |= jumps;
+            out.emplace_back(it.head);
+            if (inner.size() >= min_lines && !jumps) {
+                const std::string name = fmt::format("KPart{}", count++);
+                pieces += "void " + name + "() {\n";
+                for (auto& l : inner)
+                    pieces += l, pieces += '\n';
+                pieces += "}\n";
+                const std::string indent(it.head.find_first_not_of(' ') + 4, ' ');
+                out.push_back(indent + name + "();");
+                out.push_back(indent + "if (return_flag) return;");
+            } else {
+                for (auto& l : inner)
+                    out.push_back(std::move(l));
+            }
+            if (it.closed)
+                out.emplace_back(it.tail);
+        }
+        return outer_jump;
+    };
+    std::vector<std::string> main_lines;
+    gen(root, main_lines);
+    if (!count)
+        return;
+    std::string body;
+    for (auto& l : main_lines)
+        body += l, body += '\n';
+    LOG_INFO("Vulkan", "variant {:016x}: the kernel's body ({} lines) cut into {} functions; {} lines stay in Run", hash, lines.size(), count,
+             main_lines.size());
+    hlsl.replace(body_at, end + 1 - body_at, body);
+    hlsl.insert(run + 1, pieces);
+}
+
 // Integer vertex attributes and integer textures need integer-typed declarations in the shader (a float4
 // declaration would receive converted values): the same text with those declarations changed, as the Direct3D
 // renderer's ShaderCache::GetVariant makes it.
@@ -1154,6 +1421,9 @@ VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds,
     for (u32 t = 0; t < 32; t++)
         if ((fixed_swizzle >> t) & 1)
             vh = (vh ^ (0x5357000000000000ull | (u64(t) << 32) | swizzles[t])) * 0x9E3779B97F4A7C15ull;
+    const u32 split = base->big_text ? split_lines_ : 0;
+    if (split)
+        vh = (vh ^ (0x53504C0000000000ull | split)) * 0xC2B2AE3D27D4EB4Full;
     auto& slot = shaders_[vh];
     if (slot)
         return slot.get();
@@ -1279,6 +1549,8 @@ VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds,
             LOG_WARN("Vulkan", "variant {:016x}: global memory helpers not found, all windows kept", vh);
         }
     }
+    if (split)
+        SplitKernel(hlsl, split, vh);
     s.ok = Compile(s, std::move(hlsl));
     if (shaders_.size() % 50 == 0 || !s.ok || fixed_swizzle)
         LOG_INFO("Vulkan", "variant {:016x} of {:016x} (attribute kinds {:#x}, textures uint {:#x} sint {:#x}){}", vh, base->hash, attr_kinds, tex_uint,
@@ -1373,8 +1645,12 @@ void VulkanRenderer::PrepareStage(Shader& s, const StageInput& in, u32* drv, Sta
                 const TexFormatInfo fi = TicFormat(t.Format(), t.RType(), t.Srgb());
                 const VkFormat vf = ToVk(fi.dxgi);
                 if (vf != VK_FORMAT_UNDEFINED && IntKind(vf) == declared) {
-                    if (t.HeaderVersion() < 3) // (linear storage: the resident copy can be viewed as it is)
+                    static const bool no_resident = std::getenv("MUA3_VK_NO_RESIDENT_VIEWS") != nullptr; // (debug)
+                    if (t.HeaderVersion() < 3 && !no_resident) // (linear storage: the resident copy can be viewed as it is)
                         view = ComputeBufferView(t.Address(), u64(t.Width()) * fi.bytes_per_block, vf, fi.bytes_per_block);
+                    if (Once(fmt::format("tbpath{:x}{}{}", t.Address(), int(s.stage), view != VK_NULL_HANDLE)))
+                        LOG_INFO("Vulkan", "texel buffer {:#x} (format {:#x}, {} wide, stage {}): {}", t.Address(), t.Format(), t.Width(), int(s.stage),
+                                 view ? "viewed in a kernel's resident buffer" : "from guest memory");
                     if (!view)
                         if (TexelBuffer* tb = GetTexelBuffer(tic_words); tb && tb->ok)
                             view = tb->view;
@@ -1397,6 +1673,8 @@ void VulkanRenderer::PrepareStage(Shader& s, const StageInput& in, u32* drv, Sta
                     if (VkImageView v = SurfaceView(*surf, t.Width(), t.Height(), in_place)) {
                         ii.imageView = v;
                         swizzle = surf->depth ? 0xB1A : t.Swizzle(); // (depth samples come back in .x)
+                        if (b.reg < 32)
+                            drv[kDrvSwizzle + b.reg * 4 + 1] = surf->scale3; // (texel fetches scale their coordinates)
                         if (in_place) {
                             ii.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
                             depth_in_place = true;
@@ -1779,6 +2057,17 @@ void VulkanRenderer::Draw() {
             color_count = i + 1;
     }
     Surface* depth = m.depth.enabled ? GetSurface(m.depth.addr, m.depth.width, m.depth.height, m.depth.format, 0, true) : nullptr;
+    // The depth the HUD draws into a presented target with follows that target's size.
+    if (depth && color[0] && present_vas_.count(color[0]->gpu_va) && hud_depth_vas_.insert(depth->gpu_va).second) {
+        LOG_INFO("Vulkan", "HUD depth {:#x} (presented target {:#x})", depth->gpu_va, color[0]->gpu_va);
+        depth = GetSurface(m.depth.addr, m.depth.width, m.depth.height, m.depth.format, 0, true);
+    }
+    if (depth && color[0] && depth->scale3 != color[0]->scale3) {
+        if (Once(fmt::format("scalemix{:x}{:x}", color[0]->gpu_va, depth->gpu_va)))
+            LOG_WARN("Vulkan", "draw with target {:#x} at scale {} and depth {:#x} at scale {}: depth left out", color[0]->gpu_va, color[0]->scale3,
+                     depth->gpu_va, depth->scale3);
+        depth = nullptr;
+    }
     if (!color_count && !depth)
         return skip("no render target");
     {
@@ -2043,7 +2332,12 @@ void VulkanRenderer::Draw() {
     const float sx = std::fabs(m.vp_scale[0]), sy = std::fabs(m.vp_scale[1]);
     const float flip = m.vp_scale[1] > 0 ? -1.0f : 1.0f;
     u32 drv[kDriverBytes / 4]{};
-    const float drv_viewport[4] = {flip, m.vp_scale[2], m.vp_translate[2], 1.0f};
+    u32 rscale = depth ? depth->scale3 : 3; // (thirds; of the first target bound)
+    for (u32 i = color_count; i-- > 0;)
+        if (color[i])
+            rscale = color[i]->scale3;
+    const float fs = float(rscale) / 3.0f;
+    const float drv_viewport[4] = {flip, m.vp_scale[2], m.vp_translate[2], fs};
     std::memcpy(&drv[0], drv_viewport, 16);
     for (u32 i = 0; i < 32; i++)
         drv[kDrvAttrib + i * 4] = m.attrib[i];
@@ -2095,6 +2389,12 @@ void VulkanRenderer::Draw() {
         area_w = std::min(area_w, depth->img.width), area_h = std::min(area_h, depth->img.height);
     if (!same) {
         EndPass();
+        // (a pending clear is the pass's load operation only where the pass covers the whole target and may write it)
+        for (u32 i = 0; i < color_count; i++)
+            if (color[i] && color[i]->clear_color && (color[i]->img.width != area_w || color[i]->img.height != area_h))
+                FlushClear(*color[i]);
+        if (depth && (depth->clear_depth || depth->clear_stencil) && (depth_ro || depth->img.width != area_w || depth->img.height != area_h))
+            FlushClear(*depth);
         VkRenderingAttachmentInfo ca[8]{};
         for (u32 i = 0; i < color_count; i++) {
             ca[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -2105,8 +2405,14 @@ void VulkanRenderer::Draw() {
                 continue; // (a gap in the game's targets: no attachment there)
             Transition(cmd, color[i]->img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             ca[i].imageView = color[i]->img.view;
+            if (color[i]->clear_color) {
+                ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                ca[i].clearValue.color = color[i]->clear_color_value;
+                color[i]->clear_color = false;
+                clears_as_load_++;
+            }
         }
-        VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, sa{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         if (depth) {
             const VkImageLayout layout = depth_ro ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             Transition(cmd, depth->img, layout);
@@ -2114,6 +2420,13 @@ void VulkanRenderer::Draw() {
             da.imageLayout = layout;
             da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            da.clearValue.depthStencil = depth->clear_ds_value;
+            sa = da;
+            if (depth->clear_depth)
+                da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, clears_as_load_++;
+            if (depth->clear_stencil)
+                sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            depth->clear_depth = depth->clear_stencil = false;
         }
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.renderArea = {{0, 0}, {area_w, area_h}};
@@ -2123,7 +2436,16 @@ void VulkanRenderer::Draw() {
         if (depth) {
             ri.pDepthAttachment = &da;
             if (depth->img.aspect & VK_IMAGE_ASPECT_STENCIL_BIT)
-                ri.pStencilAttachment = &da;
+                ri.pStencilAttachment = &sa;
+        }
+        if (gpu_times_) {
+            const Surface* first = depth;
+            for (u32 i = color_count; i-- > 0;)
+                if (color[i])
+                    first = color[i];
+            if (first)
+                GpuMark(0x9000000000000000ull ^ first->gpu_va ^ (u64(first->width) << 40) ^ (u64(first->format) << 52) ^ (color_count ? 0 : 2),
+                        color_count ? (depth ? "pass, colour + depth:" : "pass, colour only:") : "pass, depth only:", first);
         }
         vkCmdBeginRendering(cmd, &ri);
         in_pass_ = true;
@@ -2136,13 +2458,13 @@ void VulkanRenderer::Draw() {
     }
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->pipeline);
-    const float vx = m.vp_translate[0] - sx, vy = m.vp_translate[1] - sy, vw = 2 * sx, vh = 2 * sy;
+    const float vx = (m.vp_translate[0] - sx) * fs, vy = (m.vp_translate[1] - sy) * fs, vw = 2 * sx * fs, vh = 2 * sy * fs;
     const VkViewport viewport{vx, vy + vh, vw, -vh, 0.0f, 1.0f}; // (negative height: Direct3D's clip space)
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     VkRect2D scissor{{0, 0}, {area_w, area_h}};
     if (m.scissor_enable) {
-        const u32 l = std::min(m.scissor[0], area_w), t = std::min(m.scissor[1], area_h);
-        const u32 r = std::min(std::max(m.scissor[2], l), area_w), b = std::min(std::max(m.scissor[3], t), area_h);
+        const u32 l = std::min(m.scissor[0] * rscale / 3, area_w), t = std::min(m.scissor[1] * rscale / 3, area_h);
+        const u32 r = std::min(std::max((m.scissor[2] * rscale + 2) / 3, l), area_w), b = std::min(std::max((m.scissor[3] * rscale + 2) / 3, t), area_h);
         scissor = {{s32(l), s32(t)}, {r - l, b - t}};
     }
     vkCmdSetScissor(cmd, 0, 1, &scissor);
@@ -2190,6 +2512,8 @@ void VulkanRenderer::Draw() {
         vkCmdDraw(cmd, index_count, 1, cache_vbs ? dr.first : 0, 0);
     }
     drawn_++;
+    if (gpu_times_ && gpu_span_key_ > 1)
+        gpu_costs_[gpu_span_key_].draws++;
     for (u32 i = 0; i < color_count; i++)
         if (color[i] && (m.color_mask[i] | m.color_mask[0]))
             color[i]->write_serial = ++surface_writes_;
@@ -2200,6 +2524,7 @@ void VulkanRenderer::Draw() {
 // ================================================================ pictures of targets (tests, debugging)
 void VulkanRenderer::QueueDump(Surface& s, const fs::path& path) {
     EndPass();
+    FlushClear(s);
     VkCommandBuffer cmd = Cur().draw;
     Dump d;
     d.path = path;
@@ -2351,6 +2676,8 @@ void VulkanRenderer::Present(const PresentInfo& p) {
             shown = s.get();
     if (!shown && Once("nopresent"))
         LOG_WARN("Vulkan", "present: no colour target at guest {:#x} ({}x{})", p.cpu_addr, p.width, p.height);
+    if (shown && present_vas_.insert(shown->gpu_va).second)
+        LOG_INFO("Vulkan", "presented target {:#x}{}", shown->gpu_va, res_scale3_ < 3 ? ": kept at the game's own size from the next frame on" : "");
     if (shown && Once("presentfmt"))
         LOG_INFO("Vulkan", "present: target {:#x}, {}x{}, format {:#x}", shown->gpu_va, shown->img.width, shown->img.height, shown->format);
 
@@ -2370,6 +2697,9 @@ void VulkanRenderer::Present(const PresentInfo& p) {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
         const VkClearColorValue black{};
         vkCmdClearColorImage(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+        if (shown)
+            FlushClear(*shown);
+        GpuMark(2, "the frame onto the screen (blit) and the overlay");
         if (shown) { // the game's frame, fitted and centred
             Transition(cmd, shown->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             const VkExtent2D e = display_.Extent();
@@ -2413,6 +2743,7 @@ void VulkanRenderer::Present(const PresentInfo& p) {
                 QueueDump(*s, fmt::format("rt_dump/surf_{:02}_{:x}_{}x{}_{:x}{}{}.bmp", n++, s->gpu_va, s->img.width, s->img.height, s->format,
                                           s->depth ? "_depth" : "", s.get() == shown ? "_present" : ""));
     }
+    GpuMark(1); // (closes the last span)
     vkEndCommandBuffer(f.upload);
     vkEndCommandBuffer(f.draw);
     const VkCommandBuffer cmds[2] = {f.upload, f.draw};
@@ -2424,8 +2755,16 @@ void VulkanRenderer::Present(const PresentInfo& p) {
         si.waitSemaphoreCount = 1;
         si.pWaitSemaphores = &f.acquired;
         si.pWaitDstStageMask = &wait;
+        // (one per swapchain image, not per frame slot: a present may still hold its semaphore when the slot comes
+        // round again with another image)
+        if (rendered_.size() <= index)
+            rendered_.resize(index + 1, VK_NULL_HANDLE);
+        if (!rendered_[index]) {
+            VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+            vkCreateSemaphore(dev_, &sci, nullptr, &rendered_[index]);
+        }
         si.signalSemaphoreCount = 1;
-        si.pSignalSemaphores = &f.rendered;
+        si.pSignalSemaphores = &rendered_[index];
     }
     vkResetFences(dev_, 1, &f.fence);
     {
@@ -2435,7 +2774,7 @@ void VulkanRenderer::Present(const PresentInfo& p) {
     }
     f.batch = batch_++;
     if (have)
-        display_.Present(index, f.rendered);
+        display_.Present(index, rendered_[index]);
     if (!dumps_.empty()) {
         vkWaitForFences(dev_, 1, &f.fence, VK_TRUE, UINT64_MAX);
         completed_batch_ = std::max(completed_batch_, f.batch);
@@ -2466,6 +2805,10 @@ void VulkanRenderer::Present(const PresentInfo& p) {
             LOG_INFO("Vulkan", "left out while their pipelines were being built, in the last 600 frames: {} draws, {} dispatches", waiting_draws_,
                      waiting_dispatches_);
         waiting_draws_ = waiting_dispatches_ = 0;
+        LOG_INFO("Vulkan", "texel buffers compared by content: {} KB a frame; {} found rewritten unseen by the write tracking in the last 600 frames",
+                 tb_compared_bytes_ / 600 >> 10, tb_found_changed_);
+        tb_compared_bytes_ = tb_found_changed_ = 0;
+        LogGpuTimes();
         cb_hits_ = cb_misses_ = set_hits_ = set_misses_ = 0;
         prof_ = {};
     }
