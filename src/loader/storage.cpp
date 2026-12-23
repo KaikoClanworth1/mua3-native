@@ -1,6 +1,7 @@
 #include "loader/storage.h"
 
 #include <algorithm>
+#include <cstdio>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -14,7 +15,19 @@ namespace loader {
 #ifndef _WIN32
 // handle_ holds the file descriptor + 1 (0: none).
 std::shared_ptr<FileStorage> FileStorage::Open(const fs::path& path) {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = -1;
+#ifdef __ANDROID__
+    // A file the user picked in Android's file chooser reaches the app as an open descriptor, not as a path it may
+    // open. The launcher gives it a name by a link to /proc/self/fd/N: such a link is not opened again (that is
+    // refused for files outside the app's folders), its descriptor is copied.
+    char target[64] = {};
+    const ssize_t len = ::readlink(path.c_str(), target, sizeof(target) - 1);
+    int given = -1;
+    if (len > 0 && std::sscanf(target, "/proc/self/fd/%d", &given) == 1 && given >= 0)
+        fd = ::fcntl(given, F_DUPFD_CLOEXEC, 0);
+#endif
+    if (fd < 0)
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return nullptr;
     struct stat st {};
