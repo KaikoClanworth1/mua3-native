@@ -61,17 +61,19 @@ def connected():
 
 
 def phone_state():
-    out = sh("dumpsys thermalservice | grep -m1 'Thermal Status'; dumpsys battery | grep -E '^  (level|status|AC powered|USB powered|Wireless powered):'")
+    out = sh("dumpsys thermalservice | grep -m1 'Thermal Status'; dumpsys thermalservice | grep -m1 'mName=SKIN,'; dumpsys battery | grep -E '^  (level|status|AC powered|USB powered|Wireless powered):'")
     st = {'thermal': -1, 'battery': -1, 'charging': False}
     if m := re.search(r'Thermal Status: (\d+)', out):
         st['thermal'] = int(m[1])
     if m := re.search(r'level: (\d+)', out):
         st['battery'] = int(m[1])
     st['charging'] = 'powered: true' in out
+    if m := re.search(r'mValue=([\d.]+)', out):
+        st['skin'] = float(m[1])
     return st
 
 
-def wait_until_fit(max_thermal=1, minutes=30):
+def wait_until_fit(max_thermal=1, minutes=40, max_skin=99.0):
     """Cool enough to start a run (and enough battery)."""
     t0 = time.time()
     while True:
@@ -79,9 +81,9 @@ def wait_until_fit(max_thermal=1, minutes=30):
         if 0 <= st['battery'] < 25 and not st['charging']:
             say(f"battery {st['battery']} % and no charger: stopping")
             sys.exit(3)
-        if st['thermal'] <= max_thermal or time.time() - t0 > minutes * 60:
+        if (st['thermal'] <= max_thermal and st.get('skin', 0) <= max_skin) or time.time() - t0 > minutes * 60:
             return st
-        say(f"thermal status {st['thermal']}: cooling")
+        say(f"thermal status {st['thermal']}, skin {st.get('skin')} C: cooling")
         time.sleep(60)
 
 
@@ -265,8 +267,8 @@ def run(a):
     if not connected():
         say('the phone is not connected over adb')
         return 2
-    st = wait_until_fit(a.max_thermal)
-    say(f"{name}: start (thermal {st['thermal']}, battery {st['battery']} %)")
+    st = wait_until_fit(a.max_thermal, max_skin=a.max_skin)
+    say(f"{name}: start (thermal {st['thermal']}, skin {st.get('skin')} C, battery {st['battery']} %)")
     sh(f'am force-stop {PKG}')
     # this run's debug save: fresh from the PC's baseline test save (never the player's save folder)
     adb('shell', 'mkdir -p /data/local/tmp/mua3tpl')
@@ -291,7 +293,7 @@ def run(a):
             break
     time.sleep(2)
     # (the log is a new file now)
-    r = {'name': name, 'chapter': a.chapter, 'checkpoint': a.checkpoint, 'env': a.env or [], 'when': time.strftime('%Y-%m-%d %H:%M')}
+    r = {'name': name, 'start_skin': st.get('skin'), 'start_thermal': st['thermal'], 'chapter': a.chapter, 'checkpoint': a.checkpoint, 'env': a.env or [], 'when': time.strftime('%Y-%m-%d %H:%M')}
     samples = []
     try:
         if g.wait('99_game_start_logo_anime', 240) < 0:
@@ -401,7 +403,7 @@ def finish(g, r, samples, folder, a):
         json.dump(r, f, indent=1)
     with open(os.path.join(OUT, 'results.jsonl'), 'a') as f:
         f.write(json.dumps(r) + '\n')
-    keys = ('stage', 'swapchain', 'fps_avg', 'fps_worst_5s', 'ms_p50', 'ms_p99', 'late_pct', 'gpu_busy', 'gpu_mhz', 'thermal', 'temp_skin',
+    keys = ('stage', 'start_skin', 'swapchain', 'fps_avg', 'fps_worst_5s', 'ms_p50', 'ms_p99', 'late_pct', 'gpu_busy', 'gpu_mhz', 'thermal', 'temp_skin',
             'gpu_thread_busy_pct', 'gpu_thread_ms', 'cpu_ms_per_frame_all', 'stuck', 'crash', 'stopped', 'error')
     say(f"{r['name']}: " + ', '.join(f'{k} {r[k]}' for k in keys if k in r))
     for t in r.get('cpu_ms_per_frame', [])[:6]:
@@ -422,6 +424,7 @@ def main():
     ap.add_argument('--keep-cache', action='store_true')
     ap.add_argument('--max-thermal', type=int, default=1, help='wait until the phone is this cool before starting')
     ap.add_argument('--leave-running', action='store_true')
+    ap.add_argument('--max-skin', type=float, default=36.5, help='wait until the skin temperature is at most this (C) before starting')
     ap.add_argument('--record', type=int, default=0, help='seconds of screen recording in the measured part (frames + red count)')
     sys.exit(run(ap.parse_args()))
 

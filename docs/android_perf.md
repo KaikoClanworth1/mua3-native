@@ -34,3 +34,33 @@ What limits it at this point:
   kernel fails to build on Adreno ("Failed to link shaders") and its dispatches are left out.
 - **Heat:** thermal status 3 (skin 42-43 C) within five minutes; the GPU clock stays at 580-710 MHz.
 - **Not the game's own threads:** its main thread uses 7-13 ms a frame, the next ones 4-10 ms.
+
+## Render scale, handheld mode, flicker fix: 2026-12-23 evening
+
+Build 07e8ea9 (Vulkan stage 2a338e3). ST020 Venom fight (ch 2 checkpoint 1:5), 150 s played before 90 measured
+seconds, cover screen. Runs started at thermal status 1 but at different skin temperatures, and the same settings
+gave 31.1 and 41.7 fps in two runs: read these as rough steps, not exact numbers. Later runs start at an equal skin
+temperature (37.5 C or less).
+
+| Setting | Scene size | fps avg / worst | p50 ms | late | GPU thread ms (draws / dispatches / present) |
+|---|---|---|---|---|---|
+| default | 1920x1080 | 19.4 / 13.6 | 57 | 90 % | 18.0 / 38.6 / 2.2 |
+| MUA3_VK_SCALE3=2 | 1280x720, HUD full size | 31.1 / 16.2 and 41.7 / 34.8 | 45 and 22 | 70 % and 87 % | 12.8 / 10.1 / 4.3 and 10.0 / 4.5 / 8.7 |
+| MUA3_DOCKED=0 (the game's handheld mode) | 1280x720 | 35.6 / 14.0 | 22 | 83 % | 9.6 / 7.9 / 7.8 |
+| scale 2/3 + handheld | 853x480 | 38.7 / 14.0 | 25 | 44 % | 10.7 / 14.0 / 5.3 |
+
+- **1280x720 is the phone's working size for now** (main chat's decision): by render scale 2/3 the HUD keeps its full
+  size. 853x480 is visibly blocky and not faster in proportion: the renderer thread's own CPU time is over the 60 fps
+  budget there too.
+- **GPU time at 1080p:** 43.9 ms a frame in 125 passes and kernels; one colour + depth pass is split into 17.7 spans
+  and takes 22.2 ms of it. At 1280x720: 25.7 ms.
+- **Flicker (the red ground ring and effects):** fixed by the Vulkan stage's content compare of the game's table
+  buffers. Counted from a screen recording of a played ST010 fight split into frames: without the fix the ground rings
+  are in every second frame only; with it the ring under the played hero is in 12 of 12 consecutive frames and its red
+  count moves smoothly over 178 frames. Left: the first frame of each explosion shows its glow cut along straight
+  edges.
+- **Performance hints (MUA3_ADPF=1 / 2):** 23.3 and 23.7 fps against 41.7 without, in runs that followed each other, so
+  heat soak is mixed in: the GPU clock fell from 665 to 490 and 424 MHz. With the hints the renderer thread was no
+  longer seen on the two fastest cores (6-7). No gain shown; off by default, to be measured again in reverse order.
+- **Thread placement:** nothing is pinned. Without hints the renderer thread sits on cores 6-7 almost always; the
+  game's main thread and its helpers move over cores 0-5.
