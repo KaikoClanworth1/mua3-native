@@ -17,7 +17,7 @@ void VulkanRenderer::UploadTo(Buffer& dst, u64 off, u64 n, const u8* data) {
     if (!n)
         return;
     BeginFrame();
-    EndPass();
+    EndPass("buffer upload in order");
     VkBuffer sb;
     u64 so;
     u8* staged = Stage(n, sb, so);
@@ -39,7 +39,7 @@ bool VulkanRenderer::RefreshGeometry(GeomBuf& b, VkBufferUsageFlags usage, bool&
             return false;
         }
     }
-    SyncGuest(b.addr, b.size);
+    SyncGuest(b.addr, b.size, "vertex or index data read from guest memory");
     fill = !b.buf.buffer;
     std::vector<std::pair<u32, u32>> runs;
     if (!fill) {

@@ -82,12 +82,16 @@ void VulkanRenderer::Reupload(GpuBuf& b, bool all, u32 from) {
     b.stale = false;
 }
 
-void VulkanRenderer::FlushGpuBuf(GpuBuf& b) {
+void VulkanRenderer::FlushGpuBuf(GpuBuf& b, const char* why) {
     if (b.gpu_dirty)
         QueueReadback(b);
     if (b.in_flight) { // blocks until the GPU has run everything recorded before the copy
+        const auto t0 = std::chrono::steady_clock::now();
         PollReadbacks(true, &b);
         readback_waits_++;
+        WaitCost& w = result_waits_[why];
+        w.count++;
+        w.ns += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     }
 }
 
@@ -151,10 +155,12 @@ VulkanRenderer::GpuBuf* VulkanRenderer::ComputeBuffer(u64 addr, u32 size) {
                 VkCommandBuffer cmd = Cur().draw;
                 for (GpuBuf* b : parts) {
                     if (b->gpu_dirty || b->in_flight) { // results not in guest memory yet: they come from the GPU
-                        EndPass();
+                        EndPass("buffers merged");
                         const VkBufferCopy region{0, b->addr - lo, b->size};
                         vkCmdCopyBuffer(cmd, b->buf.buffer, nb->buf.buffer, 1, &region);
                         BufferBarrier(cmd);
+                        nb->dirty_lo = std::min(nb->dirty_lo, u32(b->addr - lo));
+                        nb->dirty_hi = std::max(nb->dirty_hi, u32(b->addr - lo) + b->size);
                         nb->gpu_dirty = true; // (the merged buffer copies them back; copy-backs in flight still land)
                     }
                     nb->gpu_written = nb->gpu_written || b->gpu_written;
@@ -173,6 +179,7 @@ VulkanRenderer::GpuBuf* VulkanRenderer::ComputeBuffer(u64 addr, u32 size) {
                 if (++merges <= 8 || (merges & (merges - 1)) == 0)
                     LOG_INFO("Vulkan", "compute windows merged ({} so far): {} buffers -> {:#x}+{:#x}", merges, parts.size(), lo, hi - lo);
                 GpuBuf* m = nb.get();
+                gbuf_lo_ = std::min(gbuf_lo_, m->addr), gbuf_hi_ = std::max(gbuf_hi_, m->addr + m->size);
                 gbufs_.push_back(std::move(nb));
                 return m;
             }
@@ -187,7 +194,7 @@ VulkanRenderer::GpuBuf* VulkanRenderer::ComputeBuffer(u64 addr, u32 size) {
             b->retired = true;
         if (Once("gbufoverlap"))
             LOG_WARN("Vulkan", "compute buffers overlap: {:#x}+{:#x} and {:#x}+{:#x}", addr, size, b->addr, b->size);
-        FlushGpuBuf(*b);
+        FlushGpuBuf(*b, "compute buffers that overlap");
         b->stale = true;
         if (e)
             e->stale = true;
@@ -195,7 +202,7 @@ VulkanRenderer::GpuBuf* VulkanRenderer::ComputeBuffer(u64 addr, u32 size) {
     if (e && size > e->capacity) { // grow on the GPU: the old contents move by a copy, nothing waits
         GpuBuf grown;
         if (MakeGpuBuf(grown, u32(common::AlignUp(size, 1u << 16)))) {
-            EndPass();
+            EndPass("buffer grown");
             VkCommandBuffer cmd = Cur().draw;
             const VkBufferCopy region{0, 0, e->size};
             vkCmdCopyBuffer(cmd, e->buf.buffer, grown.buf.buffer, 1, &region);
@@ -220,11 +227,12 @@ VulkanRenderer::GpuBuf* VulkanRenderer::ComputeBuffer(u64 addr, u32 size) {
         // re-uploading it all would first have to wait for them to copy back).
         const u32 old = e->size;
         e->size = size;
+        gbuf_lo_ = std::min(gbuf_lo_, e->addr), gbuf_hi_ = std::max(gbuf_hi_, e->addr + e->size);
         if (!e->stale)
             Reupload(*e, true, old);
     }
     if (e->stale) { // full re-upload: the GPU's results have to reach guest memory first
-        FlushGpuBuf(*e);
+        FlushGpuBuf(*e, "a compute buffer uploaded whole again");
         Reupload(*e, true);
         return e;
     }
@@ -299,7 +307,12 @@ VkBufferView VulkanRenderer::ComputeBufferView(u64 gpu_va, u64 size, VkFormat fo
 // ================================================================ copy-backs to guest memory
 void VulkanRenderer::QueueReadback(GpuBuf& b) {
     BeginFrame();
-    Readback rb{&b, {}, b.size, b.serial, batch_};
+    // Only the bytes the kernels' windows cover (a pool of many windows is one buffer; a frame writes a few of them).
+    u32 lo = b.dirty_lo & ~0xFFFu, hi = u32(std::min<u64>(b.size, common::AlignUp(u64(b.dirty_hi), 0x1000)));
+    if (lo >= hi)
+        lo = 0, hi = b.size;
+    b.dirty_lo = ~0u, b.dirty_hi = 0;
+    Readback rb{&b, {}, b.size, b.serial, lo, hi, batch_};
     for (size_t k = 0; k < staging_pool_.size(); k++)
         if (staging_pool_[k].size >= b.size) {
             rb.staging = staging_pool_[k];
@@ -308,19 +321,21 @@ void VulkanRenderer::QueueReadback(GpuBuf& b) {
         }
     if (!rb.staging.buffer)
         rb.staging = MakeBuffer(b.capacity, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true);
-    EndPass();
-    const VkBufferCopy region{0, 0, b.size};
+    EndPass("copy-back queued");
+    copybacks_queued_++;
+    copyback_bytes_ += hi - lo;
+    const VkBufferCopy region{lo, lo, hi - lo};
     vkCmdCopyBuffer(Cur().draw, b.buf.buffer, rb.staging.buffer, 1, &region);
     b.in_flight++;
     b.gpu_dirty = false;
     readbacks_.push_back(rb);
 }
 
-void VulkanRenderer::ApplyReadback(GpuBuf& b, const u8* now, u32 size, u32 serial) {
+void VulkanRenderer::ApplyReadback(GpuBuf& b, const u8* now, u32 size, u32 serial, u32 from, u32 to) {
     const ProfScope prof(prof_.apply);
-    prof_.readback_bytes += size;
     auto& g = G();
-    size = std::min<u32>(size, u32(b.snapshot.size()));
+    size = std::min<u32>(std::min(size, to), u32(b.snapshot.size()));
+    prof_.readback_bytes += size > from ? size - from : 0;
     // CPU writes made meanwhile survive (only words the kernels changed are written); those pages re-upload later.
     CollectCpuWrites(b.cpu_ranges, b.cpu_pages);
     u8* old = b.snapshot.data();
@@ -329,16 +344,19 @@ void VulkanRenderer::ApplyReadback(GpuBuf& b, const u8* now, u32 size, u32 seria
     auto flush = [&](u32 end) {
         g.WriteGpu(b.addr + run, now + run, end - run);
         std::memcpy(old + run, now + run, end - run);
+        copyback_bytes_written_ += end - run;
         lo = std::min(lo, run);
         hi = std::max(hi, end);
         run = ~0u;
     };
-    for (u32 page = 0; page * 0x1000u < size; page++) {
+    for (u32 page = from >> 12; page * 0x1000u < size; page++) {
         const u32 pbeg = page * 0x1000u, pend = std::min(size, pbeg + 0x1000u);
         if (page < b.page_serial.size() && b.page_serial[page] > serial)
             continue; // re-uploaded from guest memory after this copy was taken: guest data is newer
+        copyback_pages_++;
         if (std::memcmp(now + pbeg, old + pbeg, pend - pbeg) == 0)
             continue;
+        copyback_pages_changed_++;
         u32 off = pbeg;
         for (; off + 4 <= pend; off += 4) { // runs of changed 32-bit words are written back
             if (run == ~0u && off + 16 <= pend && (off & 15) == 0) { // (sixteen unchanged bytes at a time)
@@ -381,7 +399,7 @@ void VulkanRenderer::PollReadbacks(bool wait, const GpuBuf* until) {
         // A newer copy of the same buffer supersedes this one (it contains every change made since).
         bool superseded = false;
         for (size_t i = 1; i < readbacks_.size() && !superseded; i++)
-            superseded = readbacks_[i].b == rb.b;
+            superseded = readbacks_[i].b == rb.b && readbacks_[i].lo <= rb.lo && readbacks_[i].hi >= rb.hi;
         if (!superseded) {
             if (!BatchDone(rb.batch)) {
                 if (!need)
@@ -389,7 +407,7 @@ void VulkanRenderer::PollReadbacks(bool wait, const GpuBuf* until) {
                 WaitBatch(rb.batch); // (may submit what was recorded so far)
             }
             SyncForRead(rb.staging);
-            ApplyReadback(*rb.b, rb.staging.map, rb.size, rb.serial);
+            ApplyReadback(*rb.b, rb.staging.map, rb.size, rb.serial, rb.lo, rb.hi);
         }
         rb.b->in_flight--;
         staging_pool_.push_back(rb.staging);
@@ -403,13 +421,13 @@ void VulkanRenderer::PollReadbacks(bool wait, const GpuBuf* until) {
     }
 }
 
-void VulkanRenderer::SyncGuest(u64 gpu_va, u64 size) {
-    if (!gpu_dirty_any_ && readbacks_.empty())
+void VulkanRenderer::SyncGuest(u64 gpu_va, u64 size, const char* why) {
+    if ((!gpu_dirty_any_ && readbacks_.empty()) || gpu_va >= gbuf_hi_ || gpu_va + size <= gbuf_lo_)
         return;
     for (size_t i = 0; i < gbufs_.size(); i++) {
         GpuBuf* b = gbufs_[i].get();
         if ((b->in_flight || b->gpu_dirty) && gpu_va < b->addr + b->size && b->addr < gpu_va + size)
-            FlushGpuBuf(*b);
+            FlushGpuBuf(*b, why);
     }
 }
 
@@ -512,6 +530,8 @@ void VulkanRenderer::Dispatch(const ComputeLaunch& l) {
     // ---- global memory windows: NVN's storage buffer table in c0 at 0x310 ({address lo, hi, size, -} each)
     PollReadbacks(false);
     GpuBuf* win[shader::kGmemWindows]{};
+    u64 win_at[shader::kGmemWindows]{}; // the windows as the game gave them (a kernel writes inside its own windows)
+    u32 win_bytes[shader::kGmemWindows]{};
     if (cs->info.uses_gmem && l.cb_size[0] >= 0x310 + 16 * shader::kGmemWindows) {
         u32 table[shader::kGmemWindows][4];
         g.ReadGpu(l.cb_addr[0] + 0x310, table, sizeof(table));
@@ -524,6 +544,7 @@ void VulkanRenderer::Dispatch(const ComputeLaunch& l) {
             if (!w)
                 continue;
             win[i] = w;
+            win_at[i] = a, win_bytes[i] = size;
             drv[kDrvGmem + i * 4] = u32(w->addr);
             drv[kDrvGmem + i * 4 + 1] = u32(w->addr >> 32);
             drv[kDrvGmem + i * 4 + 2] = w->size; // (the buffer may be a larger one containing this window: its own range)
@@ -563,6 +584,7 @@ void VulkanRenderer::Dispatch(const ComputeLaunch& l) {
             continue;
         const u32 i = next_window++;
         win[i] = gw;
+        win_at[i] = a, win_bytes[i] = u32(size);
         drv[kDrvGmem + i * 4] = u32(gw->addr);
         drv[kDrvGmem + i * 4 + 1] = u32(gw->addr >> 32);
         drv[kDrvGmem + i * 4 + 2] = gw->size;
@@ -587,13 +609,13 @@ void VulkanRenderer::Dispatch(const ComputeLaunch& l) {
         }
     }
     // ---- what the kernel samples (render targets included: none is being drawn into from here on)
-    EndPass();
+    EndPass("kernel");
     draw_targets_ = {};
     static thread_local StageResources res;
     bool depth_in_place = false;
     PrepareStage(*cs, in, drv, res, depth_in_place);
     const VkDescriptorSet set = BindStage(*cs, in, drv, res);
-    EndPass();
+    EndPass("kernel");
     VkCommandBuffer cmd = Cur().draw;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cs->pipeline);
     if (set)
@@ -617,6 +639,9 @@ void VulkanRenderer::Dispatch(const ComputeLaunch& l) {
         w->gpu_written = true;
         w->gpu_dirty = true;
         gpu_dirty_any_ = true;
+        const u32 at = u32(std::min<u64>(win_at[i] > w->addr ? win_at[i] - w->addr : 0, w->size));
+        w->dirty_lo = std::min(w->dirty_lo, at);
+        w->dirty_hi = std::max(w->dirty_hi, u32(std::min<u64>(u64(at) + win_bytes[i], w->size)));
     }
 }
 
@@ -685,7 +710,7 @@ bool VulkanRenderer::PrepareQuadIndirect(GpuBuf& args, u32 off) {
                           which == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &infos[which], nullptr});
     }
     vkUpdateDescriptorSets(dev_, u32(writes.size()), writes.data(), 0, nullptr);
-    EndPass();
+    EndPass("quad helper kernel");
     VkCommandBuffer cmd = f.draw;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeline_layout, 0, 1, &set, 0, nullptr);
@@ -716,7 +741,7 @@ void VulkanRenderer::EmulateCullingGs() {
     if (!tris)
         return;
     u32 counter = 0;
-    SyncGuest(counter_va, 4);
+    SyncGuest(counter_va, 4, "the culling pass's counter");
     g.ReadGpu(counter_va, &counter, 4);
     const u64 list = list_va + u64(counter) * 4;
     if (dr.indexed) {

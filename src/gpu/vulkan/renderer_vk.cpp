@@ -9,6 +9,16 @@
 #include <iterator>
 #include <thread>
 
+#ifdef _WIN32
+// (not <windows.h>: its macros collide with names here)
+extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread();
+extern "C" __declspec(dllimport) int __stdcall SetThreadPriority(void* thread, int priority);
+#else
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 #include "core/hle/hud.h"
 #include "core/memory.h"
 #include "gpu/shader/harvest.h"
@@ -157,6 +167,13 @@ void VulkanRenderer::StartBuilders() {
     for (u32 i = 0; i < n; i++)
         builders_.emplace_back([this, i] {
             const bool heavy = i != 0; // (the first worker keeps to the short jobs)
+            // Below the game's threads: a build takes what they leave (on a phone a compile at full priority costs
+            // frames and heat).
+#ifdef _WIN32
+            SetThreadPriority(GetCurrentThread(), heavy ? -2 /* lowest */ : -1 /* below normal */);
+#else
+            setpriority(PRIO_PROCESS, id_t(syscall(SYS_gettid)), heavy ? 19 : 10);
+#endif
             for (;;) {
                 std::function<void()> job;
                 {
@@ -240,6 +257,25 @@ void VulkanRenderer::LoadPipelineCache() {
         vkCreatePipelineCache(dev_, &ci, nullptr, &pipeline_cache_);
     }
     LOG_INFO("Vulkan", "pipeline cache: {} ({} KB)", data.empty() ? "new" : "from an earlier run", data.size() >> 10);
+    refused_path_ = fs::path("shader_cache") / fmt::format("vulkan_refused_{:04x}_{:04x}_{:08x}.txt", p.vendorID, p.deviceID, p.driverVersion);
+    if (!std::getenv("MUA3_VK_NO_PIPELINE_CACHE")) {
+        std::error_code ec;
+        if (fs::exists(refused_path_, ec)) {
+            const auto text = common::ReadFile(refused_path_);
+            const std::string s(text.begin(), text.end());
+            for (size_t at = 0; at < s.size();) {
+                size_t nl = s.find('\n', at);
+                nl = nl == std::string::npos ? s.size() : nl;
+                if (nl > at)
+                    if (const u64 hash = std::strtoull(s.substr(at, nl - at).c_str(), nullptr, 16))
+                        refused_.insert(hash);
+                at = nl + 1;
+            }
+            if (!refused_.empty())
+                LOG_WARN("Vulkan", "{} compute kernels were refused by this driver version in an earlier run and are not tried again ({}): what they compute is missing",
+                         refused_.size(), refused_path_.string());
+        }
+    }
 }
 
 // Written by a thread of its own: neither a slow disk nor a driver busy compiling holds a frame up.
@@ -654,6 +690,17 @@ void VulkanRenderer::LogGpuTimes() {
     for (size_t i = 0; i < list.size() && i < 24; i++)
         LOG_INFO("Vulkan", "  {:6.2f} ms  {:5.1f} spans {:6.1f} draws  {}", double(list[i]->ticks) * ms, double(list[i]->spans) / double(gpu_cost_frames_),
                  double(list[i]->draws) / double(gpu_cost_frames_), list[i]->name);
+    {
+        std::vector<std::pair<u64, const char*>> ends;
+        for (auto& [why, n] : pass_ends_)
+            ends.emplace_back(n, why);
+        std::sort(ends.rbegin(), ends.rend());
+        std::string text;
+        for (auto& [n, why] : ends)
+            text += fmt::format("{}{:.1f} {}", text.empty() ? "" : ", ", double(n) / double(gpu_cost_frames_), why);
+        LOG_INFO("Vulkan", "  passes ended per frame by: {}", text);
+        pass_ends_.clear();
+    }
     LOG_INFO("Vulkan", "  clears per frame: {:.1f} as a pass's load operation, {:.1f} carried out on their own", double(clears_as_load_) / double(gpu_cost_frames_),
              double(clears_flushed_) / double(gpu_cost_frames_));
     clears_as_load_ = clears_flushed_ = 0;
@@ -662,10 +709,17 @@ void VulkanRenderer::LogGpuTimes() {
     gpu_cost_frames_ = 0;
 }
 
-void VulkanRenderer::EndPass() {
+void VulkanRenderer::EndPass(const char* why) {
     if (!in_pass_)
         return;
+    if (gpu_times_)
+        pass_ends_[why ? why : "other"]++;
     vkCmdEndRendering(Cur().draw);
+    for (u32 i = 0; i < pass_count_; i++)
+        if (pass_color_[i] && pass_color_[i]->read_after_draw)
+            Transition(Cur().draw, pass_color_[i]->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (pass_depth_ && pass_depth_->read_after_draw)
+        Transition(Cur().draw, pass_depth_->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     GpuMark(1);
     in_pass_ = false;
     pass_count_ = 0;
@@ -678,7 +732,7 @@ void VulkanRenderer::SubmitAndWait() {
     Frame& f = Cur();
     if (!f.begun)
         return; // (nothing recorded since the last submit)
-    EndPass();
+    EndPass("mid-frame submit");
     vkEndCommandBuffer(f.upload);
     vkEndCommandBuffer(f.draw);
     const VkCommandBuffer cmds[2] = {f.upload, f.draw};
@@ -791,9 +845,9 @@ bool VulkanRenderer::IsTarget(const Surface* s) const {
 void VulkanRenderer::DropSurfaceImages(Surface& s) {
     for (u32 i = 0; i < pass_count_; i++)
         if (pass_color_[i] == &s)
-            EndPass();
+            EndPass("target dropped");
     if (pass_depth_ == &s)
-        EndPass();
+        EndPass("target dropped");
     for (Surface*& t : draw_targets_)
         if (t == &s)
             t = nullptr;
@@ -920,7 +974,7 @@ VkImageView VulkanRenderer::SurfaceView(Surface& s, u32 w, u32 h, bool& in_place
     w = std::min(s.Scaled(w), s.img.width), h = std::min(s.Scaled(h), s.img.height); // (the region in the image's own texels)
     const VkImageAspectFlags copy_aspect = s.img.aspect;
     auto copy_into = [&](Image& dst, u32 cw, u32 ch) {
-        EndPass();
+        EndPass("snapshot of a target sampled while drawn into");
         const VkImageLayout before = s.img.layout;
         Transition(cmd, s.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         Transition(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -943,7 +997,8 @@ VkImageView VulkanRenderer::SurfaceView(Surface& s, u32 w, u32 h, bool& in_place
     if (whole) {
         if (!target) {
             if (s.img.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-                EndPass();
+                s.read_after_draw = true;
+                EndPass("sampled target changes layout");
                 Transition(cmd, s.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             }
             return s.depth ? s.sample_view : s.img.view;
@@ -1014,14 +1069,14 @@ void VulkanRenderer::EndPassOf(const Surface& s) {
     for (u32 i = 0; i < pass_count_; i++)
         bound |= pass_color_[i] == &s;
     if (bound)
-        EndPass();
+        EndPass("clear of a bound target");
 }
 
 void VulkanRenderer::FlushClear(Surface& s) {
     if (!s.clear_color && !s.clear_depth && !s.clear_stencil)
         return;
     BeginFrame();
-    EndPass();
+    EndPass("clear carried out");
     VkCommandBuffer cmd = Cur().draw;
     Transition(cmd, s.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     if (s.clear_color) {
@@ -1204,6 +1259,13 @@ bool VulkanRenderer::Compile(Shader& s, std::string hlsl) {
 }
 
 void VulkanRenderer::QueueComputePipeline(Shader& s, u64 code_bytes) {
+    {
+        std::lock_guard lk(refused_mutex_);
+        if (refused_.count(s.hash)) {
+            s.pipe_state = kFailed;
+            return;
+        }
+    }
     s.pipe_state = kBuilding;
     QueueBuild([this, &s, code_bytes] {
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -1218,6 +1280,16 @@ void VulkanRenderer::QueueComputePipeline(Shader& s, u64 code_bytes) {
             LOG_ERROR("Vulkan", "compute shader {:016x} ({} KB of SPIR-V): no pipeline ({}) after {:.0f} ms: what it computes is missing", s.hash,
                       code_bytes >> 10, int(r), ms);
             s.pipe_state.store(kFailed, std::memory_order_release);
+            if (!std::getenv("MUA3_VK_NO_PIPELINE_CACHE")) {
+                std::lock_guard lk(refused_mutex_);
+                refused_.insert(s.hash);
+                std::string text;
+                for (u64 h : refused_)
+                    text += fmt::format("{:016x}\n", h);
+                std::error_code ec;
+                fs::create_directories(refused_path_.parent_path(), ec);
+                common::WriteFile(refused_path_, {reinterpret_cast<const u8*>(text.data()), text.size()});
+            }
             return;
         }
         if (ms > 100)
@@ -1741,7 +1813,7 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
                 cb_hits_++;
                 return u;
             }
-        SyncGuest(b.address, size);
+        SyncGuest(b.address, size, "a constant buffer");
         const u32 avail = std::min(size, b.size);
         static thread_local std::vector<u8> tmp;
         const u8* src = G().GpuPtr(b.address, avail);
@@ -2113,7 +2185,7 @@ void VulkanRenderer::Draw() {
             indirect_quads = dr.topology == 7;
         } else {
             u32 a[4]{}; // count, instances, first, base instance
-            SyncGuest(dr.indirect_args, sizeof(a));
+            SyncGuest(dr.indirect_args, sizeof(a), "indirect draw arguments read on the CPU");
             G().ReadGpu(dr.indirect_args, a, sizeof(a));
             if (!a[0] || !a[1])
                 return;
@@ -2156,7 +2228,7 @@ void VulkanRenderer::Draw() {
             }
         if (!index_gb && !index_cached) {
             raw_indices.resize(size_t(dr.count) * isize);
-            SyncGuest(ia, raw_indices.size());
+            SyncGuest(ia, raw_indices.size(), "indices read on the CPU");
             if (!G().ReadGpu(ia, raw_indices.data(), raw_indices.size()))
                 return skip("index data not readable");
             min_v = ~0u;
@@ -2310,7 +2382,7 @@ void VulkanRenderer::Draw() {
         u64 off;
         if (!Alloc(f.vertex, size + 64, 16, off))
             return skip("vertex ring full");
-        SyncGuest(begin, size);
+        SyncGuest(begin, size, "vertices read on the CPU");
         const size_t got = G().ReadGpuPartial(begin, f.vertex.map + off, size);
         std::memset(f.vertex.map + off + got, 0, size + 64 - got);
         vbuf[b] = f.vertex.buffer;
@@ -2388,7 +2460,7 @@ void VulkanRenderer::Draw() {
     if (depth)
         area_w = std::min(area_w, depth->img.width), area_h = std::min(area_h, depth->img.height);
     if (!same) {
-        EndPass();
+        EndPass("other targets bound");
         // (a pending clear is the pass's load operation only where the pass covers the whole target and may write it)
         for (u32 i = 0; i < color_count; i++)
             if (color[i] && color[i]->clear_color && (color[i]->img.width != area_w || color[i]->img.height != area_h))
@@ -2523,7 +2595,7 @@ void VulkanRenderer::Draw() {
 
 // ================================================================ pictures of targets (tests, debugging)
 void VulkanRenderer::QueueDump(Surface& s, const fs::path& path) {
-    EndPass();
+    EndPass("dump");
     FlushClear(s);
     VkCommandBuffer cmd = Cur().draw;
     Dump d;
@@ -2647,7 +2719,7 @@ void VulkanRenderer::Present(const PresentInfo& p) {
     G().Mem().FrameTick();
     common::g_last_present_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
     BeginFrame();
-    EndPass();
+    EndPass("frame end");
     Frame& f = Cur();
     // Copy this frame's compute results back (applied to guest memory once the copies have run, a frame or so later;
     // host-side reads of that memory force it earlier: SyncGuest).
@@ -2729,6 +2801,10 @@ void VulkanRenderer::Present(const PresentInfo& p) {
     }
     {
         std::lock_guard lk(shot_mutex_);
+        if (seq_left_ > 0 && shown) {
+            QueueDump(*shown, fs::path(fmt::format("{}_{:03}.bmp", seq_prefix_.string(), seq_index_++)));
+            seq_left_--;
+        }
         if (!shot_path_.empty() && shown) {
             QueueDump(*shown, shot_path_);
             shot_path_.clear();
@@ -2805,6 +2881,21 @@ void VulkanRenderer::Present(const PresentInfo& p) {
             LOG_INFO("Vulkan", "left out while their pipelines were being built, in the last 600 frames: {} draws, {} dispatches", waiting_draws_,
                      waiting_dispatches_);
         waiting_draws_ = waiting_dispatches_ = 0;
+        {
+            std::string text;
+            u64 total_ns = 0;
+            for (auto& [why, w] : result_waits_) {
+                text += fmt::format("{}{:.2f} ms in {:.1f} for {}", text.empty() ? "" : "; ", double(w.ns) / 6e8, double(w.count) / 600.0, why);
+                total_ns += w.ns;
+            }
+            LOG_INFO("Vulkan", "kernel results per frame: {:.1f} copy-backs queued ({} KB); {} pages compared, {} changed, {} KB written to guest memory; "
+                               "waited for: {:.2f} ms{}{}",
+                     double(copybacks_queued_) / 600.0, copyback_bytes_ / 600 >> 10, copyback_pages_ / 600, copyback_pages_changed_ / 600,
+                     copyback_bytes_written_ / 600 >> 10, double(total_ns) / 6e8, text.empty() ? "" : " = ", text);
+            copyback_pages_ = copyback_pages_changed_ = copyback_bytes_written_ = 0;
+            result_waits_.clear();
+            copybacks_queued_ = copyback_bytes_ = 0;
+        }
         LOG_INFO("Vulkan", "texel buffers compared by content: {} KB a frame; {} found rewritten unseen by the write tracking in the last 600 frames",
                  tb_compared_bytes_ / 600 >> 10, tb_found_changed_);
         tb_compared_bytes_ = tb_found_changed_ = 0;

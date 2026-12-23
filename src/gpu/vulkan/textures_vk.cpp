@@ -185,7 +185,7 @@ void VulkanRenderer::DecodeTexture(Texture& t, const u32* words, const shader::T
         G().Mem().TrackWrites(cpu, run, 0);
         at += run;
     }
-    SyncGuest(t.gpu_va, total);
+    SyncGuest(t.gpu_va, total, "a texture");
     std::vector<u8> copy;
     const u8* src = G().GpuPtr(t.gpu_va, total);
     if (!src) {
@@ -308,9 +308,12 @@ VulkanRenderer::TexelBuffer* VulkanRenderer::GetTexelBuffer(const u32* words) {
             tb_found_changed_++;
         }
     }
-    if (!t.dirty)
+    if (!t.dirty) {
+        t.used_batch = batch_;
         return &t;
+    }
     t.dirty = false;
+    const bool had = t.ok && t.buf.buffer && t.view;
     const TexFormatInfo fi = TicFormat(tic.Format(), tic.RType(), tic.Srgb());
     VkFormat vf = ToVk(fi.dxgi);
     const u32 bpb = fi.bytes_per_block;
@@ -345,13 +348,19 @@ VulkanRenderer::TexelBuffer* VulkanRenderer::GetTexelBuffer(const u32* words) {
         G().Mem().TrackWrites(cpu, run, 0);
         at += run;
     }
-    SyncGuest(t.gpu_va, bytes);
+    SyncGuest(t.gpu_va, bytes, "a table buffer read from guest memory");
     BeginFrame();
-    if (t.view)
-        Cur().retired_buffer_views.push_back(t.view), t.view = VK_NULL_HANDLE;
-    Retire(t.buf);
     const u64 out_bytes = texels * (widen ? 16 : bpb);
-    t.buf = MakeBuffer(common::AlignUp(out_bytes, 16), VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    // (the upload below runs before every draw and kernel of this batch: in place only if none of them read it yet)
+    const bool in_place = had && t.used_batch != batch_ && t.out_bytes == out_bytes;
+    if (!in_place) {
+        if (t.view)
+            Cur().retired_buffer_views.push_back(t.view), t.view = VK_NULL_HANDLE;
+        Retire(t.buf);
+        t.buf = MakeBuffer(common::AlignUp(out_bytes, 16), VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    }
+    t.out_bytes = out_bytes;
+    t.used_batch = batch_;
     VkBuffer sb;
     u64 so;
     u8* dst = Stage(out_bytes, sb, so);
@@ -382,12 +391,14 @@ VulkanRenderer::TexelBuffer* VulkanRenderer::GetTexelBuffer(const u32* words) {
         std::memset(t.shadow.data() + got, 0, bytes - got);
         t.compared_frame = frame_counter_;
     }
-    VkBufferViewCreateInfo bvi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
-    bvi.buffer = t.buf.buffer;
-    bvi.format = vf;
-    bvi.range = out_bytes;
-    if (vkCreateBufferView(dev_, &bvi, nullptr, &t.view) != VK_SUCCESS)
-        return fail("the driver refused the view");
+    if (!in_place) {
+        VkBufferViewCreateInfo bvi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+        bvi.buffer = t.buf.buffer;
+        bvi.format = vf;
+        bvi.range = out_bytes;
+        if (vkCreateBufferView(dev_, &bvi, nullptr, &t.view) != VK_SUCCESS)
+            return fail("the driver refused the view");
+    }
     t.ok = true;
     return &t;
 }
@@ -400,7 +411,7 @@ VkBufferView VulkanRenderer::DecalsWithoutRings(u64 addr, VkBufferView table) {
         return r.view;
     constexpr u32 kFloats = hle::hud::kDecals * hle::hud::kDecalRows * 4;
     static std::vector<float> data(kFloats);
-    SyncGuest(addr, kFloats * 4);
+    SyncGuest(addr, kFloats * 4, "the decal table");
     G().ReadGpuPartial(addr, data.data(), kFloats * 4);
     if (hle::hud::HideRings(data.data()) == 0)
         return table;
