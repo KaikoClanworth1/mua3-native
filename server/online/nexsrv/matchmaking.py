@@ -244,9 +244,13 @@ class Matchmaking:
         s.participants[client.pid] = count
         client.gatherings.add(s.gid)
         log.info("pid %d joined lobby %d (%d of %d)", client.pid, s.gid, s.count(), s.max_participants)
-        self._notify(s, N_NEW_PARTICIPANT, client.pid, client.pid, message[:256], s.count(), only=s.owner)
-        if s.owner != client.pid:   # and to the joiner itself (its join job waits for a notice too)
-            self._notify(s, N_NEW_PARTICIPANT, client.pid, client.pid, message[:256], s.count(), only=client.pid)
+        # Everyone in the lobby hears of the new player (the joiner too: its join job waits for its own notice),
+        # and the joiner hears of everyone who was already there: the game keeps its own list of the lobby's
+        # players from these notices, and refuses to connect to a player (the host) who is not on it.
+        self._notify(s, N_NEW_PARTICIPANT, client.pid, client.pid, message[:256], s.count())
+        for pid, n in list(s.participants.items()):
+            if pid != client.pid:
+                self._notify(s, N_NEW_PARTICIPANT, pid, pid, "" if n == 1 else str(n), s.count(), only=client.pid)
         return s
 
     def _delete(self, s, source):
