@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "android/commands.h"
+#include "android/perf_hint.h"
 #include "android/touch.h"
 #include "android/vk_display.h"
 #include "app/debug_chapter.h"
@@ -80,6 +81,7 @@ bool StartGame(android::VkDisplay& display, const core::Config& cfg) {
     gpu::G().SetRenderer(&renderer);
     gpu::InstallNvnEncoder(gpu::G());
     sys.Start();
+    android::perf_hint::Start();
     return true;
 }
 
@@ -124,6 +126,8 @@ int main(int, char**) {
     }
     if (std::getenv("MUA3_MUTE")) // (tests at night)
         cfg.mute = true;
+    if (const char* limit = std::getenv("MUA3_FPS_LIMIT")) // (tests: mua3.ini's fps_limit)
+        cfg.fps_limit = std::atoi(limit);
     if (const char* docked = std::getenv("MUA3_DOCKED")) // (tests: 0 = the game's handheld mode, 1280x720)
         cfg.docked = std::atoi(docked) != 0;
     platform::Audio().Init(core::AudioBackend::SDL, cfg.mute ? 0 : cfg.volume);

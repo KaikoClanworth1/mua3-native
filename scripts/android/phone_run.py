@@ -148,7 +148,7 @@ def thread_cpu(pid):
         m = re.match(r'(\d+) \((.*)\) \S (.*)', line)
         if m:
             f = m[3].split()
-            r[m[1]] = (m[2], int(f[10]) + int(f[11]))  # utime + stime
+            r[m[1]] = (m[2], int(f[10]) + int(f[11]), int(f[35]))  # utime + stime, the core it last ran on
     return r
 
 
@@ -209,12 +209,19 @@ def measure(lines, samples, t_start, t_end):
         if secs > 5:
             frames = r['fps_avg'] * secs
             use = []
-            for tid, (name, ticks) in b['threads'].items():
+            for tid, v in b['threads'].items():
+                name, ticks = v[0], v[1]
                 if tid in a['threads']:
                     d = ticks - a['threads'][tid][1]
                     if d > 0:
                         use.append((d * 10.0 / frames, name, tid, round(100.0 * d / (secs * 100))))
             use.sort(reverse=True)
+            # which cores the busiest threads were seen on (one look every 10 s; cores 6-7 are the two fastest here)
+            seen = {}
+            for smp in ss:
+                for tid, v in smp['threads'].items():
+                    seen.setdefault(tid, []).append(v[2])
+            r['cores_seen'] = {f'{n} {t}': ''.join(str(c) for c in seen.get(t, [])) for _, n, t, _ in use[:6]}
             r['cpu_ms_per_frame'] = [{'thread': n, 'tid': t, 'ms': round(ms, 2), 'pct_of_core': pct} for ms, n, t, pct in use[:10]]
             r['cpu_ms_per_frame_all'] = round(sum(u[0] for u in use), 2)
     if last_gpu_line:
