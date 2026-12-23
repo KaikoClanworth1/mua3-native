@@ -153,8 +153,8 @@ this PC / local network until the owner decides otherwise.
 | # | Stage | Done when | State |
 |---|---|---|---|
 | 1 | Server skeleton on this PC: WebSocket, PRUDP Lite, login | a scripted test client logs in | **done** (`server/online/tests/test_login.py`) |
-| 2 | Port reaches it: nifm, account token, nsd, name lookup, ssl; ONLINE opens | the game's login succeeds and the server log shows its calls | code written (`src/core/hle/online.*`, `services/online_services.cpp`), not built, not run |
-| 3 | Lobbies: create, browse, join, leave, settings, password | two copies of the port see each other in one lobby | server side passes a scripted two-player test (`tests/test_lobby.py`); not tested with the game |
+| 2 | Port reaches it: nifm, account token, nsd, name lookup, ssl; ONLINE opens | the game's login succeeds and the server log shows its calls | **done** on this PC, unencrypted on loopback (one copy of the port; TLS path not run) |
+| 3 | Lobbies: create, browse, join, leave, settings, password | two copies of the port see each other in one lobby | scripted two-player test passes (`tests/test_lobby.py`); the game's create request reaches the server, then the game closes the room itself (section 7a) |
 | 4 | Into a level: NAT traversal calls, Pia mesh | two copies of the port play one level (first milestone, screenshot) | not started |
 | 5 | Host migration, random matchmaking, invitations | each tested | not started |
 | 6 | ldn_mitm-compatible LAN (second route) | port and an emulator in one LAN lobby | written (`services/ldn.cpp`), not built or run; stand-in peer `tests/ldn_peer.py`; no emulator at hand |
@@ -162,9 +162,28 @@ this PC / local network until the owner decides otherwise.
 | 8 | Android | with the Android chat | not started |
 | 9 | Modded Switch | LAN route first; original protocol only if the owner asks | not started |
 
+## 7a. What the real game showed (runs of the port against the local server, 2026-12-23)
+
+- **Login**: NEX 4.6.0 (version field 40600), client version 2, login method 6 (`ValidateAndRequestTicketWithParam`),
+  WebSocket path `/`, subprotocol `NEX`. The game's WebSocket key is only 3 characters long, so the server accepts
+  short keys. The game then connects to the secure service, registers its address and pings.
+- **Name lookups**: the game uses `GetHostByName` for the game server and `GetAddrInfo` for the two NAT check
+  servers. In both answers the system library expects addresses and ports low byte first [sdk disassembly]. The
+  first version of the port had this wrong: the game read 127.0.0.1 as 1.0.0.127 and, in two test runs, sent one
+  WebSocket request (server name and a random key, no token) to that public address. Fixed, and the port now
+  refuses online connections to anything but private addresses and the configured server.
+- **TLS reads**: the game sets its connection non-blocking and holds a lock while reading, so `ssl` Read must
+  return at once when nothing has arrived.
+- **Room creation**: `CreateMatchmakeSessionWithParam` with game mode 2235951, six attributes, 4 players, 512
+  bytes of application data. The game then waits up to 10 s for its own "participant joined" notice (type 3001)
+  and gives up without it; the server now sends it.
+- **Open**: after that notice the game looks up both NAT check servers (succeeds), then its NAT check refuses to
+  start ("invalid state") before any packet is sent; the game removes the room and shows "Connection was lost"
+  (2618-0006). Cause not yet known.
+
 ## 8. Open questions
 
-1. NEX minor version, login method, WebSocket path, Pia version (stage 2 will show them).
+1. Pia version; why the NAT check refuses to start (section 7a).
 2. Which certificate the game imports and what it accepts (decides what an emulator or console needs).
 3. Whether the game insists on a NAT check answer from a second address, and whether it falls back to the relay.
 4. Whether two copies on one PC can traverse to each other on loopback (LAN tests used 127.0.0.2 / 127.0.0.3).
