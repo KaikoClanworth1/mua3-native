@@ -264,10 +264,18 @@ bool VkDisplay::RestoreSurface() {
 
 void VkDisplay::ServiceSurface() {
     const bool fg = foreground_.load(std::memory_order_acquire);
-    if (!fg && surface_)
+    if (!fg && surface_) {
         DropSurface();
-    else if (fg && !swapchain_)
-        RestoreSurface();
+    } else if (fg) {
+        if (resized_.exchange(false, std::memory_order_acq_rel) && swapchain_) {
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(window_, &w, &h);
+            if (u32(w) != extent_.width || u32(h) != extent_.height)
+                DestroySwapchain();
+        }
+        if (!swapchain_)
+            RestoreSurface();
+    }
 }
 
 bool VkDisplay::Acquire(VkSemaphore ready, u32& index, VkImage& image) {

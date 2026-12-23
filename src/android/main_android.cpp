@@ -157,6 +157,7 @@ int main(int, char**) {
                 break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                 LOG_INFO("Main", "window is now {}x{} pixels", e.window.data1, e.window.data2);
+                display.WindowResized();
                 break;
             case SDL_EVENT_FINGER_DOWN:
             case SDL_EVENT_FINGER_MOTION:
