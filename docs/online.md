@@ -4,7 +4,8 @@ Goal: the game's ONLINE mode working again against our own server, speaking the 
 same unmodified game can meet in one lobby from the Windows port, the Android port, Switch emulators and modded
 consoles.
 
-Status (2026-12-23): research done, plan below. Nothing is built or tested yet; each stage says so.
+Status (2026-12-23): research done; the server runs on this PC and passes scripted logins and lobby tests written
+from the documentation; the port's side is written but not yet built or run. Nothing is tested with the game yet.
 
 Every fact has its evidence beside it. "main+0x..." is an offset in the game's decompressed main program (4.0.1);
 "[doc]" is published documentation (links at the end), "[agent]" was gathered from the web by a research pass and
@@ -73,7 +74,7 @@ connection (TLS WebSocket), name lookup, the account token and NAT traversal; no
 
 | Client | Name lookup | TLS | Account token | State |
 |---|---|---|---|---|
-| **Windows port** | our `nsd` / `sfdnsres` answer with the server set in `mua3.ini` | our `ssl` service; the server's certificate is checked against one we ship | issued by our server | to build (stage 2) |
+| **Windows port** | our `nsd` / `sfdnsres` answer with the configured server (`MUA3_ONLINE_SERVER` for now) and refuse every other name | our `ssl` service. First step: no encryption, local network only. Real TLS (needs a TLS library, to be chosen with the owner) before any use over the internet | a secret made on the player's PC at first start (`online_id.txt`); the server keeps only its hash | code written, not built or run |
 | **Android port** | same code (keep it portable) | same | same | after Windows, with the Android chat |
 | **Ryujinx** | stock Ryujinx refuses `*-lp1.(n\|s).n.srv.nintendo.net` *before* its hosts file is read [agent, verified in source], so a hosts entry cannot help: it needs a build with that block lifted | uses the PC's certificate store [agent, verified]: the player would install our own CA | returns a made-up token with a random user id each run [agent, verified]: fine for joining, useless for a lasting identity | not possible with a stock build; not tested |
 | **yuzu forks** (Eden, Citron, ...) | not verified | real TLS since yuzu PR 10912 [agent, unverified] | not verified | unknown |
@@ -112,8 +113,8 @@ this PC / local network until the owner decides otherwise.
   1. the NEX endpoint: TLS WebSocket, PRUDP Lite, RMC; protocols Authentication, Secure Connection, MatchMaking /
      MatchmakeExtension, NAT Traversal, notifications;
   2. the two NAT check UDP ports (a full check needs two public addresses; on one address it reports what it can);
-  3. a small token endpoint for our ports (the server's own accounts: a random secret made on the player's first
-     start, no e-mail, no password, no Nintendo identity).
+  3. the server's own accounts: the port makes a random id and secret on the player's first start and sends them
+     as the login token; the server stores a hash. No e-mail, no password, no Nintendo identity.
 - **Peer-to-peer key**: the server makes each lobby's session key, which Pia uses to encrypt the players' traffic
   [doc]; players in other lobbies cannot read it.
 - **Hostile input**: every length and id checked before use, per-connection and per-address limits, lobbies owned
@@ -132,9 +133,9 @@ this PC / local network until the owner decides otherwise.
 
 | # | Stage | Done when | State |
 |---|---|---|---|
-| 1 | Server skeleton on this PC: WebSocket, PRUDP Lite, login | a scripted test client logs in | not started |
-| 2 | Port reaches it: nifm, account token, nsd, name lookup, ssl; ONLINE opens | the game's login succeeds and the server log shows its calls | not started |
-| 3 | Lobbies: create, browse, join, leave, settings, password | two copies of the port see each other in one lobby | not started |
+| 1 | Server skeleton on this PC: WebSocket, PRUDP Lite, login | a scripted test client logs in | **done** (`server/online/tests/test_login.py`) |
+| 2 | Port reaches it: nifm, account token, nsd, name lookup, ssl; ONLINE opens | the game's login succeeds and the server log shows its calls | code written (`src/core/hle/online.*`, `services/online_services.cpp`), not built, not run |
+| 3 | Lobbies: create, browse, join, leave, settings, password | two copies of the port see each other in one lobby | server side passes a scripted two-player test (`tests/test_lobby.py`); not tested with the game |
 | 4 | Into a level: NAT traversal calls, Pia mesh | two copies of the port play one level (first milestone, screenshot) | not started |
 | 5 | Host migration, random matchmaking, invitations | each tested | not started |
 | 6 | ldn_mitm-compatible LAN (second route) | port and an emulator in one LAN lobby | not started |
