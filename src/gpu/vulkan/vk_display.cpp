@@ -387,6 +387,8 @@ bool VkDisplay::CreateSwapchain(std::string& error) {
     vkGetSwapchainImagesKHR(device_, swapchain_, &n, nullptr);
     images_.resize(n);
     vkGetSwapchainImagesKHR(device_, swapchain_, &n, images_.data());
+    swapchain_age_ = 0;
+    suboptimal_ = false;
     LOG_INFO("Vulkan", "swapchain {}x{}, {} images, format {}, present mode {}, transform {:#x}", extent_.width, extent_.height, n,
              int(format_.format), int(mode), u32(caps.currentTransform));
     return true;
@@ -477,6 +479,24 @@ void VkDisplay::ServiceSurface() {
     }
     if (fg && swapchain_ && resized_.exchange(false, std::memory_order_acq_rel))
         DestroySwapchain(); // (a new size or present mode: made again just below)
+    // A phone that starts on its portrait lock screen says "resized" before its surface reports the new size: the
+    // swapchain made then has the old one, and nothing says "out of date" afterwards (the compositor scales). So the
+    // surface is asked again a few times after each new swapchain, and now and then while frames come back suboptimal.
+    if (fg && swapchain_) {
+        const u32 age = ++swapchain_age_;
+        const bool due = age == 8 || age == 30 || age == 90 || age == 240 || age == 600 || (suboptimal_ && age % 240 == 0);
+        if (due) {
+            suboptimal_ = false;
+            VkSurfaceCapabilitiesKHR caps{};
+            if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps) == VK_SUCCESS &&
+                caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width && caps.currentExtent.height &&
+                (caps.currentExtent.width != extent_.width || caps.currentExtent.height != extent_.height)) {
+                LOG_INFO("Vulkan", "the surface is {}x{} now, the swapchain {}x{}: made again", caps.currentExtent.width,
+                         caps.currentExtent.height, extent_.width, extent_.height);
+                DestroySwapchain();
+            }
+        }
+    }
     if (fg && !swapchain_)
         RestoreSurface();
 }
@@ -495,6 +515,8 @@ bool VkDisplay::Acquire(VkSemaphore ready, u32& index, VkImage& image) {
             DestroySwapchain();
         return false;
     }
+    if (r == VK_SUBOPTIMAL_KHR)
+        suboptimal_ = true;
     image = images_[index];
     return true;
 }

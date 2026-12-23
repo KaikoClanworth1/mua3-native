@@ -118,6 +118,10 @@ private:
     std::atomic<int> present_result_{0}; // 1: surface lost, 2: out of date (acted on by ServiceSurface)
     bool custom_border_ = false;
     u64 swapchain_failures_ = 0;
+    // Frames shown since the swapchain was made, and whether one of them was "suboptimal": the surface can still
+    // report its old size when a resize is acted on, so its size is asked again a few times afterwards.
+    u32 swapchain_age_ = 0;
+    bool suboptimal_ = false;
 };
 
 } // namespace gpu
