@@ -22,6 +22,7 @@ public:
     // The window's surface goes away with the screen (home, lock, folding) and comes back later. The main thread
     // says so; the thread that draws (the renderer's) acts on it in ServiceSurface, before each frame it shows.
     void SetForeground(bool on) { foreground_.store(on, std::memory_order_release); }
+    bool Foreground() const { return foreground_.load(std::memory_order_acquire); }
     void ServiceSurface();
     bool HasSurface() const { return swapchain_ != VK_NULL_HANDLE; }
 
@@ -29,6 +30,8 @@ public:
     bool Acquire(VkSemaphore ready, u32& index, VkImage& image);
     // Shows image `index` once `rendered` is signalled.
     void Present(u32 index, VkSemaphore rendered);
+    // A view of swapchain image `index` (made on first use, gone with the swapchain).
+    VkImageView View(u32 index);
 
     VkInstance Instance() const { return instance_; }
     VkPhysicalDevice Gpu() const { return gpu_; }
@@ -57,6 +60,7 @@ private:
     VkSurfaceFormatKHR format_{};
     VkExtent2D extent_{};
     std::vector<VkImage> images_;
+    std::vector<VkImageView> views_;
     VkPhysicalDeviceFeatures features_{}; // the ones enabled on the device
     std::atomic<bool> foreground_{true};
 };

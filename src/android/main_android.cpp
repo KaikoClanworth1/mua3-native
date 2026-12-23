@@ -16,6 +16,7 @@
 #include "common/common.h"
 #include "common/crash.h"
 #include "core/config.h"
+#include "core/hle/audio_output.h"
 #include "core/kernel/kernel.h"
 #include "core/system.h"
 #include "gpu/gpu.h"
@@ -61,6 +62,15 @@ bool StartGame(android::VkDisplay& display, const core::Config& cfg) {
         return false;
     }
     static gpu::VulkanRenderer renderer(display);
+    // The on-screen controls: drawn by the renderer over each frame, labelled with the launcher's font (an asset).
+    if (size_t size = 0; void* ttf = SDL_LoadFile("fonts/Exo2-ExtraBoldItalic.ttf", &size)) {
+        if (g_touch.LoadFont(static_cast<const u8*>(ttf), size))
+            renderer.SetOverlayAtlas(g_touch.AtlasPixels(), g_touch.AtlasWidth(), g_touch.AtlasHeight());
+        SDL_free(ttf);
+    } else {
+        LOG_WARN("Main", "the controls' font is missing ({}): no labels", SDL_GetError());
+    }
+    renderer.overlay_source = [](std::vector<gpu::VulkanRenderer::OverlayItem>& out, u32 w, u32 h) { g_touch.Draw(out, w, h); };
     gpu::G().SetRenderer(&renderer);
     gpu::InstallNvnEncoder(gpu::G());
     sys.Start();
@@ -79,7 +89,7 @@ int main(int, char**) {
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0"); // (fingers are the on-screen pad, not a mouse)
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {
         LOG_ERROR("Main", "SDL_Init failed: {}", SDL_GetError());
         return 1;
     }
@@ -96,6 +106,9 @@ int main(int, char**) {
     }
     static core::Config cfg; // (the running game keeps a reference)
     cfg.Load("mua3.ini");
+    platform::Audio().Init(core::AudioBackend::SDL, cfg.mute ? 0 : cfg.volume);
+    hle::SetAudioOutput([](const s16* pcm, size_t frames) { platform::Audio().Push(pcm, frames); },
+                        [] { return platform::Audio().Queued(); });
     const bool running = StartGame(display, cfg);
     static platform::Input input;
     input.Init(core::InputBackend::SDL, cfg.camera_speed, cfg.button_layout);
@@ -117,11 +130,13 @@ int main(int, char**) {
                 foreground = false;
                 display.SetForeground(false);
                 g_touch.ReleaseAll();
+                platform::Audio().SetVolume(0);
                 LOG_INFO("Main", "to the background");
                 break;
             case SDL_EVENT_DID_ENTER_FOREGROUND:
                 foreground = true;
                 display.SetForeground(true);
+                platform::Audio().SetVolume(cfg.mute ? 0 : cfg.volume);
                 LOG_INFO("Main", "to the foreground");
                 break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -140,8 +155,12 @@ int main(int, char**) {
                 break;
             }
         }
-        if (running)
+        if (running) {
+            int pads = 0;
+            SDL_free(SDL_GetGamepads(&pads));
+            g_touch.SetControllerConnected(pads > 0);
             input.Update(foreground);
+        }
         // (the renderer shows the game's frames from its own thread; this one only handles events)
         SDL_Delay(foreground ? 8 : 50);
         (void)frame;

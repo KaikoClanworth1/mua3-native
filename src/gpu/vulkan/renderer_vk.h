@@ -5,7 +5,9 @@
 // buffer uploads go into the first, draws into the second, both submitted at Present.
 #pragma once
 #include <array>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -14,6 +16,7 @@
 #include "android/vk_display.h"
 #include "gpu/dxbc/spirv.h"
 #include "gpu/gpu.h"
+#include "gpu/overlay.h"
 #include "gpu/renderer.h"
 #include "gpu/shader/translator.h"
 
@@ -31,6 +34,13 @@ public:
     void InvalidateRegion(u64 gpu_va, u64 size) override;
     u64 CodeGeneration() const override { return code_generation_; }
     void CheckShaderCode() override;
+    u32 CullListCount(u64 index_addr) override;
+
+    // What is drawn over the shown frame (gpu/overlay.h).
+    using OverlayItem = gpu::OverlayItem;
+    std::function<void(std::vector<OverlayItem>&, u32 width, u32 height)> overlay_source; // GPU thread, at each present
+    // The atlas the glyph items show: one coverage byte per pixel. Any thread; taken up at the next present.
+    void SetOverlayAtlas(std::vector<u8> pixels, u32 width, u32 height);
 
 private:
     struct Buffer {
@@ -161,6 +171,30 @@ private:
     std::unordered_map<std::string, int> logged_;
     bool Once(const std::string& what) { return logged_[what]++ == 0; }
     u64 skipped_draws_ = 0, drawn_ = 0;
+    // The game's culling pass (a geometry shader that appends visible triangles to a list, which a later indirect
+    // draw renders): done on the CPU, keeping every triangle, as the Direct3D renderer does. The list's memory is not
+    // written: the later draw takes its indices from where the culled draw had them.
+    struct CullList {
+        u32 count = 0;
+        u64 frame = 0;
+    };
+    struct CullSource {
+        u64 addr = 0;
+        u32 index_size = 0, count = 0;
+    };
+    std::unordered_map<u64, CullList> cull_lists_;
+    std::unordered_map<u64, CullSource> cull_src_;
+    void EmulateCullingGs(const DrawState& m);
+    void DrawOverlay(VkCommandBuffer cmd, u32 image_index);
+    VkPipeline overlay_pipeline_ = VK_NULL_HANDLE;
+    VkPipelineLayout overlay_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout overlay_set_layout_ = VK_NULL_HANDLE;
+    VkSampler overlay_sampler_ = VK_NULL_HANDLE;
+    bool overlay_failed_ = false;
+    std::mutex atlas_mutex_;
+    std::vector<u8> atlas_pending_;
+    u32 atlas_w_ = 0, atlas_h_ = 0;
+    Image atlas_;
 };
 
 } // namespace gpu

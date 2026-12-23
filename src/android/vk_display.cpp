@@ -220,6 +220,10 @@ void VkDisplay::DestroySwapchain() {
     if (!device_)
         return;
     vkDeviceWaitIdle(device_);
+    for (VkImageView v : views_)
+        if (v)
+            vkDestroyImageView(device_, v, nullptr);
+    views_.clear();
     if (swapchain_)
         vkDestroySwapchainKHR(device_, swapchain_, nullptr);
     swapchain_ = VK_NULL_HANDLE;
@@ -271,6 +275,22 @@ bool VkDisplay::Acquire(VkSemaphore ready, u32& index, VkImage& image) {
     }
     image = images_[index];
     return true;
+}
+
+VkImageView VkDisplay::View(u32 index) {
+    if (views_.size() < images_.size())
+        views_.resize(images_.size(), VK_NULL_HANDLE);
+    if (index >= views_.size())
+        return VK_NULL_HANDLE;
+    if (!views_[index]) {
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = images_[index];
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = format_.format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCreateImageView(device_, &vi, nullptr, &views_[index]);
+    }
+    return views_[index];
 }
 
 void VkDisplay::Present(u32 index, VkSemaphore rendered) {
