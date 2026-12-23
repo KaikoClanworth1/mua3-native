@@ -872,6 +872,7 @@ private:
     }
 };
 
+#ifndef MUA3_HLSL_FRONT_END_ONLY // (gpu/dxbc/spirv.cpp includes this file for the front end above)
 // ================================================================ code generation
 // D3D10/11 tokenized program format constants.
 enum Opcode : u32 {
@@ -2856,9 +2857,11 @@ private:
 public:
     // set by CallUser; declared here so FuncInfo stays a plain struct above
 };
+#endif // MUA3_HLSL_FRONT_END_ONLY
 
 } // namespace
 
+#ifndef MUA3_HLSL_FRONT_END_ONLY
 bool CompileHlsl(const std::string& source, Stage stage, std::vector<u8>& out, std::string& err) {
     try {
         Parser p(Lex(source));
@@ -2872,5 +2875,6 @@ bool CompileHlsl(const std::string& source, Stage stage, std::vector<u8>& out, s
         return false;
     }
 }
+#endif // MUA3_HLSL_FRONT_END_ONLY
 
 } // namespace gpu::dxbc
