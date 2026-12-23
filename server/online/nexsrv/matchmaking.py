@@ -144,6 +144,8 @@ class Criteria:
         if c.left():
             _, rr = c.struct()
             self.offset, self.size = rr.u32(), rr.u32()
+            if self.offset == 0xFFFFFFFF:      # what the game sends: no offset
+                self.offset = 0
         if len(self.attribs) > MAX_ATTRIBS:
             raise StreamError("criteria out of bounds")
         return self
