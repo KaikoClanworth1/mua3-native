@@ -256,6 +256,9 @@ private:
         VkBuffer vbuf[17], index_buffer;
         VkDeviceSize voff[17];
     } dyn_{};
+    u32 last_drv_[392]{}; // the driver block uploaded last this frame (kDriverBytes)
+    u64 last_drv_offset_ = 0;
+    bool last_drv_valid_ = false;
     u64 pass_first_draw_ = 0;
     u32 pass_trace_index_ = 0;
     std::unordered_map<const char*, u64> pass_ends_; // (GPU times: what ended the passes)

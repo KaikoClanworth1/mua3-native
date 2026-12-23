@@ -643,6 +643,7 @@ void VulkanRenderer::BeginFrame() {
     f.uniform.used = f.vertex.used = f.staging.used = 0;
     f.cmds_used = 0;
     cb_cache_.clear();
+    last_drv_valid_ = false;
     cb_by_address_.clear();
     set_cache_.clear();
     if (f.queries)
@@ -1902,14 +1903,27 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
         switch (b.kind) {
         case dxbc::SpirvBinding::UniformBuffer:
             if (b.reg == kDriverCb) {
-                const u64 key = ContentHash(drv, kDriverBytes) ^ 0x44525621ull;
-                u64 off;
-                if (auto it = cb_cache_.find(key); it != cb_cache_.end() && it->second.second == kDriverBytes) {
-                    bi = {f.uniform.buffer, it->second.first, kDriverBytes};
-                } else if (Alloc(f.uniform, kDriverBytes, align, off)) {
-                    std::memcpy(f.uniform.map + off, drv, kDriverBytes);
-                    cb_cache_[key] = {off, kDriverBytes};
-                    bi = {f.uniform.buffer, off, kDriverBytes};
+                // (the block of the draw's other stage, and of most draws around it, is the one uploaded last)
+                if (last_drv_valid_ && std::memcmp(drv, last_drv_, kDriverBytes) == 0) {
+                    bi = {f.uniform.buffer, last_drv_offset_, kDriverBytes};
+                } else {
+                    const u64 key = ContentHash(drv, kDriverBytes) ^ 0x44525621ull;
+                    u64 off;
+                    bool have = false;
+                    if (auto it = cb_cache_.find(key); it != cb_cache_.end() && it->second.second == kDriverBytes) {
+                        off = it->second.first;
+                        have = true;
+                    } else if (Alloc(f.uniform, kDriverBytes, align, off)) {
+                        std::memcpy(f.uniform.map + off, drv, kDriverBytes);
+                        cb_cache_[key] = {off, kDriverBytes};
+                        have = true;
+                    }
+                    if (have) {
+                        bi = {f.uniform.buffer, off, kDriverBytes};
+                        std::memcpy(last_drv_, drv, kDriverBytes);
+                        last_drv_offset_ = off;
+                        last_drv_valid_ = true;
+                    }
                 }
             } else if (b.reg < 18) {
                 if (const Uploaded& u = upload_cb(b.reg); u.size)
