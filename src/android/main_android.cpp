@@ -11,6 +11,7 @@
 #include <sys/system_properties.h>
 #include <unistd.h>
 
+#include "android/touch.h"
 #include "android/vk_display.h"
 #include "common/common.h"
 #include "common/crash.h"
@@ -21,6 +22,7 @@
 #include "gpu/nvn_encoder.h"
 #include "gpu/vulkan/renderer_vk.h"
 #include "loader/verify.h"
+#include "platform/platform.h"
 
 namespace {
 
@@ -39,9 +41,9 @@ void LogDevice() {
 }
 
 // Starts the game on the files in the current folder. False: it could not start (the log says why).
-bool StartGame(android::VkDisplay& display) {
-    core::Config cfg;
-    cfg.Load("mua3.ini");
+android::Touch g_touch;
+
+bool StartGame(android::VkDisplay& display, const core::Config& cfg) {
     if (!std::getenv("MUA3_SKIP_DATA_CHECK")) {
         const loader::DataCheck chk = loader::CheckGameData(cfg.game_dir, true);
         if (!chk.Ok()) {
@@ -76,6 +78,7 @@ int main(int, char**) {
     LogDevice();
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0"); // (fingers are the on-screen pad, not a mouse)
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         LOG_ERROR("Main", "SDL_Init failed: {}", SDL_GetError());
         return 1;
@@ -91,7 +94,13 @@ int main(int, char**) {
         LOG_ERROR("Main", "Vulkan: {}", error);
         return 1;
     }
-    const bool running = StartGame(display);
+    static core::Config cfg; // (the running game keeps a reference)
+    cfg.Load("mua3.ini");
+    const bool running = StartGame(display, cfg);
+    static platform::Input input;
+    input.Init(core::InputBackend::SDL, cfg.camera_speed, cfg.button_layout);
+    input.SetDeadzones(cfg.left_deadzone, cfg.right_deadzone);
+    platform::g_extra_player1_input = [](hle::hid::PadInput& pad) { return g_touch.Fill(pad); };
 
     bool quit = false, foreground = true;
     u64 frame = 0;
@@ -107,6 +116,7 @@ int main(int, char**) {
             case SDL_EVENT_WILL_ENTER_BACKGROUND: // the surface goes away with the screen (home, lock, folding)
                 foreground = false;
                 display.SetForeground(false);
+                g_touch.ReleaseAll();
                 LOG_INFO("Main", "to the background");
                 break;
             case SDL_EVENT_DID_ENTER_FOREGROUND:
@@ -117,10 +127,21 @@ int main(int, char**) {
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
                 LOG_INFO("Main", "window is now {}x{} pixels", e.window.data1, e.window.data2);
                 break;
+            case SDL_EVENT_FINGER_DOWN:
+            case SDL_EVENT_FINGER_MOTION:
+            case SDL_EVENT_FINGER_UP:
+            case SDL_EVENT_FINGER_CANCELED: {
+                int w = 1, h = 1;
+                SDL_GetWindowSizeInPixels(window, &w, &h);
+                g_touch.OnEvent(e, w, h);
+                break;
+            }
             default:
                 break;
             }
         }
+        if (running)
+            input.Update(foreground);
         // (the renderer shows the game's frames from its own thread; this one only handles events)
         SDL_Delay(foreground ? 8 : 50);
         (void)frame;

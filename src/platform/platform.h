@@ -187,6 +187,10 @@ private:
     bool KeyboardAndMouse(const bool* keys, u32 mouse, hle::hid::PadInput& p);
 };
 
+// Another source for player 1's pad, added to the keyboard's and the controllers' (Android: the on-screen controls).
+// Returns true while it is in use. Set once before the game runs; null = none.
+inline bool (*g_extra_player1_input)(hle::hid::PadInput& pad) = nullptr;
+
 // Host audio output. The HLE audio renderer pushes interleaved stereo s16 48 kHz samples.
 class AudioOut {
 public:

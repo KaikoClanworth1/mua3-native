@@ -53,6 +53,7 @@ add_library(main SHARED
     ${SRC}/loader/verify.cpp
     ${CORE_SOURCES}
     ${SRC}/core/cpu/direct/direct_stubs.S
+    ${SRC}/platform/input.cpp
     ${ANDROID_SOURCES})
 # src/android/compat first: its windows.h and friends stand in for the few small Win32 calls shared code makes.
 target_include_directories(main PRIVATE ${SRC}/android/compat ${SRC})
@@ -64,4 +65,5 @@ target_compile_options(main PRIVATE -fdeclspec)
 target_compile_options(main PRIVATE -march=armv8-a+crypto -fno-strict-aliasing -ffp-contract=off
                                     -Wno-unused-value -Wno-nonportable-include-path)
 target_link_libraries(main PRIVATE fmt::fmt SDL3::SDL3-shared vulkan log android)
-target_link_options(main PRIVATE -Wl,--no-undefined)
+# (--no-dependent-libraries: shared files name Windows libraries in #pragma comment(lib))
+target_link_options(main PRIVATE -Wl,--no-undefined -Wl,--no-dependent-libraries)
