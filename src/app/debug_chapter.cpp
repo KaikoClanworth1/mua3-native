@@ -28,7 +28,9 @@
 #include <fstream>
 #include <sstream>
 #include <vector>
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 namespace app::debug_chapter {
 namespace {
@@ -131,6 +133,10 @@ int PatchGuestCopies(const std::vector<u8>& file, int chapter, int section, int 
             LOG_WARN("Debug", "debug jump: {} of the {} remembered in-memory copies no longer hold chapter {} at {}:{}",
                      g_copies.size() - found.size(), g_copies.size(), old_ch, old_s, old_p);
     } else {
+#ifndef _WIN32
+        LOG_WARN("Debug", "debug jump: the search of the running game's memory is only built for Windows");
+        return -1;
+#else
         u8* const end = base + core::layout::kSpaceEnd;
         MEMORY_BASIC_INFORMATION mbi;
         for (u8* p = base; p < end && found.size() <= kMaxCopies && VirtualQuery(p, &mbi, sizeof(mbi)) == sizeof(mbi);) {
@@ -158,6 +164,7 @@ int PatchGuestCopies(const std::vector<u8>& file, int chapter, int section, int 
             return -1;
         }
         g_copies = found;
+#endif
     }
     const size_t d2 = kFields[1] - kFields[0], ds = kSection - kFields[0], dp = kPoint - kFields[0];
     for (u64 a : found) {

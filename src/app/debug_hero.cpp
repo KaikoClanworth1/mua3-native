@@ -22,7 +22,9 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include "app/debug_chapter.h"
 #include "core/hle/mods.h"
@@ -74,6 +76,10 @@ bool TableOk(core::Memory& mem, u64 a, const std::vector<u32>& th) {
 std::vector<u64> FindTables(core::Memory& mem, const std::vector<u32>& th, bool& refused) {
     refused = false;
     std::vector<u64> found;
+#ifndef _WIN32
+    (void)mem, (void)th; // (the search of the running game's memory is only built for Windows)
+    refused = true;
+#else
     u8* const base = mem.Base();
     u8* const end = base + core::layout::kSpaceEnd;
     MEMORY_BASIC_INFORMATION mbi;
@@ -104,6 +110,7 @@ std::vector<u64> FindTables(core::Memory& mem, const std::vector<u32>& th, bool&
             break;
         p = re;
     }
+#endif
     return found;
 }
 

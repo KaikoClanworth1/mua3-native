@@ -1635,9 +1635,10 @@ void QueuePresentTexture(State& s) {
     if (now - q.fps_t0 > std::chrono::seconds(5)) {
         const double secs = std::chrono::duration<double>(now - q.fps_t0).count();
         auto& g = gpu::G();
-        float p50 = 0, p99 = 0, worst = 0;
+        float p50 = 0, p99 = 0, worst = 0, late = 0; // late: the share of frames that took over 20 ms
         if (!q.frame_ms.empty()) {
             std::sort(q.frame_ms.begin(), q.frame_ms.end());
+            late = 100.f * float(q.frame_ms.end() - std::upper_bound(q.frame_ms.begin(), q.frame_ms.end(), 20.f)) / float(q.frame_ms.size());
             p50 = q.frame_ms[q.frame_ms.size() / 2];
             p99 = q.frame_ms[q.frame_ms.size() * 99 / 100];
             worst = q.frame_ms.back();
@@ -1656,9 +1657,9 @@ void QueuePresentTexture(State& s) {
             for (auto& [ns, w] : v)
                 g_through_calls[w].store(0);
         }
-        LOG_INFO("NVN", "Presenting: {:.1f} fps (native) gpu busy {:.0f}% (draw {:.0f}%) | frame ms p50 {:.2f} p99 {:.2f} max {:.2f} | reg {}/{} cached, {} list grows, {} new lists ({} large) | driver:{}",
+        LOG_INFO("NVN", "Presenting: {:.1f} fps (native) gpu busy {:.0f}% (draw {:.0f}%) | frame ms p50 {:.2f} p99 {:.2f} max {:.2f} late {:.1f}% | reg {}/{} cached, {} list grows, {} new lists ({} large) | driver:{}",
                  q.presents / secs, g.busy_ns.exchange(0) / (secs * 1e7), g.draw_ns.exchange(0) / (secs * 1e7),
-                 p50, p99, worst, g_reg_hits.exchange(0), g_reg_calls.exchange(0), g_list_grows.exchange(0), g_list_new.exchange(0), g_list_new_big.exchange(0), drv);
+                 p50, p99, worst, late, g_reg_hits.exchange(0), g_reg_calls.exchange(0), g_list_grows.exchange(0), g_list_new.exchange(0), g_list_new_big.exchange(0), drv);
         q.presents = 0;
         q.fps_t0 = now;
     }

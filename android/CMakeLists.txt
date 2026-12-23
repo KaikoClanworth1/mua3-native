@@ -55,6 +55,8 @@ add_library(main SHARED
     ${SRC}/core/cpu/direct/direct_stubs.S
     ${SRC}/platform/input.cpp
     ${SRC}/platform/audio.cpp
+    ${SRC}/app/debug_chapter.cpp
+    ${SRC}/app/debug_hero.cpp
     ${ANDROID_SOURCES})
 # src/android/compat first: its windows.h and friends stand in for the few small Win32 calls shared code makes.
 target_include_directories(main PRIVATE ${SRC}/android/compat ${SRC} ${EXT}/imgui)

@@ -12,8 +12,11 @@
 #include <sys/system_properties.h>
 #include <unistd.h>
 
+#include "android/commands.h"
 #include "android/touch.h"
 #include "android/vk_display.h"
+#include "app/debug_chapter.h"
+#include "app/debug_hero.h"
 #include "common/common.h"
 #include "common/crash.h"
 #include "core/config.h"
@@ -72,6 +75,8 @@ bool StartGame(android::VkDisplay& display, const core::Config& cfg) {
         LOG_WARN("Main", "the controls' font is missing ({}): no labels", SDL_GetError());
     }
     renderer.overlay_source = [](std::vector<gpu::VulkanRenderer::OverlayItem>& out, u32 w, u32 h) { g_touch.Draw(out, w, h); };
+    if (std::getenv("MUA3_COMMANDS")) // test aid: scripted input and frame shots (android/commands.h)
+        android::commands::Start([](const std::string& path) { renderer.RequestFrameShot(fs::path(path)); });
     gpu::G().SetRenderer(&renderer);
     gpu::InstallNvnEncoder(gpu::G());
     sys.Start();
@@ -107,6 +112,18 @@ int main(int, char**) {
     }
     static core::Config cfg; // (the running game keeps a reference)
     cfg.Load("mua3.ini");
+    // Test aids, as intent extras (the PC's arguments, docs/stage_sweep.md): MUA3_CHAPTER=<N>, MUA3_CHECKPOINT=<S>:<P>,
+    // MUA3_SAVE_TEMPLATE=<folder>, with MUA3_DEBUG_STAGE=1. The game then plays from debug_save, never the player's save.
+    if (const char* chapter = std::getenv("MUA3_CHAPTER")) {
+        int section = 0, point = 0;
+        if (const char* cp = std::getenv("MUA3_CHECKPOINT"); cp && !app::debug_chapter::ParseCheckpoint(cp, section, point))
+            LOG_WARN("Debug", "MUA3_CHECKPOINT={}: takes <section>:<point>", cp);
+        const char* tpl = std::getenv("MUA3_SAVE_TEMPLATE");
+        if (app::debug_chapter::Prepare(cfg, std::atoi(chapter), section, point, tpl ? fs::path(tpl) : fs::path()))
+            app::debug_hero::StartAuto();
+    }
+    if (std::getenv("MUA3_MUTE")) // (tests at night)
+        cfg.mute = true;
     platform::Audio().Init(core::AudioBackend::SDL, cfg.mute ? 0 : cfg.volume);
     hle::SetAudioOutput([](const s16* pcm, size_t frames) { platform::Audio().Push(pcm, frames); },
                         [] { return platform::Audio().Queued(); });
@@ -114,7 +131,10 @@ int main(int, char**) {
     static platform::Input input;
     input.Init(core::InputBackend::SDL, cfg.camera_speed, cfg.button_layout);
     input.SetDeadzones(cfg.left_deadzone, cfg.right_deadzone);
-    platform::g_extra_player1_input = [](hle::hid::PadInput& pad) { return g_touch.Fill(pad); };
+    platform::g_extra_player1_input = [](hle::hid::PadInput& pad) {
+        const bool script = android::commands::Fill(pad);
+        return g_touch.Fill(pad) || script;
+    };
 
     // SDL does not queue the app's life cycle events: they only reach an event watcher, called on this thread from
     // inside the event pump (which then blocks while the app is off the screen).
