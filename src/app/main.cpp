@@ -514,6 +514,8 @@ void PollCommandFile(platform::Input* input) {
                 // (a path without spaces: the third word is the count)
                 LOG_INFO("Main", "frame sequence: {} frames to {}_NNN.bmp", hold, arg);
                 g_vk_renderer->RequestFrameSequence(fs::u8path(arg), hold);
+            } else if (cmd == "tracepasses" && g_vk_renderer) { // tracepasses <N>: every pass of the next N frames
+                g_vk_renderer->trace_passes_ = std::max(std::atoi(arg.c_str()), 1);
             } else if (cmd == "gputimes" && g_vk_renderer) { // GPU time by pass and kernel into the log, on / off
                 g_vk_renderer->gpu_times_ = !g_vk_renderer->gpu_times_;
             } else if (cmd == "dumprt" && g_vk_renderer) {

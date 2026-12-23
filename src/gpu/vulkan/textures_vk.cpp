@@ -271,8 +271,13 @@ VulkanRenderer::Texture* VulkanRenderer::GetTexture(const u32* tic, const shader
         slot = std::make_unique<Texture>();
         DecodeTexture(*slot, tic, use);
     } else {
+        bool written = false;
         for (auto& [cpu, n] : slot->ranges)
-            slot->dirty |= G().Mem().ConsumeDirty(cpu, n, 0);
+            written |= G().Mem().ConsumeDirty(cpu, n, 0);
+        // (the write flag is per page and is now used up: everything else cached from those pages is told too, or a
+        // table or texture sharing a page with this one would keep its old contents)
+        if (written)
+            MarkTexturesDirty(slot->gpu_va & ~0xFFFull, common::AlignUp(slot->gpu_va + slot->bytes, 0x1000) - (slot->gpu_va & ~0xFFFull));
         if (slot->dirty)
             DecodeTexture(*slot, tic, use);
     }
@@ -290,14 +295,19 @@ VulkanRenderer::TexelBuffer* VulkanRenderer::GetTexelBuffer(const u32* words) {
         slot = std::make_unique<TexelBuffer>(), slot->dirty = true;
     TexelBuffer& t = *slot;
     t.last_use = frame_counter_;
+    bool written = false;
     for (auto& [cpu, n] : t.ranges)
-        t.dirty |= G().Mem().ConsumeDirty(cpu, n, 0);
+        written |= G().Mem().ConsumeDirty(cpu, n, 0);
+    if (written) // (see GetTexture: the others on these pages)
+        MarkTexturesDirty(t.gpu_va & ~0xFFFull, common::AlignUp(t.gpu_va + t.bytes, 0x1000) - (t.gpu_va & ~0xFFFull));
     static const bool by_content = [] {
         const char* e = std::getenv("MUA3_TB_BY_CONTENT"); // (=0: write tracking only)
         return !e || std::atoi(e) != 0;
     }();
-    if (!t.dirty && by_content && t.ok && !t.shadow.empty() && t.compared_frame != frame_counter_) {
-        t.compared_frame = frame_counter_;
+    // (once per submit, not per frame: the game fills a table, draws with it, fills it again and draws again within
+    // one frame, e.g. the light an explosion adds)
+    if (!t.dirty && by_content && t.ok && !t.shadow.empty() && t.compared_frame != G().MemEpoch()) {
+        t.compared_frame = G().MemEpoch();
         static thread_local std::vector<u8> now;
         now.resize(t.shadow.size());
         const size_t got = G().ReadGpuPartial(t.gpu_va, now.data(), now.size());
@@ -389,7 +399,7 @@ VulkanRenderer::TexelBuffer* VulkanRenderer::GetTexelBuffer(const u32* words) {
         t.shadow.resize(bytes);
         const size_t got = G().ReadGpuPartial(t.gpu_va, t.shadow.data(), bytes);
         std::memset(t.shadow.data() + got, 0, bytes - got);
-        t.compared_frame = frame_counter_;
+        t.compared_frame = G().MemEpoch();
     }
     if (!in_place) {
         VkBufferViewCreateInfo bvi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};

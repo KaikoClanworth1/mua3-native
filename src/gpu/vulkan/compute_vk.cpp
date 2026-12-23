@@ -13,6 +13,8 @@ using namespace vk;
 
 // ================================================================ resident buffers
 bool VulkanRenderer::MakeGpuBuf(GpuBuf& b, u32 capacity) {
+    static u64 next_uid = 1;
+    b.uid = next_uid++;
     b.capacity = capacity;
     // also a vertex / index / indirect buffer: draws read compute results (skinning, particles) straight from here
     b.buf = MakeBuffer(capacity, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
@@ -67,6 +69,7 @@ void VulkanRenderer::Reupload(GpuBuf& b, bool all, u32 from) {
     }
     // Copy-backs issued before this upload must not write their (older) GPU data over these pages.
     b.serial++;
+    compute_epoch_++;
     for (auto [off, n] : runs) {
         if (off >= b.size)
             continue;
@@ -312,7 +315,11 @@ void VulkanRenderer::QueueReadback(GpuBuf& b) {
     if (lo >= hi)
         lo = 0, hi = b.size;
     b.dirty_lo = ~0u, b.dirty_hi = 0;
+    // Debug: MUA3_VK_VERIFY_COPYBACK=1 copies the whole buffer and reports changes outside those bytes.
+    static const bool verify = std::getenv("MUA3_VK_VERIFY_COPYBACK") != nullptr;
     Readback rb{&b, {}, b.size, b.serial, lo, hi, batch_};
+    if (verify)
+        lo = 0, hi = b.size;
     for (size_t k = 0; k < staging_pool_.size(); k++)
         if (staging_pool_[k].size >= b.size) {
             rb.staging = staging_pool_[k];
@@ -380,6 +387,27 @@ void VulkanRenderer::ApplyReadback(GpuBuf& b, const u8* now, u32 size, u32 seria
         }
         if (run != ~0u) // (runs end at page boundaries)
             flush(off);
+    }
+    static const bool verify = std::getenv("MUA3_VK_VERIFY_COPYBACK") != nullptr;
+    if (verify) { // (the whole buffer was copied: nothing outside the kernels' windows should have changed)
+        static u64 outside = 0, checked = 0;
+        const u32 all = std::min<u32>(b.size, u32(b.snapshot.size()));
+        for (u32 page = 0; page * 0x1000u < all; page++) {
+            const u32 pbeg = page * 0x1000u, pend = std::min(all, pbeg + 0x1000u);
+            if ((pbeg >= from && pend <= size) || (page < b.page_serial.size() && b.page_serial[page] > serial))
+                continue;
+            checked++;
+            if (std::memcmp(now + pbeg, old + pbeg, pend - pbeg) != 0) {
+                if (++outside <= 20 || (outside & (outside - 1)) == 0)
+                    LOG_ERROR("Vulkan", "copy-back check: buffer {:#x}+{:#x} changed at {:#x}, outside the copied bytes {:#x}..{:#x} ({} so far)", b.addr,
+                              b.size, pbeg, from, to, outside);
+                g.WriteGpu(b.addr + pbeg, now + pbeg, pend - pbeg);
+                std::memcpy(old + pbeg, now + pbeg, pend - pbeg);
+                lo = std::min(lo, pbeg), hi = std::max(hi, pend);
+            }
+        }
+        if (checked && (frame_counter_ % 600) == 0 && Once(fmt::format("cbv{}", frame_counter_)))
+            LOG_INFO("Vulkan", "copy-back check: {} pages outside the copied bytes compared so far, {} changed", checked, outside);
     }
     if (lo < hi) {
         MarkTexturesDirty(b.addr + lo, hi - lo);
@@ -639,6 +667,8 @@ void VulkanRenderer::Dispatch(const ComputeLaunch& l) {
         w->gpu_written = true;
         w->gpu_dirty = true;
         gpu_dirty_any_ = true;
+        w->gpu_writes++;
+        compute_epoch_++;
         const u32 at = u32(std::min<u64>(win_at[i] > w->addr ? win_at[i] - w->addr : 0, w->size));
         w->dirty_lo = std::min(w->dirty_lo, at);
         w->dirty_hi = std::max(w->dirty_hi, u32(std::min<u64>(u64(at) + win_bytes[i], w->size)));
@@ -646,7 +676,55 @@ void VulkanRenderer::Dispatch(const ComputeLaunch& l) {
 }
 
 // ================================================================ indirect quads
-bool VulkanRenderer::PrepareQuadIndirect(GpuBuf& args, u32 off) {
+bool VulkanRenderer::PrepareQuadIndirect(GpuBuf& args, u32 off, u32& slot_offset) {
+    if (quad_failed_)
+        return false;
+    QuadSlot& q = quad_slots_[args.addr + off];
+    if (q.last_frame == 0) { // new: a slot of its own (the last one is shared by whatever does not fit)
+        if (!quad_free_.empty())
+            q.slot = quad_free_.back(), quad_free_.pop_back();
+        else
+            q.slot = std::min(quad_next_++, kQuadSlots - 1);
+    }
+    q.last_frame = frame_counter_ + 1;
+    slot_offset = q.slot * kQuadSlotBytes;
+    if (q.buf_uid == args.uid && q.stamp == args.Stamp() && q.slot != kQuadSlots - 1)
+        return true; // (converted since the buffer last changed)
+    if (!RunQuadHelper(args, off, q.slot))
+        return false;
+    q.buf_uid = args.uid, q.stamp = args.Stamp();
+    quad_late_++;
+    return true;
+}
+
+// Before a pass begins: the argument blocks drawn from lately whose buffers changed are converted now, outside it.
+void VulkanRenderer::ConvertStaleQuads() {
+    if (quads_checked_epoch_ == compute_epoch_ || quad_slots_.empty() || quad_failed_ || !quad_args_cs_)
+        return;
+    quads_checked_epoch_ = compute_epoch_;
+    for (auto it = quad_slots_.begin(); it != quad_slots_.end();) {
+        QuadSlot& q = it->second;
+        if (q.last_frame + 120 < frame_counter_) { // not drawn from for a while: its slot is free again
+            if (q.slot != kQuadSlots - 1)
+                quad_free_.push_back(q.slot);
+            it = quad_slots_.erase(it);
+            continue;
+        }
+        const u64 addr = it->first;
+        ++it;
+        if (q.last_frame + 2 < frame_counter_ || q.slot == kQuadSlots - 1)
+            continue;
+        GpuBuf* b = ResidentBuffer(addr, 16);
+        if (!b || (q.buf_uid == b->uid && q.stamp == b->Stamp()))
+            continue;
+        if (RunQuadHelper(*b, u32(addr - b->addr), q.slot)) {
+            q.buf_uid = b->uid, q.stamp = b->Stamp();
+            quad_early_++;
+        }
+    }
+}
+
+bool VulkanRenderer::RunQuadHelper(GpuBuf& args, u32 off, u32 slot) {
     if (quad_failed_)
         return false;
     constexpr u32 kQuads = 1u << 17;
@@ -661,11 +739,11 @@ bool VulkanRenderer::PrepareQuadIndirect(GpuBuf& args, u32 off) {
             "    uint instances = a.Load(params.x + 4u);\n"
             "    uint first = a.Load(params.x + 8u);\n"
             "    uint base = a.Load(params.x + 12u);\n"
-            "    o.Store(0u, count / 4u * 6u);\n"
-            "    o.Store(4u, instances);\n"
-            "    o.Store(8u, 0u);\n"
-            "    o.Store(12u, first);\n"
-            "    o.Store(16u, base);\n}\n";
+            "    o.Store(params.y, count / 4u * 6u);\n"
+            "    o.Store(params.y + 4u, instances);\n"
+            "    o.Store(params.y + 8u, 0u);\n"
+            "    o.Store(params.y + 12u, first);\n"
+            "    o.Store(params.y + 16u, base);\n}\n";
         quad_args_cs_ = std::make_unique<Shader>();
         quad_args_cs_->stage = shader::Stage::Compute;
         quad_args_cs_->hash = 0x51554144; // ("QUAD", for the log and dumps)
@@ -678,7 +756,7 @@ bool VulkanRenderer::PrepareQuadIndirect(GpuBuf& args, u32 off) {
             LOG_WARN("Vulkan", "indirect quad draws (particles) are read back instead: their helper kernel did not build");
             return false;
         }
-        quad_args_buf_ = MakeBuffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, false);
+        quad_args_buf_ = MakeBuffer(kQuadSlots * kQuadSlotBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, false);
         quad_index_buf_ = MakeBuffer(u64(kQuads) * 6 * 4, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
         VkBuffer sb;
         u64 so;
@@ -700,7 +778,7 @@ bool VulkanRenderer::PrepareQuadIndirect(GpuBuf& args, u32 off) {
     u64 uo;
     if (!Alloc(f.uniform, 16, align, uo))
         return false;
-    const u32 params[4] = {off, 0, 0, 0};
+    const u32 params[4] = {off, slot * kQuadSlotBytes, 0, 0};
     std::memcpy(f.uniform.map + uo, params, 16);
     VkDescriptorBufferInfo infos[3] = {{f.uniform.buffer, uo, 16}, {args.buf.buffer, 0, VK_WHOLE_SIZE}, {quad_args_buf_.buffer, 0, VK_WHOLE_SIZE}};
     std::vector<VkWriteDescriptorSet> writes;

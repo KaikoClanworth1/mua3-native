@@ -56,6 +56,36 @@ namespace {
 constexpr u32 kDefaultAttribBinding = 16; // attributes without a stream read {0, 0, 0, 1} from here
 
 // The draw may write its depth target: depth writes, or stencil writes (a stencil test with a write mask).
+// The key of a block of bytes within one run (constants, state blocks): four lanes at once, some four times the
+// speed of Hash64, whose values name shaders on disk and stay as they are.
+u64 ContentHash(const void* data, size_t size) {
+    const u8* p = static_cast<const u8*>(data);
+    u64 h[4] = {0x9E3779B97F4A7C15ull ^ size, 0xC2B2AE3D27D4EB4Full, 0x165667B19E3779F9ull, 0x27D4EB2F165667C5ull};
+    size_t i = 0;
+    for (; i + 32 <= size; i += 32) {
+        u64 w[4];
+        std::memcpy(w, p + i, 32);
+        for (int k = 0; k < 4; k++) {
+            h[k] = (h[k] ^ w[k]) * 0x9FB21C651E98DF25ull;
+            h[k] ^= h[k] >> 32;
+        }
+    }
+    for (; i + 8 <= size; i += 8) {
+        u64 w;
+        std::memcpy(&w, p + i, 8);
+        h[0] = (h[0] ^ w) * 0x9FB21C651E98DF25ull;
+        h[0] ^= h[0] >> 29;
+    }
+    u64 tail = 0;
+    if (i < size)
+        std::memcpy(&tail, p + i, size - i);
+    u64 r = (h[0] ^ tail) * 0x9FB21C651E98DF25ull;
+    r = (r ^ (r >> 31) ^ h[1]) * 0xBF58476D1CE4E5B9ull;
+    r = (r ^ (r >> 29) ^ h[2]) * 0x94D049BB133111EBull;
+    r = (r ^ (r >> 31) ^ h[3]) * 0x9E3779B97F4A7C15ull;
+    return r ^ (r >> 32);
+}
+
 bool WritesDepthStencil(const DrawState& m) { return (m.depth_test && m.depth_write) || (m.stencil_test && m.stencil_write_mask); }
 
 } // namespace
@@ -577,6 +607,7 @@ void VulkanRenderer::BeginCommands(Frame& f) {
     f.draw = f.cmds[f.cmds_used++];
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    dyn_.valid = false; // (a new command buffer starts with nothing set)
     vkBeginCommandBuffer(f.upload, &bi);
     vkBeginCommandBuffer(f.draw, &bi);
 }
@@ -701,6 +732,9 @@ void VulkanRenderer::LogGpuTimes() {
         LOG_INFO("Vulkan", "  passes ended per frame by: {}", text);
         pass_ends_.clear();
     }
+    LOG_INFO("Vulkan", "  particle draw arguments converted per frame: {:.1f} before a pass, {:.1f} inside one (ending it)", double(quad_early_) / double(gpu_cost_frames_),
+             double(quad_late_) / double(gpu_cost_frames_));
+    quad_early_ = quad_late_ = 0;
     LOG_INFO("Vulkan", "  clears per frame: {:.1f} as a pass's load operation, {:.1f} carried out on their own", double(clears_as_load_) / double(gpu_cost_frames_),
              double(clears_flushed_) / double(gpu_cost_frames_));
     clears_as_load_ = clears_flushed_ = 0;
@@ -714,6 +748,14 @@ void VulkanRenderer::EndPass(const char* why) {
         return;
     if (gpu_times_)
         pass_ends_[why ? why : "other"]++;
+    if (trace_passes_ > 0) {
+        const Surface* first = pass_depth_;
+        for (u32 i = pass_count_; i-- > 0;)
+            if (pass_color_[i])
+                first = pass_color_[i];
+        LOG_INFO("Vulkan", "pass {:3}: {:#x} {}x{} format {:#x}{}, {} draws, ended by: {}", pass_trace_index_++, first ? first->gpu_va : 0, first ? first->width : 0,
+                 first ? first->height : 0, first ? first->format : 0, pass_depth_ ? " + depth" : "", drawn_ - pass_first_draw_, why ? why : "other");
+    }
     vkCmdEndRendering(Cur().draw);
     for (u32 i = 0; i < pass_count_; i++)
         if (pass_color_[i] && pass_color_[i]->read_after_draw)
@@ -998,6 +1040,9 @@ VkImageView VulkanRenderer::SurfaceView(Surface& s, u32 w, u32 h, bool& in_place
         if (!target) {
             if (s.img.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                 s.read_after_draw = true;
+                if (trace_passes_ > 0 && in_pass_)
+                    LOG_INFO("Vulkan", "  (sampled: {:#x} {}x{} format {:#x}{}, in layout {})", s.gpu_va, s.width, s.height, s.format, s.depth ? " depth" : "",
+                             int(s.img.layout));
                 EndPass("sampled target changes layout");
                 Transition(cmd, s.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             }
@@ -1823,7 +1868,7 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
             src = tmp.data();
         }
         // The same bytes as an earlier upload of this frame: that copy serves (most draws share their constants).
-        const u64 key = Hash64(src, avail) ^ (u64(size) * 0x9E3779B97F4A7C15ull);
+        const u64 key = ContentHash(src, avail) ^ (u64(size) * 0x9E3779B97F4A7C15ull);
         if (auto it = cb_cache_.find(key); it != cb_cache_.end() && it->second.second == size) {
             u.offset = it->second.first, u.size = size;
             if (by_address)
@@ -1855,7 +1900,7 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
         switch (b.kind) {
         case dxbc::SpirvBinding::UniformBuffer:
             if (b.reg == kDriverCb) {
-                const u64 key = Hash64(drv, kDriverBytes) ^ 0x44525621ull;
+                const u64 key = ContentHash(drv, kDriverBytes) ^ 0x44525621ull;
                 u64 off;
                 if (auto it = cb_cache_.find(key); it != cb_cache_.end() && it->second.second == kDriverBytes) {
                     bi = {f.uniform.buffer, it->second.first, kDriverBytes};
@@ -1950,7 +1995,7 @@ VulkanRenderer::Pipeline* VulkanRenderer::GetPipeline(Shader* vs, Shader* ps, co
             key.blend[i] = {0, m.color_mask[k]};
     }
     key.formats[8] = depth_format;
-    const u64 h = Hash64(&key, sizeof(key));
+    const u64 h = ContentHash(&key, sizeof(key));
     auto [it, fresh] = pipelines_.try_emplace(h);
     Pipeline& p = it->second;
     if (!fresh) {
@@ -2176,7 +2221,7 @@ void VulkanRenderer::Draw() {
     if (dr.indirect_args) {
         if ((!convert || dr.topology == 7) && !dr.indexed)
             indirect = ResidentBuffer(dr.indirect_args, 16);
-        if (indirect && dr.topology == 7 && !PrepareQuadIndirect(*indirect, u32(dr.indirect_args - indirect->addr)))
+        if (indirect && dr.topology == 7 && !PrepareQuadIndirect(*indirect, u32(dr.indirect_args - indirect->addr), quad_offset_))
             indirect = nullptr;
         if (indirect) {
             dr.first = 0;
@@ -2460,7 +2505,11 @@ void VulkanRenderer::Draw() {
     if (depth)
         area_w = std::min(area_w, depth->img.width), area_h = std::min(area_h, depth->img.height);
     if (!same) {
+        if (trace_passes_ > 0 && in_pass_)
+            LOG_INFO("Vulkan", "  (next: {} colour targets, depth {:#x}{}; was {} and {:#x}{})", color_count, depth ? depth->gpu_va : 0, depth_ro ? " read-only" : "",
+                     pass_count_, pass_depth_ ? pass_depth_->gpu_va : 0, pass_depth_ro_ ? " read-only" : "");
         EndPass("other targets bound");
+        ConvertStaleQuads();
         // (a pending clear is the pass's load operation only where the pass covers the whole target and may write it)
         for (u32 i = 0; i < color_count; i++)
             if (color[i] && color[i]->clear_color && (color[i]->img.width != area_w || color[i]->img.height != area_h))
@@ -2527,54 +2576,99 @@ void VulkanRenderer::Draw() {
         pass_depth_ = depth;
         pass_depth_ro_ = depth_ro;
         pass_serial_++;
+        pass_first_draw_ = drawn_;
     }
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->pipeline);
+    // What the command buffer already has set is not set again (a draw differs from the one before it in little:
+    // some twenty calls into the driver saved for most draws).
+    DynState& d = dyn_;
+    const bool all = !d.valid;
+    if (all)
+        d = DynState{}; // (nothing is bound in a new command buffer: what this draw does not bind stays null)
+    d.valid = true;
+    auto differs = [&](auto& kept, const auto& now) {
+        if (!all && std::memcmp(&kept, &now, sizeof(now)) == 0)
+            return false;
+        std::memcpy(&kept, &now, sizeof(now));
+        return true;
+    };
+    if (differs(d.pipeline, pipe->pipeline))
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->pipeline);
     const float vx = (m.vp_translate[0] - sx) * fs, vy = (m.vp_translate[1] - sy) * fs, vw = 2 * sx * fs, vh = 2 * sy * fs;
     const VkViewport viewport{vx, vy + vh, vw, -vh, 0.0f, 1.0f}; // (negative height: Direct3D's clip space)
-    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    if (differs(d.viewport, viewport))
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
     VkRect2D scissor{{0, 0}, {area_w, area_h}};
     if (m.scissor_enable) {
         const u32 l = std::min(m.scissor[0] * rscale / 3, area_w), t = std::min(m.scissor[1] * rscale / 3, area_h);
         const u32 r = std::min(std::max((m.scissor[2] * rscale + 2) / 3, l), area_w), b = std::min(std::max((m.scissor[3] * rscale + 2) / 3, t), area_h);
         scissor = {{s32(l), s32(t)}, {r - l, b - t}};
     }
-    vkCmdSetScissor(cmd, 0, 1, &scissor);
-    vkCmdSetBlendConstants(cmd, m.blend_color);
-    vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, m.stencil_read_mask & 0xFF);
-    vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, depth_ro ? 0 : m.stencil_write_mask & 0xFF);
-    vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, m.stencil_ref & 0xFF);
-    vkCmdSetDepthBiasEnable(cmd, m.polygon_offset);
-    vkCmdSetDepthBias(cmd, float(std::lround(m.depth_bias)), display_.Features().depthBiasClamp ? m.depth_bias_clamp : 0.0f,
-                      m.slope_scale_depth_bias);
-    vkCmdSetCullMode(cmd, !m.cull_enable ? VK_CULL_MODE_NONE : m.cull_face == 0x404 ? VK_CULL_MODE_FRONT_BIT
-                                           : m.cull_face == 0x405 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
+    if (differs(d.scissor, scissor))
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+    if (differs(d.blend, m.blend_color))
+        vkCmdSetBlendConstants(cmd, m.blend_color);
+    const u32 stencil_masks[3] = {m.stencil_read_mask & 0xFFu, depth_ro ? 0u : m.stencil_write_mask & 0xFFu, m.stencil_ref & 0xFFu};
+    if (differs(d.stencil_masks, stencil_masks)) {
+        vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stencil_masks[0]);
+        vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stencil_masks[1]);
+        vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stencil_masks[2]);
+    }
+    const u32 bias_on = m.polygon_offset ? 1u : 0u;
+    if (differs(d.bias_on, bias_on))
+        vkCmdSetDepthBiasEnable(cmd, m.polygon_offset);
+    const float bias[3] = {float(std::lround(m.depth_bias)), display_.Features().depthBiasClamp ? m.depth_bias_clamp : 0.0f, m.slope_scale_depth_bias};
+    if (differs(d.bias, bias))
+        vkCmdSetDepthBias(cmd, bias[0], bias[1], bias[2]);
     bool ccw = m.front_ccw;
     if (flip < 0)
         ccw = !ccw;
-    vkCmdSetFrontFace(cmd, ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
-    vkCmdSetDepthTestEnable(cmd, depth && m.depth_test);
-    vkCmdSetDepthWriteEnable(cmd, depth && m.depth_test && m.depth_write && !depth_ro);
-    vkCmdSetDepthCompareOp(cmd, CompareOp(m.depth_func));
+    const u32 raster[2] = {u32(!m.cull_enable ? VK_CULL_MODE_NONE : m.cull_face == 0x404 ? VK_CULL_MODE_FRONT_BIT
+                                              : m.cull_face == 0x405 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE),
+                           u32(ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE)};
+    if (differs(d.raster, raster)) {
+        vkCmdSetCullMode(cmd, VkCullModeFlags(raster[0]));
+        vkCmdSetFrontFace(cmd, VkFrontFace(raster[1]));
+    }
     const bool stencil = depth && m.stencil_test && (depth->img.aspect & VK_IMAGE_ASPECT_STENCIL_BIT);
-    vkCmdSetStencilTestEnable(cmd, stencil);
-    vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_FRONT_BIT, StencilOp(m.stencil_front.op_fail), StencilOp(m.stencil_front.op_zpass),
-                      StencilOp(m.stencil_front.op_zfail), CompareOp(m.stencil_front.func));
-    vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_BACK_BIT, StencilOp(m.stencil_back.op_fail), StencilOp(m.stencil_back.op_zpass),
-                      StencilOp(m.stencil_back.op_zfail), CompareOp(m.stencil_back.func));
+    const u32 depth_state[4] = {depth && m.depth_test ? 1u : 0u, depth && m.depth_test && m.depth_write && !depth_ro ? 1u : 0u, u32(CompareOp(m.depth_func)),
+                                stencil ? 1u : 0u};
+    if (differs(d.depth_state, depth_state)) {
+        vkCmdSetDepthTestEnable(cmd, depth_state[0]);
+        vkCmdSetDepthWriteEnable(cmd, depth_state[1]);
+        vkCmdSetDepthCompareOp(cmd, VkCompareOp(depth_state[2]));
+        vkCmdSetStencilTestEnable(cmd, depth_state[3]);
+    }
+    const u32 stencil_ops[8] = {u32(StencilOp(m.stencil_front.op_fail)), u32(StencilOp(m.stencil_front.op_zpass)), u32(StencilOp(m.stencil_front.op_zfail)),
+                                u32(CompareOp(m.stencil_front.func)),    u32(StencilOp(m.stencil_back.op_fail)),   u32(StencilOp(m.stencil_back.op_zpass)),
+                                u32(StencilOp(m.stencil_back.op_zfail)), u32(CompareOp(m.stencil_back.func))};
+    if (differs(d.stencil_ops, stencil_ops)) {
+        vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_FRONT_BIT, VkStencilOp(stencil_ops[0]), VkStencilOp(stencil_ops[1]), VkStencilOp(stencil_ops[2]),
+                          VkCompareOp(stencil_ops[3]));
+        vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_BACK_BIT, VkStencilOp(stencil_ops[4]), VkStencilOp(stencil_ops[5]), VkStencilOp(stencil_ops[6]),
+                          VkCompareOp(stencil_ops[7]));
+    }
+    // (a set is bound again when the pipeline's layout changed: sets of another layout do not carry over)
+    const bool layout_changed = differs(d.layout, pipe->layout);
     for (u32 i = 0; i < 2; i++)
-        if (sets[i])
+        if (sets[i] && (differs(d.sets[i], sets[i]) || layout_changed))
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->layout, i, 1, &sets[i], 0, nullptr);
     for (u32 b = 0; b < 16; b++)
-        if (vused[b])
-            vkCmdBindVertexBuffers(cmd, b, 1, &vbuf[b], &voff[b]);
+        if (vused[b]) {
+            const bool nb = differs(d.vbuf[b], vbuf[b]), no = differs(d.voff[b], voff[b]);
+            if (nb || no)
+                vkCmdBindVertexBuffers(cmd, b, 1, &vbuf[b], &voff[b]);
+        }
     if (need_default) {
         const VkDeviceSize zero = 0;
-        vkCmdBindVertexBuffers(cmd, kDefaultAttribBinding, 1, &default_attrib_.buffer, &zero);
+        const bool nb = differs(d.vbuf[16], default_attrib_.buffer), no = differs(d.voff[16], zero);
+        if (nb || no)
+            vkCmdBindVertexBuffers(cmd, kDefaultAttribBinding, 1, &default_attrib_.buffer, &zero);
     }
+    d.index_buffer = VK_NULL_HANDLE; // (index buffers are bound as before)
     if (indirect_quads) {
         vkCmdBindIndexBuffer(cmd, quad_index_buf_.buffer, 0, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexedIndirect(cmd, quad_args_buf_.buffer, 0, 1, 0);
+        vkCmdDrawIndexedIndirect(cmd, quad_args_buf_.buffer, quad_offset_, 1, 0);
     } else if (indirect) {
         vkCmdDrawIndirect(cmd, indirect->buf.buffer, dr.indirect_args - indirect->addr, 1, 0);
     } else if (use_indices) {
@@ -2715,6 +2809,11 @@ void VulkanRenderer::Present(const PresentInfo& p) {
     const ProfScope prof(prof_.present);
     EvictCullLists();
     frame_counter_++;
+    if (trace_passes_ > 0) {
+        LOG_INFO("Vulkan", "---- passes: frame {} ended after {} passes", frame_counter_, pass_trace_index_);
+        trace_passes_--;
+    }
+    pass_trace_index_ = 0;
     build_wait_ns_ = 30'000'000; // per frame: how long draws and dispatches may wait for pipelines being built
     G().Mem().FrameTick();
     common::g_last_present_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
