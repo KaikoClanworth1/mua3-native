@@ -176,6 +176,10 @@ void VulkanRenderer::StartBuilders() {
         const u32 bits = display_.QueueFamily() < qn ? qs[display_.QueueFamily()].timestampValidBits : 0;
         gpu_time_mask_ = bits >= 64 ? ~0ull : (1ull << bits) - 1;
         gpu_times_ = std::getenv("MUA3_VK_GPU_TIMES") != nullptr;
+        depth_general_ = std::getenv("MUA3_VK_DEPTH_GENERAL") != nullptr;
+        if (depth_general_)
+            LOG_INFO("Vulkan", "depth targets sampled while bound stay in the general layout (MUA3_VK_DEPTH_GENERAL)");
+        gpu_pieces_ = gpu_times_ && std::atoi(std::getenv("MUA3_VK_GPU_TIMES")) >= 2;
         if (gpu_times_)
             LOG_INFO("Vulkan", "GPU times: {}", gpu_time_mask_ ? "on (timestamps at every pass and kernel)" : "this GPU's queue has no timestamps");
     }
@@ -676,8 +680,9 @@ void VulkanRenderer::GpuMark(u64 key, const char* kind, const Surface* target, V
     if (!gpu_costs_.count(key)) {
         GpuCost& c = gpu_costs_[key];
         if (target)
-            c.name = fmt::format("{} {:#x} {}x{}{} format {:#x}", kind, target->gpu_va, target->width, target->height,
-                                 target->scale3 != 3 ? fmt::format(" (drawn at {}x{})", target->img.width, target->img.height) : "", target->format);
+            c.name = fmt::format("{} {:#x} {}x{}{} format {:#x}{}", kind, target->gpu_va, target->width, target->height,
+                                 target->scale3 != 3 ? fmt::format(" (drawn at {}x{})", target->img.width, target->img.height) : "", target->format,
+                                 gpu_mark_suffix_);
         else
             c.name = kind ? kind : "?";
     }
@@ -721,9 +726,14 @@ void VulkanRenderer::LogGpuTimes() {
     std::sort(list.begin(), list.end(), [](auto* a, auto* b) { return a->ticks > b->ticks; });
     LOG_INFO("Vulkan", "GPU time per frame: {:.2f} ms in {:.1f} passes and kernels (over {} frames); the largest:", double(total) * ms,
              double(spans) / double(gpu_cost_frames_), gpu_cost_frames_);
-    for (size_t i = 0; i < list.size() && i < 24; i++)
-        LOG_INFO("Vulkan", "  {:6.2f} ms  {:5.1f} spans {:6.1f} draws  {}", double(list[i]->ticks) * ms, double(list[i]->spans) / double(gpu_cost_frames_),
-                 double(list[i]->draws) / double(gpu_cost_frames_), list[i]->name);
+    for (size_t i = 0; i < list.size() && i < (gpu_pieces_ ? 40u : 24u); i++)
+        LOG_INFO("Vulkan", "  {:6.2f} ms  {:5.1f} spans {:6.1f} draws  {}{}", double(list[i]->ticks) * ms, double(list[i]->spans) / double(gpu_cost_frames_),
+                 double(list[i]->draws) / double(gpu_cost_frames_), list[i]->name,
+                 gpu_pieces_ && list[i]->draws
+                     ? fmt::format(" [of its draws: {:.1f} test depth, {:.1f} write it, {:.1f} test stencil, {:.1f} sample the depth target]",
+                                   double(list[i]->use[0]) / double(gpu_cost_frames_), double(list[i]->use[1]) / double(gpu_cost_frames_),
+                                   double(list[i]->use[2]) / double(gpu_cost_frames_), double(list[i]->use[3]) / double(gpu_cost_frames_))
+                     : "");
     {
         std::vector<std::pair<u64, const char*>> ends;
         for (auto& [why, n] : pass_ends_)
@@ -741,8 +751,12 @@ void VulkanRenderer::LogGpuTimes() {
     LOG_INFO("Vulkan", "  clears per frame: {:.1f} as a pass's load operation, {:.1f} carried out on their own", double(clears_as_load_) / double(gpu_cost_frames_),
              double(clears_flushed_) / double(gpu_cost_frames_));
     clears_as_load_ = clears_flushed_ = 0;
+    if (depth_general_)
+        LOG_INFO("Vulkan", "  draws per frame that sampled their own depth target in the general layout (no new pass): {:.1f}",
+                 double(general_draws_) / double(gpu_cost_frames_));
+    general_draws_ = 0;
     for (auto& [k, c] : gpu_costs_)
-        c.ticks = c.spans = c.draws = 0;
+        c.ticks = c.spans = c.draws = 0, c.use[0] = c.use[1] = c.use[2] = c.use[3] = 0;
     gpu_cost_frames_ = 0;
 }
 
@@ -756,14 +770,16 @@ void VulkanRenderer::EndPass(const char* why) {
         for (u32 i = pass_count_; i-- > 0;)
             if (pass_color_[i])
                 first = pass_color_[i];
-        LOG_INFO("Vulkan", "pass {:3}: {:#x} {}x{} format {:#x}{}, {} draws, ended by: {}", pass_trace_index_++, first ? first->gpu_va : 0, first ? first->width : 0,
-                 first ? first->height : 0, first ? first->format : 0, pass_depth_ ? " + depth" : "", drawn_ - pass_first_draw_, why ? why : "other");
+        LOG_INFO("Vulkan", "pass {:3}: {:#x} {}x{} format {:#x}{}, {} draws ({} test depth, {} write it, {} test stencil, {} sample the depth target), ended by: {}",
+                 pass_trace_index_++, first ? first->gpu_va : 0, first ? first->width : 0, first ? first->height : 0, first ? first->format : 0,
+                 pass_depth_ ? (pass_depth_ro_ ? " + depth read-only" : " + depth") : "", drawn_ - pass_first_draw_, pass_use_[0], pass_use_[1], pass_use_[2],
+                 pass_use_[3], why ? why : "other");
     }
     vkCmdEndRendering(Cur().draw);
     for (u32 i = 0; i < pass_count_; i++)
         if (pass_color_[i] && pass_color_[i]->read_after_draw)
             Transition(Cur().draw, pass_color_[i]->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    if (pass_depth_ && pass_depth_->read_after_draw)
+    if (pass_depth_ && pass_depth_->read_after_draw && !pass_depth_->general)
         Transition(Cur().draw, pass_depth_->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     GpuMark(1);
     in_pass_ = false;
@@ -1012,6 +1028,7 @@ VulkanRenderer::Surface* VulkanRenderer::GetSurface(u64 gpu_va, u32 width, u32 h
 // depth target of a draw that writes no depth or stencil, which is bound read-only and sampled in place.
 VkImageView VulkanRenderer::SurfaceView(Surface& s, u32 w, u32 h, bool& in_place) {
     in_place = false;
+    view_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     FlushClear(s);
     VkCommandBuffer cmd = Cur().draw;
     const bool target = IsTarget(&s);
@@ -1043,18 +1060,21 @@ VkImageView VulkanRenderer::SurfaceView(Surface& s, u32 w, u32 h, bool& in_place
     };
     if (whole) {
         if (!target) {
-            if (s.img.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            const VkImageLayout want = s.general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            view_layout_ = want;
+            if (s.img.layout != want) {
                 s.read_after_draw = true;
                 if (trace_passes_ > 0 && in_pass_)
                     LOG_INFO("Vulkan", "  (sampled: {:#x} {}x{} format {:#x}{}, in layout {})", s.gpu_va, s.width, s.height, s.format, s.depth ? " depth" : "",
                              int(s.img.layout));
                 EndPass("sampled target changes layout");
-                Transition(cmd, s.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                Transition(cmd, s.img, want);
             }
             return s.depth ? s.sample_view : s.img.view;
         }
         if (s.depth && &s == draw_targets_[8] && !WritesDepthStencil(G().State())) {
             in_place = true;
+            view_layout_ = s.general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
             return s.sample_view;
         }
         if (!s.copy.image && !make_copy(s.copy, s.copy_view, s.img.width, s.img.height))
@@ -1799,10 +1819,9 @@ void VulkanRenderer::PrepareStage(Shader& s, const StageInput& in, u32* drv, Sta
                         swizzle = surf->depth ? 0xB1A : t.Swizzle(); // (depth samples come back in .x)
                         if (b.reg < 32)
                             drv[kDrvSwizzle + b.reg * 4 + 1] = surf->scale3; // (texel fetches scale their coordinates)
-                        if (in_place) {
-                            ii.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+                        ii.imageLayout = view_layout_;
+                        if (in_place)
                             depth_in_place = true;
-                        }
                     }
                 } else if (Texture* tex = GetTexture(tic_words, *use); tex && tex->ok) {
                     ii.imageView = tex->img.view;
@@ -2507,13 +2526,18 @@ void VulkanRenderer::Draw() {
     vs_in.cb = m.cb[kCbVertex], vs_in.tic_base = m.tic_base, vs_in.tsc_base = m.tsc_base, vs_in.textures = &vs_tex;
     ps_in.cb = m.cb[kCbFragment], ps_in.tic_base = m.tic_base, ps_in.tsc_base = m.tsc_base, ps_in.textures = &ps_tex;
     bool depth_in_place = false;
+    // (the change of layout only between passes on the target, and before this draw's descriptors are written)
+    if (depth && depth->want_general && !depth->general && !(in_pass_ && pass_depth_ == depth))
+        depth->general = true;
     PrepareStage(*vs, vs_in, drv, vs_res, depth_in_place);
     if (ps)
         PrepareStage(*ps, ps_in, drv, ps_res, depth_in_place);
     const VkDescriptorSet sets[2] = {BindStage(*vs, vs_in, drv, vs_res), ps ? BindStage(*ps, ps_in, drv, ps_res) : VK_NULL_HANDLE};
 
     // ---- the pass. The depth target stays bound read-only after a draw sampled it, while draws write no depth.
-    const bool depth_ro = depth && (depth_in_place || (in_pass_ && pass_depth_ == depth && pass_depth_ro_ && !WritesDepthStencil(m)));
+    if (depth_in_place && depth_general_)
+        depth->want_general = true, general_draws_ += depth->general;
+    const bool depth_ro = depth && !depth->general && (depth_in_place || (in_pass_ && pass_depth_ == depth && pass_depth_ro_ && !WritesDepthStencil(m)));
     bool same = in_pass_ && pass_count_ == color_count && pass_depth_ == depth && pass_depth_ro_ == depth_ro;
     for (u32 i = 0; same && i < color_count; i++)
         same = pass_color_[i] == color[i];
@@ -2555,7 +2579,9 @@ void VulkanRenderer::Draw() {
         }
         VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, sa{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         if (depth) {
-            const VkImageLayout layout = depth_ro ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            const VkImageLayout layout = depth->general ? VK_IMAGE_LAYOUT_GENERAL
+                                         : depth_ro     ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                                        : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             Transition(cmd, depth->img, layout);
             da.imageView = depth->img.view;
             da.imageLayout = layout;
@@ -2585,9 +2611,16 @@ void VulkanRenderer::Draw() {
             for (u32 i = color_count; i-- > 0;)
                 if (color[i])
                     first = color[i];
-            if (first)
-                GpuMark(0x9000000000000000ull ^ first->gpu_va ^ (u64(first->width) << 40) ^ (u64(first->format) << 52) ^ (color_count ? 0 : 2),
-                        color_count ? (depth ? "pass, colour + depth:" : "pass, colour only:") : "pass, depth only:", first);
+            if (first) {
+                u64 key = 0x9000000000000000ull ^ first->gpu_va ^ (u64(first->width) << 40) ^ (u64(first->format) << 52) ^ (color_count ? 0 : 2);
+                if (gpu_pieces_) { // (each piece of a target's pass in the frame on its own line)
+                    const u32 piece = ++gpu_piece_count_[key];
+                    gpu_mark_suffix_ = fmt::format(", piece {}{}", piece, depth_ro ? " (depth read-only)" : "");
+                    key ^= (u64(piece) << 20) ^ (depth_ro ? 1ull << 19 : 0); // (targets lie megabytes apart)
+                }
+                GpuMark(key, color_count ? (depth ? "pass, colour + depth:" : "pass, colour only:") : "pass, depth only:", first);
+                gpu_mark_suffix_.clear();
+            }
         }
         vkCmdBeginRendering(cmd, &ri);
         in_pass_ = true;
@@ -2598,6 +2631,7 @@ void VulkanRenderer::Draw() {
         pass_depth_ro_ = depth_ro;
         pass_serial_++;
         pass_first_draw_ = drawn_;
+        pass_use_[0] = pass_use_[1] = pass_use_[2] = pass_use_[3] = 0;
     }
 
     // What the command buffer already has set is not set again (a draw differs from the one before it in little:
@@ -2699,8 +2733,15 @@ void VulkanRenderer::Draw() {
         vkCmdDraw(cmd, index_count, 1, cache_vbs ? dr.first : 0, 0);
     }
     drawn_++;
-    if (gpu_times_ && gpu_span_key_ > 1)
-        gpu_costs_[gpu_span_key_].draws++;
+    const bool use[4] = {depth && m.depth_test, depth && m.depth_test && m.depth_write && !depth_ro, depth && m.stencil_test, depth_in_place};
+    for (u32 i = 0; i < 4; i++)
+        pass_use_[i] += use[i];
+    if (gpu_times_ && gpu_span_key_ > 1) {
+        GpuCost& c = gpu_costs_[gpu_span_key_];
+        c.draws++;
+        for (u32 i = 0; i < 4; i++)
+            c.use[i] += use[i];
+    }
     for (u32 i = 0; i < color_count; i++)
         if (color[i] && (m.color_mask[i] | m.color_mask[0]))
             color[i]->write_serial = ++surface_writes_;
@@ -2835,6 +2876,7 @@ void VulkanRenderer::Present(const PresentInfo& p) {
         trace_passes_--;
     }
     pass_trace_index_ = 0;
+    gpu_piece_count_.clear();
     build_wait_ns_ = 30'000'000; // per frame: how long draws and dispatches may wait for pipelines being built
     G().Mem().FrameTick();
     common::g_last_present_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
