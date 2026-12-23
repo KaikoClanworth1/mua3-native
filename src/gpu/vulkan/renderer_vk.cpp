@@ -2556,7 +2556,8 @@ void VulkanRenderer::Draw() {
             da.imageView = depth->img.view;
             da.imageLayout = layout;
             da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-            da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            // (bound read-only: nothing to write back; on a tiled GPU a store of the whole target saved)
+            da.storeOp = depth_ro ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
             da.clearValue.depthStencil = depth->clear_ds_value;
             sa = da;
             if (depth->clear_depth)
@@ -3010,6 +3011,20 @@ void VulkanRenderer::Present(const PresentInfo& p) {
             copyback_pages_ = copyback_pages_changed_ = copyback_bytes_written_ = 0;
             result_waits_.clear();
             copybacks_queued_ = copyback_bytes_ = 0;
+            if (table_copies_)
+                LOG_INFO("Vulkan", "tables copied on the GPU from kernels' buffers: {:.1f} a frame ({} kept)", double(table_copies_) / 600.0, copied_tables_.size());
+            table_copies_ = 0;
+            for (auto it = copied_tables_.begin(); it != copied_tables_.end();) {
+                if (it->second.last_use + 900 < frame_counter_) {
+                    if (it->second.view)
+                        Cur().retired_buffer_views.push_back(it->second.view);
+                    if (it->second.buf.buffer)
+                        Retire(it->second.buf);
+                    it = copied_tables_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
         }
         LOG_INFO("Vulkan", "texel buffers compared by content: {} KB a frame; {} found rewritten unseen by the write tracking in the last 600 frames",
                  tb_compared_bytes_ / 600 >> 10, tb_found_changed_);
