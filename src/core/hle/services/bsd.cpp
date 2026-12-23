@@ -14,7 +14,9 @@
 #include <vector>
 
 #include "core/hle/ldn_net.h"
+#include "core/hle/online.h"
 #include "core/hle/service.h"
+#include "core/hle/services/bsd.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -116,6 +118,14 @@ GuestAddr ToGuest(const sockaddr_in& a) {
 bool IsBroadcast(u32 ip) { // host order
     return ip == 0xFFFFFFFFu || (ldn_net::Loopback() ? (ip & 0x00FFFFFFu) == 0x00FFFFFFu && (ip >> 24) == 127
                                                      : ip == ldn_net::LanBroadcast());
+}
+
+// The game's fixed ports on the online server's address -> the server's real ports (hle/online.h).
+void MapOnline(sockaddr_in& a) {
+    u32 ip = ntohl(a.sin_addr.s_addr);
+    u16 port = ntohs(a.sin_port);
+    online::MapEndpoint(ip, port);
+    a.sin_port = htons(port);
 }
 
 void Reply(Request& r, s32 ret, s32 err) {
@@ -245,6 +255,7 @@ public:
                 return;
             }
             sockaddr_in a = ToHost(r.ReadIn());
+            MapOnline(a);
             ReplyWsa(r, connect(s.s, reinterpret_cast<sockaddr*>(&a), sizeof(a)));
         });
         auto name = [](Request& r, bool peer) {
@@ -424,6 +435,7 @@ private:
             return;
         }
         sockaddr_in a = ToHost(r.ReadIn(1));
+        MapOnline(a);
         const u32 ip = ntohl(a.sin_addr.s_addr);
         if (ldn_net::Loopback() && IsBroadcast(ip)) { // every other game on this PC
             int sent = 0;
@@ -541,6 +553,14 @@ private:
 };
 
 } // namespace
+
+bool BsdHostSocket(s32 fd, u64& host_socket) {
+    Sock s;
+    if (!Find(fd, s))
+        return false;
+    host_socket = u64(s.s);
+    return true;
+}
 
 void RegisterBsd(ServiceManager& sm) {
     for (const char* n : {"bsd:u", "bsd:s", "bsd:a"})

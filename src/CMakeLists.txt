@@ -35,6 +35,13 @@ file(GLOB_RECURSE D3D11_SOURCES CONFIGURE_DEPENDS gpu/d3d11/*.cpp gpu/d3d11/*.h)
 add_library(nxcore STATIC ${CORE_SOURCES})
 target_link_libraries(nxcore PUBLIC nxloader mfplat mfreadwrite mfuuid)
 target_compile_options(nxcore PRIVATE /bigobj)
+# TLS for the online server connection (core/hle/tls.cpp), when external/mbedtls is there
+if(TARGET mbedtls)
+    target_link_libraries(nxcore PUBLIC mbedtls)
+    target_compile_definitions(nxcore PRIVATE MUA3_TLS=1)
+else()
+    target_compile_definitions(nxcore PRIVATE MUA3_TLS=0)
+endif()
 # Development only: the dynarmic JIT as a fallback for guest code the recompiler has not covered (MUA3_JIT_FALLBACK=1
 # at run time). Off: the game binary contains no dynarmic code at all (no JIT, no soft-float); uncovered code stops
 # the game with a report. cpu_dynarmic.cpp still names dynarmic's interface types, so the headers stay visible.

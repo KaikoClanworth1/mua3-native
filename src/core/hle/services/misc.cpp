@@ -5,6 +5,8 @@
 #include <ctime>
 #include <random>
 
+#include "core/hle/ldn_net.h"
+#include "core/hle/online.h"
 #include "core/hle/service.h"
 #include "core/system.h"
 
@@ -337,11 +339,41 @@ public:
     }
 };
 
+// The "token cache" request: done at once (the token is made locally, hle/online.h).
+class IAccAsyncContext final : public Service {
+public:
+    IAccAsyncContext() : Service("acc:IAsyncContext") {
+        Reg(0, "GetSystemEvent", [](Request& r) { r.PushCopy(MakeEvent("acc async", true)); });
+        Ok(1, "Cancel");
+        Reg(2, "HasDone", [](Request& r) { r.Push<u8>(1); });
+        Ok(3, "GetResult");
+    }
+};
+
 class IManagerForApplication final : public Service {
 public:
     IManagerForApplication() : Service("acc:IManagerForApplication") {
         Reg(0, "CheckAvailability", [](Request& r) { r.Push<u8>(0); });
-        Reg(1, "GetAccountId", [](Request& r) { r.Push<u64>(0x4D55413300000001ull); });
+        Reg(1, "GetAccountId", [](Request& r) {
+            r.Push<u64>(online::Enabled() ? online::AccountId() : 0x4D55413300000001ull);
+        });
+        // The account on our own server (never Nintendo's): the token the game passes to the server's login
+        Reg(2, "EnsureIdTokenCacheAsync", [](Request& r) {
+            if (!online::Enabled()) {
+                r.SetError(0x7C7C);
+                return;
+            }
+            r.PushInterface(Make<IAccAsyncContext>());
+        });
+        Reg(3, "LoadIdTokenCache", [](Request& r) {
+            if (!online::Enabled()) {
+                r.SetError(0x7C7C);
+                return;
+            }
+            const std::string token = online::IdToken();
+            r.WriteOut(token.data(), token.size());
+            r.Push<u32>(u32(token.size()));
+        });
         Reg(130, "GetNintendoAccountUserResourceCacheForApplication", [](Request& r) { r.SetError(0x7C7C); });
     }
 };
@@ -410,12 +442,19 @@ public:
     }
 };
 
-// ---------------------------------------------------------------- nifm (always offline)
+u32 NetOrder(u32 v) { return (v >> 24) | ((v >> 8) & 0xFF00) | ((v << 8) & 0xFF0000) | (v << 24); }
+
+// ---------------------------------------------------------------- nifm
+// Offline, unless online play is on (hle/online.h): then the PC's network is the console's connection.
 class INifmRequest final : public Service {
 public:
     INifmRequest() : Service("nifm:IRequest") {
-        Reg(0, "GetRequestState", [](Request& r) { r.Push<u32>(1); }); // error / not available
-        Reg(1, "GetResult", [](Request& r) { r.SetError(0xD46E); });
+        // 1: error / not available, 3: accepted
+        Reg(0, "GetRequestState", [](Request& r) { r.Push<u32>(online::Enabled() ? 3 : 1); });
+        Reg(1, "GetResult", [](Request& r) {
+            if (!online::Enabled())
+                r.SetError(0xD46E);
+        });
         Reg(2, "GetSystemEventReadableHandles", [](Request& r) {
             r.PushCopy(MakeEvent("nifm0", true));
             r.PushCopy(MakeEvent("nifm1", true));
@@ -433,11 +472,46 @@ public:
     INifmGeneral() : Service("nifm:IGeneralService") {
         Reg(1, "GetClientId", [](Request& r) { r.Push<u32>(1); });
         Reg(4, "CreateRequest", [](Request& r) { r.PushInterface(Make<INifmRequest>()); });
-        Reg(5, "GetCurrentNetworkProfile", [](Request& r) { r.SetError(0xD46E); });
-        Reg(12, "GetCurrentIpAddress", [](Request& r) { r.SetError(0xD46E); });
-        Reg(18, "GetInternetConnectionStatus", [](Request& r) { r.SetError(0xD46E); });
-        Reg(21, "IsAnyInternetRequestAccepted", [](Request& r) { r.Push<u8>(0); });
-        Reg(22, "IsAnyForegroundRequestAccepted", [](Request& r) { r.Push<u8>(0); });
+        Reg(5, "GetCurrentNetworkProfile", [](Request& r) {
+            if (!online::Enabled()) {
+                r.SetError(0xD46E);
+                return;
+            }
+            const std::vector<u8> profile(0x17C, 0); // no proxy, automatic addresses
+            r.WriteOut(profile);
+        });
+        Reg(12, "GetCurrentIpAddress", [](Request& r) {
+            if (!online::Enabled()) {
+                r.SetError(0xD46E);
+                return;
+            }
+            r.Push<u32>(NetOrder(ldn_net::LanIp())); // network byte order
+        });
+        Reg(15, "GetCurrentIpConfigInfo", [](Request& r) {
+            if (!online::Enabled()) {
+                r.SetError(0xD46E);
+                return;
+            }
+            // IpAddressSetting (automatic flag, address, mask, gateway) + DnsSetting (automatic flag, two servers)
+            u8 info[0x16]{};
+            const u32 ip = NetOrder(ldn_net::LanIp()), mask = NetOrder(ldn_net::LanMask());
+            info[0] = 1;
+            std::memcpy(info + 1, &ip, 4);
+            std::memcpy(info + 5, &mask, 4);
+            info[13] = 1;
+            r.PushRaw(info, sizeof(info));
+        });
+        Reg(18, "GetInternetConnectionStatus", [](Request& r) {
+            if (!online::Enabled()) {
+                r.SetError(0xD46E);
+                return;
+            }
+            r.Push<u8>(2); // wired
+            r.Push<u8>(3); // signal strength
+            r.Push<u8>(3); // connected
+        });
+        Reg(21, "IsAnyInternetRequestAccepted", [](Request& r) { r.Push<u8>(online::Enabled()); });
+        Reg(22, "IsAnyForegroundRequestAccepted", [](Request& r) { r.Push<u8>(online::Enabled()); });
     }
 };
 
@@ -519,15 +593,7 @@ public:
     }
 };
 
-class SslService final : public Service {
-public:
-    SslService() : Service("ssl") {
-        Reg(0, "CreateContext", [](Request& r) { r.PushInterface(MakeStub("ssl:ISslContext")); });
-        Ok(5, "SetInterfaceVersion");
-    }
-};
-
-// (bsd, the sockets: services/bsd.cpp)
+// (bsd, the sockets: services/bsd.cpp; ssl, nsd, sfdnsres: services/online_services.cpp)
 
 class PrepoService final : public Service {
 public:
@@ -562,7 +628,6 @@ void RegisterMisc(ServiceManager& sm) {
         sm.RegisterService(n, [n] { return Make<PrepoService>(n); });
     sm.RegisterService("csrng", [] { return Make<CsrngService>(); });
     sm.RegisterService("fatal:u", [] { return Make<FatalService>(); });
-    sm.RegisterService("ssl", [] { return Make<SslService>(); });
 }
 
 } // namespace hle

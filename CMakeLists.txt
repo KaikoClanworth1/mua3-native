@@ -49,5 +49,16 @@ add_library(imgui STATIC
 target_include_directories(imgui PUBLIC ${EXT}/imgui ${EXT}/imgui/backends)
 target_link_libraries(imgui PUBLIC SDL3::SDL3-static d3d11)
 
+# Mbed TLS (Apache-2.0), for the online server connection (src/core/hle/tls.cpp): built in when it is there
+if(EXISTS ${EXT}/mbedtls/library/ssl_tls.c)
+    file(GLOB MBEDTLS_SOURCES ${EXT}/mbedtls/library/*.c)
+    add_library(mbedtls STATIC ${MBEDTLS_SOURCES})
+    target_include_directories(mbedtls PUBLIC ${EXT}/mbedtls/include PRIVATE ${EXT}/mbedtls/library)
+    if (MSVC)
+        target_compile_options(mbedtls PRIVATE /W0)
+    endif()
+    target_link_libraries(mbedtls PUBLIC bcrypt)
+endif()
+
 # ---- project ---------------------------------------------------------------
 add_subdirectory(src)

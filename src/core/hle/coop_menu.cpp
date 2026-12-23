@@ -24,6 +24,7 @@
 #include "core/cpu/cpu.h"
 #include "core/hle/menu_guest.h"
 #include "core/hle/menu_label.h"
+#include "core/hle/online.h"
 #include "core/kernel/kernel.h"
 #include "core/memory.h"
 
@@ -37,6 +38,7 @@ constexpr u64 kSelectVtable = 0x2113d60;
 constexpr u64 kPlaySound = 0x563690;     // (sound player, id)
 constexpr u64 kSoundVar = 0x2188cc0;     // GOT entry: the sound player is at *this + 0x168
 constexpr u32 kSoundNo = 0x8de37b5e;     // the game's "not available" sound
+constexpr u64 kOnlineFlag = 0x3ee500;    // (0) -> the save flag ONLINE needs, same form
 constexpr u64 kLocalFlag = 0x3ee540;     // (0) -> the save flag LOCAL needs (bits 0-1 set: open)
 constexpr u32 kItemOnline = 1, kItemLocal = 2;
 
@@ -52,6 +54,18 @@ void SelectA(State& s) {
     if (R32(screen + 0xbc) == 1) {
         const u64 cursor = R64(screen + 0xb0);
         const u32 item = u32(menu::GuestCall(s, R64(R64(cursor) + 0x70), {cursor}));
+        if (item == kItemOnline && online::Enabled()) {
+            // as LAN below: no story unlock needed, the flag is set only while the game decides
+            const u64 flag = menu::GuestCall(s, g_main + kOnlineFlag, {0});
+            const u8 old = g_mem->Read<u8>(flag);
+            if (!(old & 3))
+                g_mem->Write<u8>(flag, u8(old | 1));
+            menu::RunOriginal(s, g_hook);
+            if (!(old & 3))
+                g_mem->Write<u8>(flag, old);
+            LOG_INFO("Coop", "ONLINE chosen (story flag {:#x})", old);
+            return;
+        }
         if (item == kItemOnline) {
             LOG_INFO("Coop", "ONLINE is not available: A refused");
             menu::GuestCall(s, g_main + kPlaySound, {R64(g_main + kSoundVar) + 0x168, kSoundNo});
