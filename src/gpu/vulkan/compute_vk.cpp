@@ -474,7 +474,14 @@ void VulkanRenderer::Dispatch(const ComputeLaunch& l) {
                 windows = i + 1;
         }
     }
-    Shader* cs = GetVariant(base, 0, tu, ts, windows);
+    u32 fixed = 0, orders[32]; // big kernels: the table buffers' component orders are written into the variant
+    if (base->big_text)
+        for (auto& t : base->info.textures)
+            if (t.dim == shader::TexDim::Buffer && t.slot < 32 && tex.have[t.slot]) {
+                fixed |= 1u << t.slot;
+                orders[t.slot] = Tic{tex.tic[t.slot]}.Swizzle();
+            }
+    Shader* cs = GetVariant(base, 0, tu, ts, windows, fixed, orders);
     if (!cs->ok)
         return;
     if (!AwaitBuild(cs->pipe_state)) { // (its pipeline is still with a worker thread, or the driver refused it)
@@ -618,11 +625,10 @@ bool VulkanRenderer::PrepareQuadIndirect(GpuBuf& args, u32 off) {
         quad_args_cs_ = std::make_unique<Shader>();
         quad_args_cs_->stage = shader::Stage::Compute;
         quad_args_cs_->hash = 0x51554144; // ("QUAD", for the log and dumps)
+        // (a tiny kernel, built in place: in the workers' queue it would stand behind whatever they are building)
+        build_inline_ = true;
         quad_args_cs_->ok = Compile(*quad_args_cs_, src);
-        if (quad_args_cs_->ok) { // (a tiny kernel: wait for it here)
-            std::unique_lock lk(build_mutex_);
-            built_cv_.wait(lk, [&] { return quad_args_cs_->pipe_state.load() != kBuilding; });
-        }
+        build_inline_ = false;
         if (!quad_args_cs_->ok || !quad_args_cs_->pipeline) {
             quad_failed_ = true;
             LOG_WARN("Vulkan", "indirect quad draws (particles) are read back instead: their helper kernel did not build");
