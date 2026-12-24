@@ -208,6 +208,8 @@ static constexpr u64 kHeavyBuild = 128 << 10; // bytes of SPIR-V from which a co
 void VulkanRenderer::StartBuilders() {
     build_sync_ = std::getenv("MUA3_VK_SYNC_BUILD") != nullptr;
     draw_prof_ = std::getenv("MUA3_VK_DRAW_PROF") != nullptr;
+    if (const char* e = std::getenv("MUA3_VK_SLOW_LOG"))
+        slow_ms_ = u32(std::max(1, std::atoi(e)));
     strip_alpha_test_ = std::getenv("MUA3_VK_KEEP_ALPHA_TEST") == nullptr; // (debug: the old shaders, to compare)
     {
         u32 qn = 0;
@@ -300,7 +302,9 @@ bool VulkanRenderer::AwaitBuild(const std::atomic<int>& state) {
         std::unique_lock lk(build_mutex_);
         built_cv_.wait_for(lk, std::chrono::nanoseconds(build_wait_ns_), [&] { return state.load(std::memory_order_acquire) != kBuilding; });
     }
-    build_wait_ns_ -= s64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    const s64 waited = s64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    build_wait_ns_ -= waited;
+    slow_.build_ns += u64(waited);
     return state.load(std::memory_order_acquire) == kReady;
 }
 
@@ -998,6 +1002,7 @@ VulkanRenderer::Surface* VulkanRenderer::GetSurface(u64 gpu_va, u32 width, u32 h
     if (slot) // replaced: its contents are dropped, as the Direct3D renderer does
         DropSurfaceImages(*slot);
     auto s = std::make_unique<Surface>();
+    slow_.surfaces++;
     s->gpu_va = gpu_va;
     s->cpu_va = G().As().Translate(gpu_va);
     s->format = format;
@@ -2977,6 +2982,30 @@ void VulkanRenderer::WriteDumps() {
 
 // ================================================================ present
 void VulkanRenderer::Present(const PresentInfo& p) {
+    if (slow_ms_) {
+        if (prof_.draw < slow_prev_.draw || prof_.present < slow_prev_.present) // (the totals start again every 600 frames)
+            slow_prev_ = {};
+        const auto d = [](u64 now, u64 before) { return double(now - before) / 1e6; };
+        const double draws = d(prof_.draw, slow_prev_.draw), disp = d(prof_.dispatch, slow_prev_.dispatch), pres = d(prof_.present, slow_prev_.present);
+        if (draws + disp + pres >= double(slow_ms_)) {
+            std::string parts;
+            if (draw_prof_) {
+                static const char* const names[9] = {"state and shaders", "targets", "indices", "vertices", "pipeline", "viewport", "textures made ready",
+                                                     "constants and sets", "pass, state, draw call"};
+                for (u32 i = 0; i < 9; i++)
+                    parts += fmt::format("{}{} {:.1f}", i ? ", " : "; draws by section: ", names[i], d(prof_.part[i], slow_prev_.part[i]));
+            }
+            LOG_INFO("Vulkan", "slow frame {}: draws {:.1f} ms, dispatches {:.1f} ms, the present before {:.1f} ms (waiting for the GPU {:.1f}, copy-backs {:.1f}, "
+                               "{:.1f} MB copied back, waiting for pipelines {:.1f}); textures decoded: {} ({} again after a write), {:.1f} MB, {:.1f} ms; "
+                               "texel buffers {:.1f} ms; targets made: {}; {} textures, {} targets kept{}",
+                     frame_counter_, draws, disp, pres, d(prof_.wait, slow_prev_.wait), d(prof_.apply, slow_prev_.apply),
+                     double(prof_.readback_bytes - slow_prev_.readback_bytes) / 1048576.0, double(slow_.build_ns) / 1e6, slow_.tex_n, slow_.tex_again,
+                     double(slow_.tex_bytes) / 1048576.0, double(slow_.tex_ns) / 1e6, double(slow_.tb_ns) / 1e6, slow_.surfaces, textures_.size(),
+                     surfaces_.size(), parts);
+        }
+        slow_prev_ = prof_;
+        slow_ = {};
+    }
     const ProfScope prof(prof_.present);
     EvictCullLists();
     frame_counter_++;
