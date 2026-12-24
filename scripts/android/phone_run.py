@@ -321,7 +321,7 @@ def run(a):
             r['stuck'] = 'the title screen did not come up'
             return finish(g, r, samples, folder, a)
         r['version'] = next((x.split('MUA3 Native ')[1].split(' on ')[0] for x in g.lines[:8] if 'MUA3 Native ' in x), '')
-        for x in g.lines[:60]:
+        for x in g.lines[:2000]:  # (a start in portrait makes the swapchain again later)
             if m := re.search(r'swapchain (\d+x\d+)', x):
                 r['swapchain'] = m[1]
         time.sleep(12)
