@@ -257,3 +257,51 @@ Same short protocol and settings as the table above. fps avg / worst 5 s / late 
   - One game thread takes 79 memory faults every frame (write tracking of a page it writes each frame): steady, a few
     tenths of a millisecond, not a cause of late frames.
 - **Memory:** the game holds 3.0 GB (2.5 GB of it its own data) in an ST091 fight, graphics memory not counted.
+
+## All 12 scenes, the GPU thread in ST040 and ST050, warm runs: 2026-12-24 afternoon
+
+All 12 scenes on 6df462f (Vulkan stage e8dd35c, frame-rate hint on, scene at 1280x720), short protocol (150 s + 90 s),
+start at 36 C skin, end at 41.5-43.7 C, one run each:
+
+| Scene | Stage | fps avg | worst 5 s | last min | p99 ms | late % | GPU % | GPU MHz | GPU thread % |
+|---|---|---|---|---|---|---|---|---|---|
+| ch 2 1:5 | ST020 | 59.8 | 58.8 | 59.9 | 21.2 | 3.1 | 77 | 440 | 66 |
+| ch 1 0:1 | ST010 | 59.9 | 59.4 | 59.9 | 24.6 | 6.7 | 75 | 400 | 66 |
+| ch 9 1:2 | ST090 | 59.7 | 56.6 | 59.5 | 21.3 | 2.8 | 70 | 489 | 61 |
+| ch 11 3:1 | ST112 | 59.6 | 57.2 | 59.5 | 21.9 | 3.7 | 72 | 368 | 63 |
+| ch 3 2:1 | ST030 | 59.8 | 58.4 | 59.7 | 21.5 | 2.5 | 77 | 409 | 69 |
+| ch 8 3:3 | ST081 | 59.8 | 58.2 | 59.7 | 21.0 | 2.8 | 69 | 521 | 64 |
+| ch 6 1:6 | ST060 | 59.9 | 59.2 | 59.8 | 20.0 | 1.2 | 75 | 352 | 63 |
+| ch 4 2:2 | ST040 | 59.1 | 56.0 | 59.0 | 24.3 | 4.2 | 76 | 486 | 81 |
+| ch 9 3:2 | ST091 | 59.5 | 56.4 | 59.6 | 24.1 | 3.3 | 75 | 522 | 60 |
+| ch 5 1:6 | ST050 | 58.0 | 53.2 | 57.8 | 24.8 | 5.5 | 70 | 391 | 83 |
+| ch 10 2:1 | ST101 | 59.8 | 58.8 | 59.8 | 24.6 | 5.8 | 62 | 493 | 61 |
+| ch 7 0:4 | ST070 | 59.4 | 57.5 | 59.4 | 25.1 | 4.1 | 72 | 468 | 65 |
+
+(ST060 on 5007ec4, after a first try that did not reach the level.) Against the eight scenes of the morning the frame-rate
+hint shows no gain: taken over all scenes it has **no measurable effect** (the three-run comparison above was inside the
+spread between runs). It stays on; no harm was seen.
+
+- **In ST040 and ST050 the GPU thread saturates.** In 12-13 of 29 five-second windows it is 88-96 % busy, the frame's
+  median goes to 17-18 ms and the rate to 53-57 fps. No other scene has such a window. The draw path by section
+  (`MUA3_VK_DRAW_PROF=1`, frames of 15 ms or more): ST050 textures made ready 5.3 ms, constants and sets 4.1, pass,
+  state and draw call 2.4; ST040 constants and sets 6.0, textures made ready 2.6, pass, state and draw call 2.6; ST020
+  for comparison 4.0 / 2.7 / 2.8. With the Vulkan chat (per-draw texture checks first).
+- One run each on ST050, not decided: plain 59.3 / 56.5, present on its own thread 59.8 / 58.6, GPU thread on the
+  fastest cores (`MUA3_PRIME=1`) 59.4 / 57.2, both 59.4 / 57.9.
+
+**Warm runs: the short protocol only ever saw a cool phone.** 10 minutes played, then 2 minutes measured, 0500161
+(same renderer), start at 36 C, on the charger at 100 %:
+
+| Scene | fps avg | worst 5 s | late % | GPU busy, clock | Thermal status, skin |
+|---|---|---|---|---|---|
+| ST050 | 53.1 | 41.3 | 25 | 89 %, 300 MHz | 3, 45.7 C |
+| ST040 | 38.8 | 31.1 | 77 | 95 %, 249 MHz | 3, 45.4 C |
+| ST020 | 46.4 | 36.8 | 53 | 92 %, 257 MHz | 3, 45.5 C |
+| ST090 | 49.8 | 36.6 | 35 | 84 %, 326 MHz | 3, 44.0 C |
+
+- ST040 by time: 60.0 fps until about minute 4 (GPU 73-78 % busy at 443-525 MHz, skin 43-44 C, status 2). Status 3
+  ("severe") from about second 370 at 46.1 C; from then the GPU clock sits at 222 MHz, the GPU is 97-99 % busy and the
+  rate is 33-48 fps.
+- So the locked-60 bar fails on heat, in every scene tried, and nothing measured in 240 s says anything about it.
+  Before the throttle the GPU needs about 12.5 ms a frame at 443 MHz for a 1280x720 scene.
