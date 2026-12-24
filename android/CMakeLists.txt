@@ -71,6 +71,6 @@ target_compile_options(fmt PRIVATE -include cstdlib) # (this fmt uses malloc wit
 target_compile_options(main PRIVATE -fdeclspec)
 target_compile_options(main PRIVATE -march=armv8-a+crypto -fno-strict-aliasing -ffp-contract=off
                                     -Wno-unused-value -Wno-nonportable-include-path)
-target_link_libraries(main PRIVATE fmt::fmt SDL3::SDL3-shared vulkan log android)
+target_link_libraries(main PRIVATE fmt::fmt SDL3::SDL3-shared vulkan log android mediandk)
 # (--no-dependent-libraries: shared files name Windows libraries in #pragma comment(lib))
 target_link_options(main PRIVATE -Wl,--no-undefined -Wl,--no-dependent-libraries)

@@ -23,6 +23,10 @@
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 
+#ifdef __ANDROID__
+#include "android/video_android.h" // the phone's own decoder
+#endif
+
 #ifdef MUA3_HAVE_FFMPEG
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -320,6 +324,13 @@ bool OpenDecoder(Movie& m, const fs::path& path) {
         return true;
 #endif
 #ifndef _WIN32
+#ifdef __ANDROID__
+    if (android_video::Open(path, m.width, m.height)) {
+        m.yuv = true; // (I420, as from FFmpeg)
+        LOG_INFO("Video", "playing {} ({}x{}, the phone's decoder)", path.filename().string(), m.width, m.height);
+        return true;
+    }
+#endif
     return false;
 #else
     if (!StartMf())
@@ -381,6 +392,13 @@ bool DecodeFrame(Movie& m) {
         return !m.eof && NextFrameFf(m);
 #endif
 #ifndef _WIN32
+#ifdef __ANDROID__
+    if (!m.eof && android_video::Next(m.frame, m.width, m.height)) {
+        m.frames++;
+        return true;
+    }
+    m.eof = true;
+#endif
     return false;
 #else
     if (!m.reader || m.eof)
