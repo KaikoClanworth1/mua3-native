@@ -305,3 +305,36 @@ spread between runs). It stays on; no harm was seen.
   rate is 33-48 fps.
 - So the locked-60 bar fails on heat, in every scene tried, and nothing measured in 240 s says anything about it.
   Before the throttle the GPU needs about 12.5 ms a frame at 443 MHz for a 1280x720 scene.
+
+## Heat: what does and does not change it, 2026-12-24 evening
+
+All on 0500161, cover screen, on the charger at 99-100 %, start at skin 36 C, one run each unless said.
+
+| ST040, 10 min + 2 min | fps avg / worst 5 s | late % | GPU busy, clock | Status 3 reached | Skin at the end |
+|---|---|---|---|---|---|
+| plain (from the table above) | 38.8 / 31.1 | 77 | 95 %, 249 MHz | about second 370 | 45.4 C |
+| scene at 640x360 (`MUA3_VK_SCALE3=1`) | 55.6 / 46.0 | 14 | 80 %, 243 MHz | about second 465 | 45.7 C |
+| present on its own thread (`MUA3_VK_ASYNC_PRESENT=1`) | 34.8 / 23.0 | 84 | 98 %, 205 MHz | not noted | 45.5 C |
+| capped at 40 fps (`MUA3_FPS_LIMIT=40`) | 33.9 / 24.7 | n/a (cap) | 89 %, 232 MHz | about second 460 | 45.8 C |
+
+- **A 40 fps cap holds 40.0 for about 11 minutes and then falls like the rest.** Skin 37.9 C at the start of the
+  fight, status 1 after about a minute, status 2 after about 2.5 minutes, status 3 at 45.1 C after about 7.7 minutes;
+  the GPU sat at 342 MHz and 65-80 % busy the whole time. Around minute 10.5 the phone cut the GPU to 222 MHz and the
+  rate went to 34 fps. This matches the 30 fps run of 2026-12-23: Android lowers the GPU clock to fit the lighter load,
+  and the phone heats almost as fast.
+- **A third of the pixels buys about 90 seconds.** At 640x360 the GPU total is 10.3-13.6 ms a frame at 337 MHz against
+  12.4-12.6 ms at about 400 MHz for 1280x720, with the same 72 % busy. The parts that shrink with pixels are the
+  full-screen draws (2.52 to 1.05 ms); the geometry pass of 520-740 draws (3.65 to 2.81 ms), the 1024x1536 shadow pass,
+  the copies of kernel results and the kernels do not.
+- **The processor is slowed by heat status too, and `scaling_max_freq` does not show it.** Cores 0-5 in a fight run at
+  1.2-1.3 GHz on average and never above 2 GHz; the highest clock used steps down with the status: 2746 MHz at status 0,
+  1997 at status 1, 1363-1555 at status 2 (reached about 150 s into a fight). So the "cool" short protocol already
+  measures a slowed processor in its last minute.
+- **Android's performance hint changes nothing.** `MUA3_ADPF=1` with a 9 ms target on ST050: 59.0 / 55.2 and
+  58.3 / 50.9 against plain 58.9 / 56.1 and 59.3 / 56.5, with the same processor clocks.
+- **Thin copy-backs (`MUA3_VK_COPYBACK_THIN=1`, measurement only) change nothing:** ST040 short protocol 57.2 fps,
+  GPU 72.7 % busy, GPU thread 82 % against plain 58.5 fps, 72.1 %, 77 %.
+- **At the title screen the phone stays cool:** 32.7 to 36.6 C in 9 minutes, 0.95 cores busy, GPU 66 % at 160 MHz.
+
+So a 60 fps lock that survives a long session needs clearly less power per second in a fight, and neither the frame
+rate nor the scene size is the lever that gives it. What the power goes to at 40 and 30 fps is the next measurement.
