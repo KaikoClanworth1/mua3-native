@@ -624,10 +624,15 @@ private:
     // MUA3_VK_SLOW_LOG=<ms>: one line for every frame whose draws, dispatches and present took the GPU thread longer
     // than that, saying on what (with MUA3_VK_DRAW_PROF also by section of the draws).
     struct Slow {
-        u64 tex_ns = 0, tex_n = 0, tex_bytes = 0, tex_again = 0, tb_ns = 0, build_ns = 0, surfaces = 0;
+        u64 tex_ns = 0, tex_n = 0, tex_bytes = 0, tex_again = 0, tex_gpu = 0, tb_ns = 0, build_ns = 0, surfaces = 0;
     } slow_;
     Prof slow_prev_;
     u32 slow_ms_ = 0;
+    bool texture_gpu_copy_ = true; // (MUA3_VK_NO_TEXTURE_GPU_COPY: off, to compare)
+    bool RunDeswizzle(GpuBuf& src, u32 off, u32 row_bytes, u32 rows, u32 bhl);
+    std::unique_ptr<Shader> deswizzle_cs_;
+    Buffer deswizzle_buf_;
+    bool deswizzle_failed_ = false;
     struct OptScope { // (a ProfScope that reads the clock only when asked)
         u64* acc;
         std::chrono::steady_clock::time_point t0;
