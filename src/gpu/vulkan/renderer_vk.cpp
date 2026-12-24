@@ -2998,16 +2998,29 @@ void VulkanRenderer::Present(const PresentInfo& p) {
             }
             LOG_INFO("Vulkan", "slow frame {}: draws {:.1f} ms, dispatches {:.1f} ms, the present before {:.1f} ms (waiting for the GPU {:.1f}, copy-backs {:.1f}, "
                                "{:.1f} MB copied back, waiting for pipelines {:.1f}); textures decoded: {} ({} again after a write, {} by a copy on the GPU), {:.1f} MB, {:.1f} ms; "
-                               "texel buffers {:.1f} ms; targets made: {}; {} textures, {} targets kept{}",
+                               "texel buffers {:.1f} ms; targets made: {}; {} textures, {} targets kept; the present before in parts: frame end and "
+                               "copy-backs {:.1f}, evictions {:.1f}, surface {:.1f}, next image {:.1f}, blit and submit {:.1f}, shown {:.1f}, after {:.1f}{}",
                      frame_counter_, draws, disp, pres, d(prof_.wait, slow_prev_.wait), d(prof_.apply, slow_prev_.apply),
                      double(prof_.readback_bytes - slow_prev_.readback_bytes) / 1048576.0, double(slow_.build_ns) / 1e6, slow_.tex_n, slow_.tex_again, slow_.tex_gpu,
                      double(slow_.tex_bytes) / 1048576.0, double(slow_.tex_ns) / 1e6, double(slow_.tb_ns) / 1e6, slow_.surfaces, textures_.size(),
-                     surfaces_.size(), parts);
+                     surfaces_.size(), present_part_[0] / 1e6, present_part_[1] / 1e6, present_part_[2] / 1e6, present_part_[3] / 1e6, present_part_[4] / 1e6,
+                     present_part_[5] / 1e6, present_part_[6] / 1e6, parts);
         }
         slow_prev_ = prof_;
         slow_ = {};
     }
     const ProfScope prof(prof_.present);
+    // (for the slow-frame line: where this present's time goes)
+    std::chrono::steady_clock::time_point pt0;
+    if (slow_ms_)
+        pt0 = std::chrono::steady_clock::now();
+    auto ppart = [&](u32 i) {
+        if (!slow_ms_)
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        present_part_[i] = double(std::chrono::duration_cast<std::chrono::nanoseconds>(now - pt0).count());
+        pt0 = now;
+    };
     EvictCullLists();
     frame_counter_++;
     if (trace_passes_ > 0) {
@@ -3064,9 +3077,12 @@ void VulkanRenderer::Present(const PresentInfo& p) {
         } else
             ++it;
     }
+    ppart(0);
     EvictIdle();
     EvictGeometry();
+    ppart(1);
     display_.ServiceSurface();
+    ppart(2);
 
     Surface* shown = nullptr;
     for (auto& [va, s] : surfaces_)
@@ -3082,6 +3098,7 @@ void VulkanRenderer::Present(const PresentInfo& p) {
     u32 index = 0;
     VkImage target = VK_NULL_HANDLE;
     const bool have = display_.Acquire(f.acquired, index, target);
+    ppart(3);
     VkCommandBuffer cmd = f.draw;
     if (have) {
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -3175,8 +3192,10 @@ void VulkanRenderer::Present(const PresentInfo& p) {
             LOG_ERROR("Vulkan", "vkQueueSubmit failed ({})", int(r));
     }
     f.batch = batch_++;
+    ppart(4);
     if (have)
         display_.Present(index, rendered_[index]);
+    ppart(5);
     if (!dumps_.empty()) {
         vkWaitForFences(dev_, 1, &f.fence, VK_TRUE, UINT64_MAX);
         completed_batch_ = std::max(completed_batch_, f.batch);
@@ -3188,6 +3207,7 @@ void VulkanRenderer::Present(const PresentInfo& p) {
     // the battery. (A PC window is always "in the foreground" for this.)
     while (!display_.Foreground())
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ppart(6);
     if (frame_counter_ % 600 == 300)
         SavePipelineCache();
     if (frame_counter_ % 600 == 0) {

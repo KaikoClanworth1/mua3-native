@@ -627,6 +627,7 @@ private:
         u64 tex_ns = 0, tex_n = 0, tex_bytes = 0, tex_again = 0, tex_gpu = 0, tb_ns = 0, build_ns = 0, surfaces = 0;
     } slow_;
     Prof slow_prev_;
+    double present_part_[7] = {}; // nanoseconds of the last present, by part
     u32 slow_ms_ = 0;
     bool texture_gpu_copy_ = true; // (MUA3_VK_NO_TEXTURE_GPU_COPY: off, to compare)
     bool RunDeswizzle(GpuBuf& src, u32 off, u32 row_bytes, u32 rows, u32 bhl);
