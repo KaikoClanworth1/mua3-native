@@ -3,7 +3,6 @@
 
 #include "common/common.h"
 #include "core/hle/ldn_net.h"
-#include "core/hle/mods_exefs.h"
 #include "common/profiler.h"
 #include "core/hle/service.h"
 
@@ -30,10 +29,5 @@ void MacFor(u32 ip, u8* mac) {
 }
 } // namespace ldn_net
 
-namespace mods {
-// Code mods (exefs IPS patches). On Windows each needs its functions recompiled; here the game's code runs as it
-// is, so applying the patches to memory is all it will take. TODO: apply them (core/ips.h).
-void ApplyExefs(core::Memory&, cpu::CoreFactory&, u64, u64, u64, std::span<const u8>, const fs::path&) {}
-} // namespace mods
 
 } // namespace hle

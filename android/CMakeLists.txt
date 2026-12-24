@@ -40,7 +40,8 @@ endif()
 # runs directly here: core/cpu/direct), and Windows-only tools.
 file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS ${SRC}/core/*.cpp ${SRC}/gpu/*.cpp)
 list(FILTER CORE_SOURCES EXCLUDE REGEX "gpu/d3d11/|core/cpu/cpu_dynarmic|core/cpu/recomp/")
-# Not ported yet (src/android/stubs.cpp stands in): LAN play's sockets, and code mods, which need a compiler.
+# Not ported yet (src/android/stubs.cpp stands in): LAN play's sockets. Code mods have their own file here
+# (src/android/mods_exefs_android.cpp): the Windows one builds a patch module with a compiler.
 list(FILTER CORE_SOURCES EXCLUDE REGEX "services/bsd\\.cpp|services/ldn\\.cpp|hle/ldn_net\\.cpp|hle/mods_exefs\\.cpp")
 file(GLOB ANDROID_SOURCES CONFIGURE_DEPENDS ${SRC}/android/*.cpp)
 

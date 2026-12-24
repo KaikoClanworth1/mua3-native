@@ -26,6 +26,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.StatFs;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.system.Os;
 import android.view.Gravity;
@@ -37,17 +38,21 @@ import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.io.BufferedInputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Locale;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 public class BootActivity extends Activity {
     private static final int BACK = Color.rgb(0x0B, 0x0D, 0x14), PANEL = Color.rgb(0x15, 0x19, 0x24), GOLD = Color.rgb(0xF2, 0xC2, 0x30),
                              TEXT = Color.rgb(0xE6, 0xE6, 0xE6), DIM = Color.rgb(0x8A, 0x90, 0xA0), RED = Color.rgb(0xE8, 0x60, 0x50);
-    private static final int PICK_KEYS = 1, PICK_DUMPS = 2;
+    private static final int PICK_KEYS = 1, PICK_DUMPS = 2, PICK_MOD = 3, PICK_MOD_FOLDER = 4;
     // Base game, update and DLC unpacked, with room to spare.
     private static final long NEEDED_BYTES = 19L << 30;
 
@@ -100,6 +105,22 @@ public class BootActivity extends Activity {
             if (extras.getString("install_out") != null) // (a test folder beside the real one)
                 gameDir = new File(getExternalFilesDir(null), extras.getString("install_out"));
             startInstall();
+        } else if (extras != null && extras.getString("mod_files") != null) {
+            // (tests: zips or folders in the app's own folder, added the way picked ones are)
+            clearPicks();
+            ArrayList<String> names = new ArrayList<>();
+            ArrayList<Source> zips = new ArrayList<>();
+            for (final String path : extras.getString("mod_files").split(",")) {
+                names.add(new File(path).getName());
+                zips.add(new Source() {
+                    @Override
+                    public InputStream open() throws Exception { return new FileInputStream(path); }
+                });
+            }
+            addMods(names, zips, null);
+        } else if (extras != null && extras.getBoolean("mods", false)) {
+            clearPicks();
+            showMods(null, false);
         } else {
             clearPicks();
             showHome();
@@ -240,6 +261,10 @@ public class BootActivity extends Activity {
             @Override
             public void onClick(View v) { showInstall(); }
         }));
+        side.addView(button("MODS", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { showMods(null, false); }
+        }));
         if (have)
             side.addView(button("CHECK THE GAME FILES", false, new View.OnClickListener() {
                 @Override
@@ -315,6 +340,300 @@ public class BootActivity extends Activity {
             for (File c : inside)
                 deleteTree(c);
         f.delete();
+    }
+
+    // ---------------------------------------------------------------- mods
+
+    private File filesDir() { return getExternalFilesDir(null); }
+
+    private void showMods(String message, boolean bad) {
+        installing = false;
+        home = false;
+        side.removeAllViews();
+        status.setText(message != null ? message : "Mods made for the Switch version: files that replace or add game files, and code patches (.ips). "
+                + "They are kept in this app's own folder and apply the next time the game starts.");
+        status.setTextColor(bad ? RED : TEXT);
+        TextView add = button("ADD A MOD (.ZIP)", true, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { pickMod(false); }
+        });
+        enable(add, !busy);
+        side.addView(add);
+        TextView addFolder = button("ADD A MOD FOLDER", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { pickMod(true); }
+        });
+        enable(addFolder, !busy);
+        side.addView(addFolder);
+
+        String[] lines = Native.modList(filesDir().getPath()).split("\n");
+        int count = 0;
+        for (final String line : lines) {
+            final String[] f = (line + "\t\t\t").split("\t", -1);
+            if (f[0].isEmpty())
+                continue;
+            count++;
+            final String name = f[0];
+            final boolean on = f[1].equals("1");
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            GradientDrawable box = new GradientDrawable();
+            box.setColor(Color.rgb(0x10, 0x13, 0x1C));
+            box.setCornerRadius(dp(14));
+            row.setBackground(box);
+            row.setPadding(dp(14), dp(10), dp(14), dp(8));
+            row.addView(text(name, 17, on ? GOLD : DIM, heading));
+            if (!f[3].isEmpty())
+                row.addView(text(f[3], 12, f[2].equals("1") ? DIM : RED, body));
+            LinearLayout strip = new LinearLayout(this);
+            strip.setOrientation(LinearLayout.HORIZONTAL);
+            strip.addView(small(on ? "ON" : "OFF", on, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { setMod(name, !on, 0); }
+            }));
+            strip.addView(small("UP", false, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { setMod(name, on, -1); }
+            }));
+            strip.addView(small("DOWN", false, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { setMod(name, on, 1); }
+            }));
+            strip.addView(small("REMOVE", false, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { confirmRemoveMod(name); }
+            }));
+            row.addView(strip);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(0, dp(6), 0, dp(6));
+            side.addView(row, lp);
+        }
+        if (count == 0)
+            side.addView(text("No mods yet.", 14, DIM, body));
+        else if (count > 1)
+            side.addView(text("When two mods change the same file, the one lower in the list wins.", 12, DIM, body));
+        side.addView(button("BACK", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { showHome(); }
+        }));
+        add.requestFocus();
+    }
+
+    private TextView small(String label, boolean lit, View.OnClickListener action) {
+        TextView b = text(label, 13, lit ? BACK : TEXT, heading);
+        StateListDrawable look = new StateListDrawable();
+        look.addState(new int[] {android.R.attr.state_pressed}, shape(Color.WHITE, Color.WHITE));
+        look.addState(new int[] {android.R.attr.state_focused}, shape(lit ? Color.WHITE : Color.rgb(0x33, 0x2C, 0x12), Color.WHITE));
+        look.addState(new int[] {}, shape(lit ? GOLD : PANEL, lit ? GOLD : Color.rgb(0x50, 0x55, 0x66)));
+        b.setBackground(look);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(14), dp(7), dp(14), dp(7));
+        b.setMinWidth(dp(64));
+        b.setFocusable(true);
+        b.setClickable(true);
+        b.setOnClickListener(action);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(8), dp(8), dp(2));
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private void setMod(String name, boolean on, int move) {
+        if (busy)
+            return;
+        boolean ok = Native.modSet(filesDir().getPath(), name, on, move);
+        showMods(ok ? null : "Could not save the mod list.", !ok);
+    }
+
+    private void confirmRemoveMod(final String name) {
+        if (busy)
+            return;
+        new AlertDialog.Builder(this)
+            .setTitle("Remove " + name + "?")
+            .setMessage("This deletes the mod from this phone. To use it again you add it again.")
+            .setPositiveButton("Remove", (d, w) -> {
+                boolean ok = Native.modRemove(filesDir().getPath(), name);
+                showMods(ok ? "Removed " + name + "." : "Could not remove " + name + ".", !ok);
+            })
+            .setNegativeButton("Keep", null)
+            .show();
+    }
+
+    private void pickMod(boolean folder) {
+        if (busy)
+            return;
+        try {
+            Intent pick;
+            if (folder) {
+                pick = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            } else {
+                pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                pick.addCategory(Intent.CATEGORY_OPENABLE);
+                pick.setType("*/*"); // (file managers name zips in several ways; the name is checked afterwards)
+                pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            }
+            startActivityForResult(pick, folder ? PICK_MOD_FOLDER : PICK_MOD);
+        } catch (Exception e) {
+            showMods("This phone has no file chooser to pick files with.", true);
+        }
+    }
+
+    // The mod's name from the picked file's or folder's name, as the PC launcher makes it.
+    private static String modStem(String name, boolean file) {
+        String s = name.replaceAll("[/\\\\:*?\"<>|\\t\\n\\r]", "_");
+        if (file && s.contains("."))
+            s = s.substring(0, s.lastIndexOf('.'));
+        s = s.replaceAll(" \\(\\d+\\)$", ""); // ("Nova (1).zip", a second download: still Nova)
+        if (s.endsWith(" (Switch)"))
+            s = s.substring(0, s.length() - 9);
+        s = s.trim();
+        while (s.startsWith("."))
+            s = s.substring(1);
+        return s.isEmpty() ? "Mod" : s;
+    }
+
+    private interface Source { InputStream open() throws Exception; }
+
+    // Unpacks or copies each pick into files/.mod_install/<name> and hands it to the game's mod finder, off the UI thread.
+    private void addMods(final ArrayList<String> names, final ArrayList<Source> zips, final Uri tree) {
+        if (busy)
+            return;
+        busy = true;
+        showMods("Adding...", false);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final StringBuilder said = new StringBuilder();
+                boolean bad = false;
+                final File tmp = new File(filesDir(), ".mod_install");
+                for (int i = 0; i < names.size(); i++) {
+                    String name = names.get(i), lower = name.toLowerCase(Locale.US), result;
+                    deleteTree(tmp);
+                    try {
+                        if (tree != null) {
+                            File into = new File(tmp, modStem(name, false));
+                            copyTree(tree, DocumentsContract.getTreeDocumentId(tree), into, new long[] {0});
+                            result = Native.modAdopt(filesDir().getPath(), into.getName());
+                        } else if (lower.endsWith(".7z") || lower.endsWith(".rar")) {
+                            result = "error\t" + name + ": only .zip can be opened on the phone. Unpack it (a file manager can) and add the folder.";
+                        } else if (lower.endsWith(".mua3char") || lower.endsWith(".mua3work")) {
+                            result = "error\t" + name + " is a Character Creator project. Save the mod in the Character Creator, then add its zip.";
+                        } else if (lower.endsWith(".nsp") || lower.endsWith(".xci")) {
+                            result = "error\t" + name + " is a game dump: add DLC with INSTALL AGAIN / ADD UPDATE OR DLC.";
+                        } else {
+                            File into = new File(tmp, modStem(name, true));
+                            try (InputStream in = zips.get(i).open()) {
+                                unzip(in, into);
+                            }
+                            result = Native.modAdopt(filesDir().getPath(), into.getName());
+                        }
+                    } catch (Exception e) {
+                        String why = e.getMessage();
+                        result = "error\tCould not add " + name + (why == null || why.isEmpty() ? "." : ": " + why);
+                    }
+                    deleteTree(tmp);
+                    String[] r = (result + "\t").split("\t", -1);
+                    bad |= !r[0].equals("ok");
+                    said.append(said.length() > 0 ? "\n" : "").append(r[1]);
+                }
+                final boolean failed = bad;
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        busy = false;
+                        showMods(said.toString(), failed);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    // A zip from anywhere: entries stay inside `into`, and it stops before the phone's storage runs low.
+    private void unzip(InputStream in, File into) throws Exception {
+        String root = into.getCanonicalPath() + File.separator;
+        into.mkdirs();
+        long room = freeBytes() - (1L << 30), written = 0;
+        int entries = 0;
+        byte[] buf = new byte[1 << 16];
+        try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(in, 1 << 16))) {
+            for (ZipEntry e; (e = zip.getNextEntry()) != null;) {
+                if (++entries > 200000)
+                    throw new Exception("too many files in it");
+                File out = new File(into, e.getName().replace('\\', '/'));
+                if (!out.getCanonicalPath().startsWith(root))
+                    throw new Exception("it has a file path that leads outside the mod");
+                if (e.isDirectory()) {
+                    out.mkdirs();
+                    continue;
+                }
+                out.getParentFile().mkdirs();
+                try (OutputStream o = new FileOutputStream(out)) {
+                    for (int n; (n = zip.read(buf)) > 0;) {
+                        written += n;
+                        if (written > room)
+                            throw new Exception("not enough free storage");
+                        o.write(buf, 0, n);
+                    }
+                }
+            }
+        }
+        if (entries == 0)
+            throw new Exception("it is not a zip file, or it is empty");
+    }
+
+    // A folder picked in the file chooser, copied through the chooser's own access (no storage permission).
+    private void copyTree(Uri tree, String id, File into, long[] written) throws Exception {
+        into.mkdirs();
+        String root = into.getCanonicalPath() + File.separator;
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id);
+        ArrayList<String[]> items = new ArrayList<>();
+        try (Cursor c = getContentResolver().query(children, new String[] {DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null)) {
+            while (c != null && c.moveToNext())
+                items.add(new String[] {c.getString(0), c.getString(1), c.getString(2)});
+        }
+        byte[] buf = new byte[1 << 16];
+        for (String[] it : items) {
+            if (it[1] == null)
+                continue;
+            File out = new File(into, it[1].replaceAll("[/\\\\]", "_"));
+            if (!out.getCanonicalPath().startsWith(root))
+                continue;
+            if (DocumentsContract.Document.MIME_TYPE_DIR.equals(it[2])) {
+                copyTree(tree, it[0], out, written);
+                continue;
+            }
+            try (InputStream in = getContentResolver().openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, it[0]));
+                 OutputStream o = new FileOutputStream(out)) {
+                if (freeBytes() < (1L << 30))
+                    throw new Exception("not enough free storage");
+                for (int n; (n = in.read(buf)) > 0;) {
+                    written[0] += n;
+                    o.write(buf, 0, n);
+                }
+            }
+        }
+    }
+
+    private void takeMods(int request, final ArrayList<Uri> uris) {
+        ArrayList<String> names = new ArrayList<>();
+        ArrayList<Source> zips = new ArrayList<>();
+        if (request == PICK_MOD_FOLDER) {
+            Uri tree = uris.get(0);
+            String id = DocumentsContract.getTreeDocumentId(tree);
+            String name = nameOf(DocumentsContract.buildDocumentUriUsingTree(tree, id));
+            names.add(name);
+            addMods(names, zips, tree);
+            return;
+        }
+        for (final Uri uri : uris) {
+            names.add(nameOf(uri));
+            zips.add(new Source() {
+                @Override
+                public InputStream open() throws Exception { return getContentResolver().openInputStream(uri); }
+            });
+        }
+        addMods(names, zips, null);
     }
 
     // ---------------------------------------------------------------- install: picking
@@ -414,6 +733,11 @@ public class BootActivity extends Activity {
                 uris.add(data.getClipData().getItemAt(i).getUri());
         else if (data.getData() != null)
             uris.add(data.getData());
+        if (request == PICK_MOD || request == PICK_MOD_FOLDER) {
+            if (!uris.isEmpty())
+                takeMods(request, uris);
+            return;
+        }
         String problem = null;
         for (Uri uri : uris) {
             try {
@@ -583,7 +907,9 @@ public class BootActivity extends Activity {
     public void onBackPressed() {
         if (installing)
             confirmCancel();
-        else
+        else if (side != null && !home && !busy)
+            showHome(); // (from the install or mods page)
+        else if (!busy)
             super.onBackPressed();
     }
 
