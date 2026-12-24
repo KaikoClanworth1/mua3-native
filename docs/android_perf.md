@@ -100,3 +100,29 @@ warm (10 minute) measure the goal asks for.
 - **A locked phone:** during a cool-down of more than ten minutes the phone locks itself and a game started then gets
   no surface. Test builds (debuggable) started with `MUA3_OVER_LOCK` show the game above the lock screen; the phone
   stays locked. Players' builds ignore it.
+
+## More scenes, heat at 30 fps, where the GPU time goes: night of 2026-12-23
+
+Same conditions as the table above (cover screen, charger, start at skin 33 C, 150 s + 90 s).
+
+| Scene | Vulkan stage | Scene size | fps avg / worst 5 s / last minute | GPU busy, clock | GPU time a frame | Skin at the end |
+|---|---|---|---|---|---|---|
+| ch 1 ST010 | 4964cfd | 1280x720 | 47.5 / 45.0 / 47.2 | 86 %, 660 MHz | 16.9 ms | 44.6 C (status 2) |
+| ch 1 ST010 | a04b9c8 | 1920x1080 | 25.9 / 24.5 / 26.1 | 93 %, 645 MHz | 39.6 ms | 43.3 C (status 2) |
+| ch 9 ST090 | 4964cfd | 1280x720 | 44.1 / 34.4 / 43.4 | 98 %, 700 MHz | 24.1 ms | 44.9 C (status 3) |
+| ch 2 ST020 | a04b9c8 | 1280x720 | 46.9 / 39.0 / 46.0 | 99 %, 670 MHz | 20.4-21.9 ms | 44.9 C (status 2) |
+| ch 2 ST020, `MUA3_VK_DEPTH_GENERAL=1` | a04b9c8 | 1280x720 | 44.8 / 41.2 / 43.5 | 97 %, 679 MHz | 23.4 ms | 44.8 C (status 2) |
+| ch 2 ST020, capped at 30 fps, 10 min + 2 min | 4964cfd | 1280x720 | 29.8 / 29.1 / 29.8 | 73 %, 525-607 MHz | 22.0 ms | 44.1 C (status 2) |
+
+- **A 30 fps cap does not keep the phone cool.** Skin by minute: 35.7, 37.4, 38.5, 38.9, 39.6, 40.1, 40.6, 41.2, 41.8,
+  41.9, 43.6, 44.3 C. Android lowers the GPU clock to fit the lighter load and the GPU stays three-quarters busy. Heat
+  follows the GPU cost of a frame; a 60 fps lock on a warm phone needs about 10 ms a frame at the 600-700 MHz the phone
+  settles at, against 17-24 ms now.
+- **Resolution:** ch 1 at 1920x1080 takes 39.6 ms of GPU time a frame, at 1280x720 16.9 ms.
+- **Where the time goes** (`MUA3_VK_GPU_TIMES=2`, ST020 at 1280x720): six full-screen draws that test stencil and sample
+  the depth buffer take about 13 of 20-22 ms (7.0 ms for three draws in one piece of the scene pass, then 2.7, 1.8 and
+  1.7 ms for one draw each). The geometry pass of 140 draws takes 2.0 ms and all geometry pieces of the scene pass
+  together under 1 ms. Keeping the scene pass in fewer pieces (`MUA3_VK_DEPTH_GENERAL=1`) therefore gains nothing here.
+- **A start in portrait:** one run started behind the portrait lock screen kept a 1080x2520 swapchain for the whole run
+  (its result is void). Stage a04b9c8 asks the surface's size again after a new swapchain; the case has not come up
+  again, so the fix is not confirmed on the phone.
