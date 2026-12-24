@@ -8,6 +8,9 @@
 #include <cstring>
 #include <iterator>
 #include <thread>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 #ifdef _WIN32
 // (not <windows.h>: its macros collide with names here)
@@ -84,6 +87,42 @@ u64 ContentHash(const void* data, size_t size) {
     r = (r ^ (r >> 29) ^ h[2]) * 0x94D049BB133111EBull;
     r = (r ^ (r >> 31) ^ h[3]) * 0x9E3779B97F4A7C15ull;
     return r ^ (r >> 32);
+}
+
+// A key for bytes that live one frame (a frame's constants: megabytes of them are hashed per frame). Sixteen bytes
+// per multiplication, folded from its 128-bit product; twice ContentHash's speed. Not for anything kept on disk.
+inline u64 Fold128(u64 a, u64 b) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    u64 hi;
+    const u64 lo = _umul128(a, b, &hi);
+    return lo ^ hi;
+#else
+    const unsigned __int128 r = static_cast<unsigned __int128>(a) * b;
+    return u64(r) ^ u64(r >> 64);
+#endif
+}
+u64 FrameHash(const void* data, size_t size) {
+    static constexpr u64 kS[4] = {0xA0761D6478BD642Full, 0xE7037ED1A0B428DBull, 0x8EBC6AF09C88C6E3ull, 0x589965CC75374CC3ull};
+    const u8* p = static_cast<const u8*>(data);
+    u64 h[4] = {kS[0] ^ size, kS[1], kS[2], kS[3]};
+    size_t i = 0;
+    for (; i + 64 <= size; i += 64) {
+        u64 w[8];
+        std::memcpy(w, p + i, 64);
+        for (int k = 0; k < 4; k++)
+            h[k] = Fold128(w[2 * k] ^ h[k], w[2 * k + 1] ^ kS[k]);
+    }
+    for (; i + 16 <= size; i += 16) {
+        u64 w[2];
+        std::memcpy(w, p + i, 16);
+        h[0] = Fold128(w[0] ^ h[0], w[1] ^ kS[1]);
+    }
+    u64 tail[2] = {0, 0};
+    if (i < size)
+        std::memcpy(tail, p + i, size - i);
+    u64 r = Fold128(tail[0] ^ h[0], tail[1] ^ kS[2]);
+    r = Fold128(r ^ h[1], h[2] ^ kS[3]);
+    return Fold128(r ^ h[3], kS[0] ^ size);
 }
 
 bool WritesDepthStencil(const DrawState& m) { return (m.depth_test && m.depth_write) || (m.stencil_test && m.stencil_write_mask); }
@@ -168,6 +207,7 @@ void VulkanRenderer::SetRenderScale(u32 thirds) {
 static constexpr u64 kHeavyBuild = 128 << 10; // bytes of SPIR-V from which a compute kernel counts as a long build
 void VulkanRenderer::StartBuilders() {
     build_sync_ = std::getenv("MUA3_VK_SYNC_BUILD") != nullptr;
+    draw_prof_ = std::getenv("MUA3_VK_DRAW_PROF") != nullptr;
     strip_alpha_test_ = std::getenv("MUA3_VK_KEEP_ALPHA_TEST") == nullptr; // (debug: the old shaders, to compare)
     {
         u32 qn = 0;
@@ -1871,6 +1911,16 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
     static thread_local std::vector<VkWriteDescriptorSet> writes;
     buffers.assign(s.bindings.size(), VkDescriptorBufferInfo{});
     writes.clear();
+    std::chrono::steady_clock::time_point bt0;
+    if (draw_prof_)
+        bt0 = std::chrono::steady_clock::now();
+    auto bpart = [&](u32 i) {
+        if (!draw_prof_)
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        prof_.bind[i] += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(now - bt0).count());
+        bt0 = now;
+    };
     // A constant buffer's bytes are uploaded once per stage, for the block and for its raw view alike.
     struct Uploaded {
         u64 offset = 0;
@@ -1900,6 +1950,16 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
                 cb_hits_++;
                 return u;
             }
+        auto sub = [&](u32 i, std::chrono::steady_clock::time_point& t) {
+            if (!draw_prof_)
+                return;
+            const auto now = std::chrono::steady_clock::now();
+            prof_.bind[i] += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(now - t).count());
+            t = now;
+        };
+        std::chrono::steady_clock::time_point st;
+        if (draw_prof_)
+            st = std::chrono::steady_clock::now();
         SyncGuest(b.address, size, "a constant buffer");
         const u32 avail = std::min(size, b.size);
         static thread_local std::vector<u8> tmp;
@@ -1909,9 +1969,13 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
             G().ReadGpuPartial(b.address, tmp.data(), avail);
             src = tmp.data();
         }
+        sub(3, st);
         // The same bytes as an earlier upload of this frame: that copy serves (most draws share their constants).
-        const u64 key = ContentHash(src, avail) ^ (u64(size) * 0x9E3779B97F4A7C15ull);
+        const u64 key = FrameHash(src, avail) ^ (u64(size) * 0x9E3779B97F4A7C15ull);
+        sub(4, st);
+        prof_.bind[6] += avail;
         if (auto it = cb_cache_.find(key); it != cb_cache_.end() && it->second.second == size) {
+            prof_.bind[7]++;
             u.offset = it->second.first, u.size = size;
             if (by_address)
                 cb_by_address_[akey] = {it->second.first, size, epoch};
@@ -1931,6 +1995,8 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
         if (by_address)
             cb_by_address_[akey] = {off, size, epoch};
         cb_misses_++;
+        sub(5, st);
+        prof_.bind[8] += size;
         u.offset = off, u.size = size;
         return u;
     };
@@ -1946,7 +2012,7 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
                 if (last_drv_valid_ && std::memcmp(drv, last_drv_, kDriverBytes) == 0) {
                     bi = {f.uniform.buffer, last_drv_offset_, kDriverBytes};
                 } else {
-                    const u64 key = ContentHash(drv, kDriverBytes) ^ 0x44525621ull;
+                    const u64 key = FrameHash(drv, kDriverBytes) ^ 0x44525621ull;
                     u64 off;
                     bool have = false;
                     if (auto it = cb_cache_.find(key); it != cb_cache_.end() && it->second.second == kDriverBytes) {
@@ -1994,6 +2060,7 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
             break;
         }
     }
+    bpart(0);
     // A set holding exactly this was written earlier in the frame: use it again.
     u64 key = u64(reinterpret_cast<uintptr_t>(s.layout)) * 0x9E3779B97F4A7C15ull;
     for (size_t k = 0; k < s.bindings.size(); k++) {
@@ -2010,8 +2077,10 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
     }
     if (auto it = set_cache_.find(key); it != set_cache_.end()) {
         set_hits_++;
+        bpart(1);
         return it->second;
     }
+    bpart(1);
     set = AllocSet(s.layout);
     if (!set)
         return VK_NULL_HANDLE;
@@ -2020,6 +2089,7 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
     vkUpdateDescriptorSets(dev_, u32(writes.size()), writes.data(), 0, nullptr);
     set_cache_[key] = set;
     set_misses_++;
+    bpart(2);
     return set;
 }
 
@@ -2157,6 +2227,17 @@ VulkanRenderer::Pipeline* VulkanRenderer::GetPipeline(Shader* vs, Shader* ps, co
 // ================================================================ draw
 void VulkanRenderer::Draw() {
     const ProfScope prof(prof_.draw);
+    // (MUA3_VK_DRAW_PROF: where a draw's time goes, by section; two clock reads per section, so only when asked)
+    std::chrono::steady_clock::time_point part_t0;
+    if (draw_prof_)
+        part_t0 = std::chrono::steady_clock::now();
+    auto part = [&](u32 i) {
+        if (!draw_prof_)
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        prof_.part[i] += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(now - part_t0).count());
+        part_t0 = now;
+    };
     const DrawState& m = G().State();
     DrawCall dr = m.draw;
     auto skip = [&](const char* why) {
@@ -2219,6 +2300,7 @@ void VulkanRenderer::Draw() {
         return skip("shader variant not usable");
     Frame& f = Cur();
 
+    part(0);
     // ---- targets
     Surface* color[8]{};
     u32 color_count = 0;
@@ -2253,6 +2335,7 @@ void VulkanRenderer::Draw() {
         }
     }
 
+    part(1);
     // ---- topology and indices
     VkPrimitiveTopology topology;
     bool convert = false;
@@ -2404,6 +2487,7 @@ void VulkanRenderer::Draw() {
         }
     }
 
+    part(2);
     // ---- vertex layout and data. Each stream is uploaded from the first vertex the draw uses (indexed draws add
     // -min_v to their indices); streams compute kernels wrote are bound from their resident copy.
     static thread_local std::vector<VkVertexInputBindingDescription> vb;
@@ -2492,6 +2576,7 @@ void VulkanRenderer::Draw() {
         vb.push_back({kDefaultAttribBinding, 0, VK_VERTEX_INPUT_RATE_VERTEX});
     const u64 vertex_key = Hash64(vb.data(), vb.size() * sizeof(vb[0])) ^ (Hash64(va.data(), va.size() * sizeof(va[0])) * 31);
 
+    part(3);
     // ---- pipeline
     VkFormat formats[8]{};
     for (u32 i = 0; i < color_count; i++)
@@ -2500,6 +2585,7 @@ void VulkanRenderer::Draw() {
     if (!pipe)
         return; // (still being built, or the driver refused it: logged there)
 
+    part(4);
     // ---- viewport, as the Direct3D renderer computes it; the shader does the flip and the depth range
     const float sx = std::fabs(m.vp_scale[0]), sy = std::fabs(m.vp_scale[1]);
     const float flip = m.vp_scale[1] > 0 ? -1.0f : 1.0f;
@@ -2536,6 +2622,7 @@ void VulkanRenderer::Draw() {
                  depth ? fmt::format("{:#x}/{:#x}", depth->gpu_va, depth->format) : "-", m.blend_enable[0], m.color_mask[0], m.depth_test,
                  m.depth_write, m.depth_func, attrs, streams, cache_vbs ? "" : " (uploaded per draw)");
     }
+    part(5);
     // ---- what the stages sample, made ready before the pass (uploads, copies of targets, layouts)
     static thread_local StageResources vs_res, ps_res;
     StageInput vs_in, ps_in;
@@ -2548,8 +2635,10 @@ void VulkanRenderer::Draw() {
     PrepareStage(*vs, vs_in, drv, vs_res, depth_in_place);
     if (ps)
         PrepareStage(*ps, ps_in, drv, ps_res, depth_in_place);
+    part(6);
     const VkDescriptorSet sets[2] = {BindStage(*vs, vs_in, drv, vs_res), ps ? BindStage(*ps, ps_in, drv, ps_res) : VK_NULL_HANDLE};
 
+    part(7);
     // ---- the pass. The depth target stays bound read-only after a draw sampled it, while draws write no depth.
     if (depth_in_place && depth_general_)
         depth->want_general = true, general_draws_ += depth->general;
@@ -2751,6 +2840,7 @@ void VulkanRenderer::Draw() {
     } else {
         vkCmdDraw(cmd, index_count, 1, cache_vbs ? dr.first : 0, 0);
     }
+    part(8);
     drawn_++;
     const bool use[4] = {depth && m.depth_test, depth && m.depth_test && m.depth_write && !depth_ro, depth && m.stencil_test, depth_in_place};
     for (u32 i = 0; i < 4; i++)
@@ -3079,6 +3169,17 @@ void VulkanRenderer::Present(const PresentInfo& p) {
                            "{:.2f} ms, applying copy-backs {:.2f} ms); {:.2f} MB copied back, {:.2f} MB uploaded to compute buffers",
                  prof_.draw / 6e8, prof_.dispatch / 6e8, prof_.present / 6e8, prof_.wait / 6e8, prof_.apply / 6e8,
                  prof_.readback_bytes / 600.0 / 1048576.0, prof_.upload_bytes / 600.0 / 1048576.0);
+        if (draw_prof_)
+            LOG_INFO("Vulkan", "a frame's draws by section (ms): state and shaders {:.2f}, targets {:.2f}, indices {:.2f}, vertices {:.2f}, pipeline {:.2f}, "
+                               "viewport and driver block {:.2f}, textures made ready {:.2f}, constants and descriptor sets {:.2f}, pass, state and the draw call {:.2f}",
+                     prof_.part[0] / 6e8, prof_.part[1] / 6e8, prof_.part[2] / 6e8, prof_.part[3] / 6e8, prof_.part[4] / 6e8, prof_.part[5] / 6e8,
+                     prof_.part[6] / 6e8, prof_.part[7] / 6e8, prof_.part[8] / 6e8);
+        if (draw_prof_)
+            LOG_INFO("Vulkan", "  of constants and descriptor sets (draws and dispatches): constants uploaded and the writes listed {:.2f}, set looked up {:.2f}, "
+                               "set made and written {:.2f}; inside the first: guest memory made current {:.2f}, bytes hashed {:.2f} ({:.0f} KB a frame), "
+                               "copied {:.2f} ({:.0f} KB a frame); {} a frame found by content after their address missed",
+                     prof_.bind[0] / 6e8, prof_.bind[1] / 6e8, prof_.bind[2] / 6e8, prof_.bind[3] / 6e8, prof_.bind[4] / 6e8, prof_.bind[6] / 600.0 / 1024.0,
+                     prof_.bind[5] / 6e8, prof_.bind[8] / 600.0 / 1024.0, prof_.bind[7] / 600);
         LOG_INFO("Vulkan", "per frame: {} constant uploads ({} served by an earlier one), {} descriptor sets ({} used again); geometry kept: "
                            "{} index lists, {} vertex buffers; device memory {} MB in {} blocks",
                  cb_misses_ / 600, cb_hits_ / 600, set_misses_ / 600, set_hits_ / 600, index_cache_.size(), vertex_cache_.size(),
