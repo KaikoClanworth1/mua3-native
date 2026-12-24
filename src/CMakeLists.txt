@@ -36,6 +36,24 @@ file(GLOB_RECURSE D3D11_SOURCES CONFIGURE_DEPENDS gpu/d3d11/*.cpp gpu/d3d11/*.h)
 add_library(nxcore STATIC ${CORE_SOURCES})
 target_link_libraries(nxcore PUBLIC nxloader mfplat mfreadwrite mfuuid)
 target_compile_options(nxcore PRIVATE /bigobj)
+# Recomp Achievements (RecompLauncher): its small C library, compiled into nxcore when external/RecompAchievements is
+# there (scripts/fetch-deps.sh). Inside nxcore rather than a library of its own, so a player's link of the game needs
+# no extra file. Without it the game builds the same, without achievements.
+set(RLACH ${EXT}/RecompAchievements/sdk)
+if(EXISTS ${RLACH}/src/rl_achievements.c)
+    file(GLOB RLACH_RC ${RLACH}/third_party/rcheevos/src/runtime/*.c ${RLACH}/third_party/rcheevos/src/util/*.c)
+    add_library(rl_achievements OBJECT ${RLACH}/src/rl_achievements.c ${RLACH}/src/rl_ra.c ${RLACH}/src/rl_ra_http.c
+                ${RLACH}/third_party/cjson/cJSON.c ${RLACH_RC})
+    target_include_directories(rl_achievements PRIVATE ${RLACH}/include ${RLACH}/third_party/rcheevos/include
+                               ${RLACH}/third_party/rcheevos/src ${RLACH}/third_party/cjson)
+    target_compile_definitions(rl_achievements PRIVATE RC_DISABLE_LUA _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(rl_achievements PRIVATE /w)
+    target_sources(nxcore PRIVATE $<TARGET_OBJECTS:rl_achievements>)
+    target_include_directories(nxcore PRIVATE ${RLACH}/include)
+    target_compile_definitions(nxcore PRIVATE MUA3_WITH_ACHIEVEMENTS=1)
+else()
+    target_compile_definitions(nxcore PRIVATE MUA3_WITH_ACHIEVEMENTS=0)
+endif()
 # Development only: the dynarmic JIT as a fallback for guest code the recompiler has not covered (MUA3_JIT_FALLBACK=1
 # at run time). Off: the game binary contains no dynarmic code at all (no JIT, no soft-float); uncovered code stops
 # the game with a report. cpu_dynarmic.cpp still names dynarmic's interface types, so the headers stay visible.

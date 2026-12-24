@@ -201,7 +201,7 @@ void Display::GiveUp(const char* what) {
                                  "happens again, please send a report from the launcher.";
         MessageBoxA(nullptr, text.c_str(), "MUA3 Native", MB_ICONERROR | MB_SETFOREGROUND);
     }
-    std::_Exit(3); // (other threads may be inside the driver: no orderly shutdown)
+    std::_Exit(21); // (recomplauncher.json exit_codes names it; other threads may be inside the driver: no orderly shutdown)
 }
 
 bool Display::RecoverDevice() {

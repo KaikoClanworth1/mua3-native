@@ -12,6 +12,7 @@ clone() { # url dir ref
 clone https://github.com/azahar-emu/dynarmic dynarmic a4660158
 clone https://github.com/libsdl-org/SDL SDL release-3.2.24
 clone https://github.com/ocornut/imgui imgui v1.92.4
+clone https://github.com/elripalda/RecompAchievements RecompAchievements v1.2.0 # (optional: achievements in RecompLauncher)
 
 if [ ! -d boost/boost ]; then
     curl -sL -o boost.tar.gz https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.gz
