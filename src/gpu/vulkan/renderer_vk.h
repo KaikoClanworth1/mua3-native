@@ -290,7 +290,8 @@ private:
     Shader* LoadShader(shader::Stage stage, u64 addr, const DrawState& m);
     // The variant of `base` for these vertex attribute kinds and integer texture slots (`base` itself for none).
     Shader* GetVariant(Shader* base, u64 attr_kinds, u32 tex_uint, u32 tex_sint, u32 gmem_windows = 0, u32 fixed_swizzle = 0,
-                       const u32* swizzles = nullptr);
+                       const u32* swizzles = nullptr, bool no_alpha_test = false);
+    bool strip_alpha_test_ = true;
     Shader* BuildShader(shader::Stage stage, const u8* code, size_t size, const shader::TranslateOptions* opt);
     bool Compile(Shader& s, std::string hlsl);
     bool GeometryEmits(u64 addr);
