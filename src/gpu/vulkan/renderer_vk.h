@@ -618,7 +618,9 @@ private:
     // waiting for the GPU, applying copy-backs; bytes copied back and uploaded to resident buffers.
     struct Prof {
         u64 draw = 0, dispatch = 0, present = 0, wait = 0, apply = 0, readback_bytes = 0, upload_bytes = 0;
+        u64 part[9] = {}, bind[9] = {}; // Draw by section, BindStage by section (MUA3_VK_DRAW_PROF)
     } prof_;
+    bool draw_prof_ = false;
     struct ProfScope {
         u64& acc;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
