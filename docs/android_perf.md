@@ -174,3 +174,20 @@ ST020 at 1280x720 on Vulkan stage 41572a9 (59.3 fps, 4.2 % late), the last 100 s
   lowest clock.
 - The draw path of the GPU thread by section (`MUA3_VK_DRAW_PROF=1`, same scene): of 8.0 ms a frame, textures made
   ready 2.1-2.6, constants and descriptor sets 2.2-2.4, pass, state and the draw call 1.6-1.8, the rest under 0.5 each.
+
+## The texture a kernel writes, and story movies: 2026-12-24
+
+- **The late-frame bursts were one texture.** `MUA3_VK_SLOW_LOG=15` (Vulkan stage 8782302) showed the bursts as "textures
+  decoded: 2 (2 again after a write), 6.3 MB" at 17-25 ms a frame, 13 ms of it waiting for the GPU: a 960x540 image a
+  compute kernel of the game writes was read back and decoded on the CPU every frame the kernel ran. Stage ca38d99 fills
+  it on the GPU. ST020 at 1280x720, same build, after second 170: slow frames with a decode of 5 ms or more 17 -> 0,
+  late frames 63 -> 22; a run with the fix: 59.8 fps avg / 59.2 worst 5 s, p99 20.7 ms, 1.9 % late (with a screen
+  recording running).
+- **Left on the GPU thread:** about three presents in 80 s that block for 50-70 ms without waiting for the GPU. With
+  the Vulkan chat.
+- **First fight after an update:** about 25 of the game's compute kernels are translated when first used; with a cold
+  shader cache that stalled one run for 4.2 s (two frames). Once per version.
+- **Story movies** had no decoder on Android (black picture, subtitles only). src/android/video_android.cpp uses the
+  phone's H.264 decoder: 1920x1080 at 2.8 ms a picture.
+- **Test builds after the 0.4.14 release** need `build_apk.py --version-code` above 414000 until master's tag is merged,
+  or Android refuses them as a downgrade.
