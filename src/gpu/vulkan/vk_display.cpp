@@ -262,8 +262,51 @@ bool VkDisplay::PickGpu(std::string& error) {
                  VK_VERSION_MINOR(p.apiVersion), family < 0 ? ", cannot draw to this window" : "");
         if (family < 0)
             continue;
-        if (p.apiVersion < VK_API_VERSION_1_3) {
-            old = fmt::format("{} has Vulkan {}.{}", p.deviceName, VK_VERSION_MAJOR(p.apiVersion), VK_VERSION_MINOR(p.apiVersion));
+        // (MUA3_VK_PRETEND_OLD=1, testing: every card is treated as too old, to see the refusal's lines)
+        static const bool pretend_old = std::getenv("MUA3_VK_PRETEND_OLD") != nullptr;
+        if (p.apiVersion < VK_API_VERSION_1_3 || pretend_old) {
+            // What the renderer uses of Vulkan 1.2 and 1.3, by the extension that gives the same on an older driver:
+            // the log says which of them this driver has, and lists all its extensions, so a report from such a
+            // phone or PC tells what a path for it would have to do without.
+            u32 en = 0;
+            vkEnumerateDeviceExtensionProperties(g, nullptr, &en, nullptr);
+            std::vector<VkExtensionProperties> have(en);
+            vkEnumerateDeviceExtensionProperties(g, nullptr, &en, have.data());
+            have.resize(en);
+            const auto has = [&](const char* name) {
+                for (auto& e : have)
+                    if (!std::strcmp(e.extensionName, name))
+                        return true;
+                return false;
+            };
+            static const struct { const char* name; const char* use; bool needed; } kWanted[] = {
+                {"VK_KHR_dynamic_rendering", "passes without render pass objects", true},
+                {"VK_KHR_create_renderpass2", "needed by dynamic rendering before 1.2", true},
+                {"VK_KHR_depth_stencil_resolve", "needed by dynamic rendering before 1.2", true},
+                {"VK_EXT_extended_dynamic_state", "cull mode, front face, depth and stencil tests set per draw", true},
+                {"VK_EXT_extended_dynamic_state2", "depth bias switched per draw", true},
+                {"VK_KHR_sampler_mirror_clamp_to_edge", "one texture address mode", false},
+                {"VK_EXT_4444_formats", "one 16-bit texture format", false},
+                {"VK_KHR_draw_indirect_count", "not used yet", false},
+            };
+            std::string got, missing, missing_needed;
+            for (auto& w : kWanted) {
+                if (has(w.name)) {
+                    got += fmt::format("{}{}", got.empty() ? "" : ", ", w.name);
+                } else {
+                    missing += fmt::format("{}{} ({}{})", missing.empty() ? "" : ", ", w.name, w.use, w.needed ? "" : "; can be done without");
+                    if (w.needed)
+                        missing_needed += fmt::format("{}{}", missing_needed.empty() ? "" : ", ", w.name);
+                }
+            }
+            LOG_INFO("Vulkan", "{} (driver {:#x}): of what the renderer uses from Vulkan 1.2 and 1.3 it has as extensions: {}; it lacks: {}", p.deviceName,
+                     p.driverVersion, got.empty() ? "none" : got, missing.empty() ? "none" : missing);
+            std::string all;
+            for (auto& e : have)
+                all += fmt::format("{}{}", all.empty() ? "" : " ", e.extensionName);
+            LOG_INFO("Vulkan", "{}: all {} device extensions: {}", p.deviceName, have.size(), all);
+            old = fmt::format("{} has Vulkan {}.{}; as extensions it {}", p.deviceName, VK_VERSION_MAJOR(p.apiVersion), VK_VERSION_MINOR(p.apiVersion),
+                              missing_needed.empty() ? "has all the renderer needs, which this version does not use yet" : "lacks " + missing_needed);
             continue;
         }
         int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 4
