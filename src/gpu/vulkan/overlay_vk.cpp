@@ -5,10 +5,6 @@
 
 namespace gpu {
 
-// (Vulkan 1.3 entry points come from the device: renderer_vk.cpp)
-static PFN_vkCmdBeginRendering pBeginRendering = nullptr;
-static PFN_vkCmdEndRendering pEndRendering = nullptr;
-
 // ================================================================ overlay
 // Rounded boxes and atlas glyphs over the shown frame, alpha-blended. The two shaders are written in the translator's
 // own dialect and go through the same SPIR-V generator as the game's.
@@ -66,10 +62,6 @@ void VulkanRenderer::SetOverlayAtlas(std::vector<u8> pixels, u32 width, u32 heig
 void VulkanRenderer::DrawOverlay(VkCommandBuffer cmd, u32 image_index) {
     if (!overlay_source || overlay_failed_)
         return;
-    if (!pBeginRendering) {
-        pBeginRendering = reinterpret_cast<PFN_vkCmdBeginRendering>(vkGetDeviceProcAddr(dev_, "vkCmdBeginRendering"));
-        pEndRendering = reinterpret_cast<PFN_vkCmdEndRendering>(vkGetDeviceProcAddr(dev_, "vkCmdEndRendering"));
-    }
     const VkExtent2D e = display_.Extent();
     std::vector<OverlayItem> items;
     overlay_source(items, e.width, e.height);
@@ -214,7 +206,7 @@ void VulkanRenderer::DrawOverlay(VkCommandBuffer cmd, u32 image_index) {
     ri.layerCount = 1;
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &ca;
-    pBeginRendering(cmd, &ri);
+    vkCmdBeginRendering(cmd, &ri);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlay_pipeline_);
     const VkViewport viewport{0, 0, float(e.width), float(e.height), 0, 1};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
@@ -224,7 +216,7 @@ void VulkanRenderer::DrawOverlay(VkCommandBuffer cmd, u32 image_index) {
     const VkDeviceSize vo = off;
     vkCmdBindVertexBuffers(cmd, 0, 1, &f.vertex.buffer, &vo);
     vkCmdDraw(cmd, u32(items.size() * 6), 1, 0, 0);
-    pEndRendering(cmd);
+    vkCmdEndRendering(cmd);
 }
 
 } // namespace gpu

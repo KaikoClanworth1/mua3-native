@@ -27,28 +27,6 @@ extern "C" __declspec(dllimport) int __stdcall SetThreadPriority(void* thread, i
 #include "gpu/shader/harvest.h"
 #include "gpu/shader/maxwell_isa.h"
 
-// Vulkan 1.3 entry points: an old loader (and the Android NDK's libvulkan) only exports up to 1.1, so these come from
-// the device.
-static PFN_vkCmdBeginRendering pCmdBeginRendering = nullptr;
-static PFN_vkCmdEndRendering pCmdEndRendering = nullptr;
-static PFN_vkCmdSetCullMode pCmdSetCullMode = nullptr;
-static PFN_vkCmdSetDepthBiasEnable pCmdSetDepthBiasEnable = nullptr;
-static PFN_vkCmdSetDepthCompareOp pCmdSetDepthCompareOp = nullptr;
-static PFN_vkCmdSetDepthTestEnable pCmdSetDepthTestEnable = nullptr;
-static PFN_vkCmdSetDepthWriteEnable pCmdSetDepthWriteEnable = nullptr;
-static PFN_vkCmdSetFrontFace pCmdSetFrontFace = nullptr;
-static PFN_vkCmdSetStencilOp pCmdSetStencilOp = nullptr;
-static PFN_vkCmdSetStencilTestEnable pCmdSetStencilTestEnable = nullptr;
-#define vkCmdBeginRendering pCmdBeginRendering
-#define vkCmdEndRendering pCmdEndRendering
-#define vkCmdSetCullMode pCmdSetCullMode
-#define vkCmdSetDepthBiasEnable pCmdSetDepthBiasEnable
-#define vkCmdSetDepthCompareOp pCmdSetDepthCompareOp
-#define vkCmdSetDepthTestEnable pCmdSetDepthTestEnable
-#define vkCmdSetDepthWriteEnable pCmdSetDepthWriteEnable
-#define vkCmdSetFrontFace pCmdSetFrontFace
-#define vkCmdSetStencilOp pCmdSetStencilOp
-#define vkCmdSetStencilTestEnable pCmdSetStencilTestEnable
 
 namespace gpu {
 
@@ -131,18 +109,6 @@ bool WritesDepthStencil(const DrawState& m) { return (m.depth_test && m.depth_wr
 
 // ================================================================ device helpers
 VulkanRenderer::VulkanRenderer(VkDisplay& display) : display_(display), dev_(display.Device()) {
-    pCmdBeginRendering = reinterpret_cast<PFN_vkCmdBeginRendering>(vkGetDeviceProcAddr(dev_, "vkCmdBeginRendering"));
-    pCmdEndRendering = reinterpret_cast<PFN_vkCmdEndRendering>(vkGetDeviceProcAddr(dev_, "vkCmdEndRendering"));
-    pCmdSetCullMode = reinterpret_cast<PFN_vkCmdSetCullMode>(vkGetDeviceProcAddr(dev_, "vkCmdSetCullMode"));
-    pCmdSetDepthBiasEnable = reinterpret_cast<PFN_vkCmdSetDepthBiasEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetDepthBiasEnable"));
-    pCmdSetDepthCompareOp = reinterpret_cast<PFN_vkCmdSetDepthCompareOp>(vkGetDeviceProcAddr(dev_, "vkCmdSetDepthCompareOp"));
-    pCmdSetDepthTestEnable = reinterpret_cast<PFN_vkCmdSetDepthTestEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetDepthTestEnable"));
-    pCmdSetDepthWriteEnable = reinterpret_cast<PFN_vkCmdSetDepthWriteEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetDepthWriteEnable"));
-    pCmdSetFrontFace = reinterpret_cast<PFN_vkCmdSetFrontFace>(vkGetDeviceProcAddr(dev_, "vkCmdSetFrontFace"));
-    pCmdSetStencilOp = reinterpret_cast<PFN_vkCmdSetStencilOp>(vkGetDeviceProcAddr(dev_, "vkCmdSetStencilOp"));
-    pCmdSetStencilTestEnable = reinterpret_cast<PFN_vkCmdSetStencilTestEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetStencilTestEnable"));
-    if (!pCmdBeginRendering || !pCmdSetCullMode)
-        PANIC("Vulkan: the driver lacks the 1.3 functions the renderer uses");
     vkGetPhysicalDeviceMemoryProperties(display_.Gpu(), &mem_props_);
     limits_ = display_.Properties().limits;
     // Per-frame memory for constants, vertex data and uploads (host-visible, twice: two frames). Smaller where the GPU
@@ -434,7 +400,11 @@ void VulkanRenderer::LoadPipelineCache() {
         vkCreatePipelineCache(dev_, &ci, nullptr, &pipeline_cache_);
     }
     LOG_INFO("Vulkan", "pipeline cache: {} ({} KB)", data.empty() ? "new" : "from an earlier run", data.size() >> 10);
-    refused_path_ = fs::path("shader_cache") / fmt::format("vulkan_refused_{:04x}_{:04x}_{:08x}.txt", p.vendorID, p.deviceID, p.driverVersion);
+    // (per driver: a phone's replacement driver reports the same card; the maker's own driver, id 8, keeps the name
+    // its list had before drivers were told apart)
+    const u32 drv = display_.DriverId();
+    refused_path_ = fs::path("shader_cache") / fmt::format("vulkan_refused_{:04x}_{:04x}_{:08x}{}.txt", p.vendorID, p.deviceID, p.driverVersion,
+                                                           drv == 0 || drv == 8 ? "" : fmt::format("_d{}", drv));
     if (!std::getenv("MUA3_VK_NO_PIPELINE_CACHE")) {
         std::error_code ec;
         if (fs::exists(refused_path_, ec)) {
@@ -792,6 +762,7 @@ void VulkanRenderer::BeginFrame() {
     cb_cache_.clear();
     last_drv_valid_ = false;
     cb_by_address_.clear();
+    sampler_by_entry_.clear(); // (samplers can go between frames)
     set_cache_.clear();
     if (f.queries)
         ReadGpuTimes(f);
@@ -1940,9 +1911,23 @@ void VulkanRenderer::PrepareStage(Shader& s, const StageInput& in, u32* drv, Sta
         VkDescriptorImageInfo& ii = res.images[k];
         ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         if (b.kind == dxbc::SpirvBinding::Sampler) {
-            u32 tsc[8]{};
-            const bool got = have && G().ReadGpu(in.tsc_base + u64((st.handle[use->slot] >> 20) & 0xFFF) * 32, tsc, 32);
-            ii.sampler = got ? GetSampler(tsc, use->shadow) : dummy_sampler_;
+            ii.sampler = dummy_sampler_;
+            if (have) {
+                if (const u64 epoch = G().MemEpoch(); sampler_epoch_ != epoch) {
+                    sampler_by_entry_.clear();
+                    sampler_epoch_ = epoch;
+                }
+                const u64 entry = in.tsc_base + u64((st.handle[use->slot] >> 20) & 0xFFF) * 32;
+                const u64 skey = entry * 2 + (use->shadow ? 1 : 0);
+                if (auto it = sampler_by_entry_.find(skey); it != sampler_by_entry_.end()) {
+                    ii.sampler = it->second;
+                } else {
+                    u32 tsc[8]{};
+                    if (G().ReadGpu(entry, tsc, 32))
+                        ii.sampler = GetSampler(tsc, use->shadow);
+                    sampler_by_entry_[skey] = ii.sampler;
+                }
+            }
             continue;
         }
         u32 swizzle = 0xB1A;
@@ -2285,13 +2270,17 @@ VulkanRenderer::Pipeline* VulkanRenderer::GetPipeline(Shader* vs, Shader* ps, co
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
         cb.attachmentCount = color_count;
         cb.pAttachments = att;
+        // (the last one only where the driver can switch the depth bias per draw; elsewhere the bias is always on
+        // and a draw without one sets it to zero, which gives the same depths)
         const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
                                       VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
                                       VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
                                       VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
                                       VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE};
+        if (!display_.DepthBiasSwitch())
+            rs.depthBiasEnable = VK_TRUE;
         VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-        dy.dynamicStateCount = u32(std::size(dyn));
+        dy.dynamicStateCount = u32(std::size(dyn)) - (display_.DepthBiasSwitch() ? 0 : 1);
         dy.pDynamicStates = dyn;
         VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
         ri.colorAttachmentCount = color_count;
@@ -2886,9 +2875,12 @@ void VulkanRenderer::Draw() {
         vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stencil_masks[2]);
     }
     const u32 bias_on = m.polygon_offset ? 1u : 0u;
-    if (differs(d.bias_on, bias_on))
+    const bool bias_switch = display_.DepthBiasSwitch();
+    if (differs(d.bias_on, bias_on) && bias_switch)
         vkCmdSetDepthBiasEnable(cmd, m.polygon_offset);
-    const float bias[3] = {float(std::lround(m.depth_bias)), display_.Features().depthBiasClamp ? m.depth_bias_clamp : 0.0f, m.slope_scale_depth_bias};
+    const bool biased = bias_switch || m.polygon_offset;
+    const float bias[3] = {biased ? float(std::lround(m.depth_bias)) : 0.0f, biased && display_.Features().depthBiasClamp ? m.depth_bias_clamp : 0.0f,
+                           biased ? m.slope_scale_depth_bias : 0.0f};
     if (differs(d.bias, bias))
         vkCmdSetDepthBias(cmd, bias[0], bias[1], bias[2]);
     bool ccw = m.front_ccw;

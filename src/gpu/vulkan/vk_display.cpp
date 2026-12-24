@@ -15,6 +15,13 @@
 namespace gpu {
 
 namespace {
+// MUA3_VK_PRETEND_OLD=1 (testing): the instance is made for Vulkan 1.1 and every card is treated as a 1.1 one, so the
+// path for older drivers (the 1.3 parts through extensions) runs on a PC, where the validation layer checks it.
+bool PretendOld() {
+    static const bool on = std::getenv("MUA3_VK_PRETEND_OLD") != nullptr;
+    return on;
+}
+
 const char* TypeName(VkPhysicalDeviceType t) {
     switch (t) {
     case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return "integrated";
@@ -59,14 +66,61 @@ bool VkDisplay::HasExtension(const char* name) const {
     return std::find(extensions_.begin(), extensions_.end(), name) != extensions_.end();
 }
 
-bool VkDisplay::Init(SDL_Window* window, std::string& error) {
+// The window's surface: SDL makes it, except with another library's entry point on a phone (SDL would ask the
+// system's library).
+bool VkDisplay::MakeSurface() {
+#ifdef __ANDROID__
+    if (custom_entry_) {
+        void* native = SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
+        if (!native || !vkapi::fn.CreateAndroidSurfaceKHR)
+            return false;
+        VkAndroidSurfaceCreateInfoKHR ci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+        ci.window = static_cast<ANativeWindow*>(native);
+        if (vkCreateAndroidSurfaceKHR(instance_, &ci, nullptr, &surface_) != VK_SUCCESS) {
+            surface_ = VK_NULL_HANDLE;
+            return false;
+        }
+        return true;
+    }
+#endif
+    if (!SDL_Vulkan_CreateSurface(window_, instance_, nullptr, &surface_)) {
+        surface_ = VK_NULL_HANDLE;
+        return false;
+    }
+    return true;
+}
+
+bool VkDisplay::Init(SDL_Window* window, std::string& error, PFN_vkGetInstanceProcAddr entry) {
     window_ = window;
-    if (!LibraryPresent()) {
-        error = "this PC has no Vulkan library (vulkan-1.dll): update the graphics driver";
+    custom_entry_ = entry != nullptr;
+    if (!entry) {
+        if (!LibraryPresent()) {
+            error = "this PC has no Vulkan library (vulkan-1.dll): update the graphics driver";
+            return false;
+        }
+        // (the library SDL loaded for the window)
+        entry = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
+        if (!entry && SDL_Vulkan_LoadLibrary(nullptr))
+            entry = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
+        if (!entry) {
+            error = fmt::format("SDL found no Vulkan library here: {}", SDL_GetError());
+            return false;
+        }
+    }
+    std::string lacking;
+    if (!vkapi::LoadGlobal(entry, lacking)) {
+        error = fmt::format("the Vulkan library lacks {}", lacking);
         return false;
     }
     Uint32 ext_count = 0;
-    const char* const* sdl_exts = SDL_Vulkan_GetInstanceExtensions(&ext_count);
+    const char* const* sdl_exts = nullptr;
+#ifdef __ANDROID__
+    static const char* const kOwnExts[] = {"VK_KHR_surface", "VK_KHR_android_surface"};
+    if (custom_entry_)
+        sdl_exts = kOwnExts, ext_count = 2;
+#endif
+    if (!sdl_exts)
+        sdl_exts = SDL_Vulkan_GetInstanceExtensions(&ext_count);
     if (!sdl_exts) {
         error = fmt::format("SDL has no Vulkan support here: {}", SDL_GetError());
         return false;
@@ -99,7 +153,7 @@ bool VkDisplay::Init(SDL_Window* window, std::string& error) {
     }
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "MUA3 Native";
-    app.apiVersion = VK_API_VERSION_1_3;
+    app.apiVersion = PretendOld() ? VK_API_VERSION_1_1 : VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
     ici.enabledExtensionCount = u32(exts.size());
@@ -108,6 +162,11 @@ bool VkDisplay::Init(SDL_Window* window, std::string& error) {
     ici.ppEnabledLayerNames = layers.data();
     if (const VkResult r = vkCreateInstance(&ici, nullptr, &instance_); r != VK_SUCCESS) {
         error = fmt::format("vkCreateInstance failed ({})", int(r));
+        instance_ = VK_NULL_HANDLE;
+        return false;
+    }
+    if (!vkapi::LoadInstance(instance_, lacking)) {
+        error = fmt::format("the Vulkan library lacks {}", lacking);
         return false;
     }
     if (validating_) {
@@ -120,8 +179,8 @@ bool VkDisplay::Init(SDL_Window* window, std::string& error) {
             fn(instance_, &mi, nullptr, &messenger_);
         LOG_INFO("Vulkan", "validation layer on");
     }
-    if (!SDL_Vulkan_CreateSurface(window_, instance_, nullptr, &surface_)) {
-        error = fmt::format("no Vulkan surface for the window: {}", SDL_GetError());
+    if (!MakeSurface()) {
+        error = fmt::format("no Vulkan surface for the window: {}", custom_entry_ ? "the replacement driver made none" : SDL_GetError());
         return false;
     }
     if (!PickGpu(error))
@@ -156,33 +215,108 @@ bool VkDisplay::Init(SDL_Window* window, std::string& error) {
     features_.fullDrawIndexUint32 = has.fullDrawIndexUint32;
     features_.sampleRateShading = has.sampleRateShading;
     features_.shaderFloat64 = has.shaderFloat64;
-    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    f13.dynamicRendering = VK_TRUE;
-    VkPhysicalDeviceVulkan12Features has12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-    VkPhysicalDeviceFeatures2 has2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    has2.pNext = &has12;
-    vkGetPhysicalDeviceFeatures2(gpu_, &has2);
-    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-    f12.samplerMirrorClampToEdge = has12.samplerMirrorClampToEdge;
-    f12.drawIndirectCount = has12.drawIndirectCount;
-    f12.pNext = &f13;
+    // The feature structures handed to the device, chained as they are filled in.
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f2.features = features_;
-    f2.pNext = &f12;
+    const auto link = [&](auto& s) {
+        s.pNext = f2.pNext;
+        f2.pNext = &s;
+    };
 
-    // Optional device extensions, enabled where the driver lists them (HasExtension tells the renderer).
+    // Device extensions, enabled where the driver lists them (HasExtension tells the renderer).
     u32 n = 0;
     vkEnumerateDeviceExtensionProperties(gpu_, nullptr, &n, nullptr);
     std::vector<VkExtensionProperties> avail(n);
     vkEnumerateDeviceExtensionProperties(gpu_, nullptr, &n, avail.data());
+    avail.resize(n);
     std::vector<const char*> dev_exts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     extensions_ = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-    for (const char* want : {"VK_EXT_custom_border_color", "VK_EXT_index_type_uint8", "VK_EXT_memory_budget"}) {
+    const auto enable = [&](const char* want) {
         for (auto& e : avail)
             if (!std::strcmp(e.extensionName, want)) {
                 dev_exts.push_back(want);
                 extensions_.push_back(want);
+                return true;
             }
+        return false;
+    };
+    for (const char* want : {"VK_EXT_custom_border_color", "VK_EXT_index_type_uint8", "VK_EXT_memory_budget"})
+        enable(want);
+
+    // What the renderer uses of Vulkan 1.2 and 1.3: part of the device from that version on, extensions before it
+    // (PickGpu took an older card only if it lists the ones that cannot be done without).
+    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceDynamicRenderingFeaturesKHR dyn_rendering{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT dyn_state{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT dyn_state2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
+    VkPhysicalDevice4444FormatsFeaturesEXT formats4444{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT};
+    depth_bias_switch_ = mirror_clamp_ = true;
+    if (api_ >= VK_API_VERSION_1_2) {
+        VkPhysicalDeviceVulkan12Features has12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        VkPhysicalDeviceFeatures2 has2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        has2.pNext = &has12;
+        vkGetPhysicalDeviceFeatures2(gpu_, &has2);
+        f12.samplerMirrorClampToEdge = has12.samplerMirrorClampToEdge;
+        f12.drawIndirectCount = has12.drawIndirectCount;
+        mirror_clamp_ = has12.samplerMirrorClampToEdge;
+        link(f12);
+    } else {
+        enable("VK_KHR_create_renderpass2");
+        enable("VK_KHR_depth_stencil_resolve");
+        mirror_clamp_ = enable("VK_KHR_sampler_mirror_clamp_to_edge");
+    }
+    if (api_ >= VK_API_VERSION_1_3) {
+        f13.dynamicRendering = VK_TRUE;
+        link(f13);
+    } else {
+        enable("VK_KHR_dynamic_rendering");
+        dyn_rendering.dynamicRendering = VK_TRUE;
+        link(dyn_rendering);
+        enable("VK_EXT_extended_dynamic_state");
+        dyn_state.extendedDynamicState = VK_TRUE;
+        link(dyn_state);
+        depth_bias_switch_ = false;
+        if (enable("VK_EXT_extended_dynamic_state2")) {
+            VkPhysicalDeviceExtendedDynamicState2FeaturesEXT has{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
+            VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            q.pNext = &has;
+            vkGetPhysicalDeviceFeatures2(gpu_, &q);
+            if (has.extendedDynamicState2) {
+                dyn_state2.extendedDynamicState2 = VK_TRUE;
+                link(dyn_state2);
+                depth_bias_switch_ = true;
+            }
+        }
+        bool f4444 = false;
+        if (enable("VK_EXT_4444_formats")) {
+            VkPhysicalDevice4444FormatsFeaturesEXT has{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT};
+            VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            q.pNext = &has;
+            vkGetPhysicalDeviceFeatures2(gpu_, &q);
+            if (has.formatA4R4G4B4) {
+                formats4444.formatA4R4G4B4 = VK_TRUE;
+                link(formats4444);
+                f4444 = true;
+            }
+        }
+        LOG_INFO("Vulkan", "Vulkan {}.{} driver: the 1.3 parts come from its extensions (depth bias switched per draw: {}, mirror-clamp "
+                           "addressing: {}, 16-bit A4R4G4B4 textures: {})",
+                 VK_VERSION_MAJOR(api_), VK_VERSION_MINOR(api_), depth_bias_switch_ ? "yes" : "no, done with a zero bias",
+                 mirror_clamp_ ? "yes" : "no, mirrored repeat instead", f4444 ? "yes" : "no, such textures are not drawn right");
+    }
+    // The driver behind the card (a replacement driver on a phone reports the same card).
+    driver_id_ = 0;
+    driver_name_.clear();
+    if (api_ >= VK_API_VERSION_1_2 || enable("VK_KHR_driver_properties")) {
+        VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &drv;
+        vkGetPhysicalDeviceProperties2(gpu_, &p2);
+        driver_id_ = u32(drv.driverID);
+        drv.driverName[VK_MAX_DRIVER_NAME_SIZE - 1] = drv.driverInfo[VK_MAX_DRIVER_INFO_SIZE - 1] = 0;
+        driver_name_ = drv.driverName;
+        LOG_INFO("Vulkan", "driver: {} ({}), id {}{}", drv.driverName, drv.driverInfo, driver_id_, custom_entry_ ? ", through a replacement library" : "");
     }
     VkPhysicalDeviceCustomBorderColorFeaturesEXT border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     if (HasExtension("VK_EXT_custom_border_color")) {
@@ -191,13 +325,12 @@ bool VkDisplay::Init(SDL_Window* window, std::string& error) {
         vkGetPhysicalDeviceFeatures2(gpu_, &q);
         border.pNext = nullptr;
         custom_border_ = border.customBorderColors && border.customBorderColorWithoutFormat;
-        f13.pNext = &border;
+        link(border);
     }
     VkPhysicalDeviceIndexTypeUint8FeaturesEXT index8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT};
     if (HasExtension("VK_EXT_index_type_uint8")) {
         index8.indexTypeUint8 = VK_TRUE;
-        index8.pNext = const_cast<void*>(f13.pNext);
-        f13.pNext = &index8;
+        link(index8);
     }
 
     const float priority = 1.0f;
@@ -213,6 +346,11 @@ bool VkDisplay::Init(SDL_Window* window, std::string& error) {
     dci.ppEnabledExtensionNames = dev_exts.data();
     if (const VkResult r = vkCreateDevice(gpu_, &dci, nullptr, &device_); r != VK_SUCCESS) {
         error = fmt::format("vkCreateDevice failed ({})", int(r));
+        device_ = VK_NULL_HANDLE;
+        return false;
+    }
+    if (!vkapi::LoadDevice(device_, api_ < VK_API_VERSION_1_3, lacking)) {
+        error = fmt::format("the graphics driver lacks {}", lacking);
         return false;
     }
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
@@ -262,9 +400,8 @@ bool VkDisplay::PickGpu(std::string& error) {
                  VK_VERSION_MINOR(p.apiVersion), family < 0 ? ", cannot draw to this window" : "");
         if (family < 0)
             continue;
-        // (MUA3_VK_PRETEND_OLD=1, testing: every card is treated as too old, to see the refusal's lines)
-        static const bool pretend_old = std::getenv("MUA3_VK_PRETEND_OLD") != nullptr;
-        if (p.apiVersion < VK_API_VERSION_1_3 || pretend_old) {
+        const u32 api = PretendOld() ? VK_API_VERSION_1_1 : p.apiVersion;
+        if (api < VK_API_VERSION_1_3) {
             // What the renderer uses of Vulkan 1.2 and 1.3, by the extension that gives the same on an older driver:
             // the log says which of them this driver has, and lists all its extensions, so a report from such a
             // phone or PC tells what a path for it would have to do without.
@@ -279,18 +416,20 @@ bool VkDisplay::PickGpu(std::string& error) {
                         return true;
                 return false;
             };
-            static const struct { const char* name; const char* use; bool needed; } kWanted[] = {
-                {"VK_KHR_dynamic_rendering", "passes without render pass objects", true},
-                {"VK_KHR_create_renderpass2", "needed by dynamic rendering before 1.2", true},
-                {"VK_KHR_depth_stencil_resolve", "needed by dynamic rendering before 1.2", true},
-                {"VK_EXT_extended_dynamic_state", "cull mode, front face, depth and stencil tests set per draw", true},
-                {"VK_EXT_extended_dynamic_state2", "depth bias switched per draw", true},
-                {"VK_KHR_sampler_mirror_clamp_to_edge", "one texture address mode", false},
-                {"VK_EXT_4444_formats", "one 16-bit texture format", false},
-                {"VK_KHR_draw_indirect_count", "not used yet", false},
+            // (`core`: the version that has it without the extension)
+            static const struct { const char* name; const char* use; bool needed; u32 core; } kWanted[] = {
+                {"VK_KHR_dynamic_rendering", "passes without render pass objects", true, VK_API_VERSION_1_3},
+                {"VK_KHR_create_renderpass2", "needed by dynamic rendering before 1.2", true, VK_API_VERSION_1_2},
+                {"VK_KHR_depth_stencil_resolve", "needed by dynamic rendering before 1.2", true, VK_API_VERSION_1_2},
+                {"VK_EXT_extended_dynamic_state", "cull mode, front face, depth and stencil tests set per draw", true, VK_API_VERSION_1_3},
+                {"VK_EXT_extended_dynamic_state2", "depth bias switched per draw", false, VK_API_VERSION_1_3},
+                {"VK_KHR_sampler_mirror_clamp_to_edge", "one texture address mode", false, VK_API_VERSION_1_2},
+                {"VK_EXT_4444_formats", "one 16-bit texture format", false, VK_API_VERSION_1_3},
             };
             std::string got, missing, missing_needed;
             for (auto& w : kWanted) {
+                if (api >= w.core)
+                    continue;
                 if (has(w.name)) {
                     got += fmt::format("{}{}", got.empty() ? "" : ", ", w.name);
                 } else {
@@ -305,9 +444,11 @@ bool VkDisplay::PickGpu(std::string& error) {
             for (auto& e : have)
                 all += fmt::format("{}{}", all.empty() ? "" : " ", e.extensionName);
             LOG_INFO("Vulkan", "{}: all {} device extensions: {}", p.deviceName, have.size(), all);
-            old = fmt::format("{} has Vulkan {}.{}; as extensions it {}", p.deviceName, VK_VERSION_MAJOR(p.apiVersion), VK_VERSION_MINOR(p.apiVersion),
-                              missing_needed.empty() ? "has all the renderer needs, which this version does not use yet" : "lacks " + missing_needed);
-            continue;
+            if (api < VK_API_VERSION_1_1 || !missing_needed.empty()) {
+                old = fmt::format("{} has Vulkan {}.{}{}", p.deviceName, VK_VERSION_MAJOR(api), VK_VERSION_MINOR(api),
+                                  missing_needed.empty() ? "" : " and lacks " + missing_needed);
+                continue;
+            }
         }
         int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 4
                     : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 3
@@ -319,11 +460,13 @@ bool VkDisplay::PickGpu(std::string& error) {
             gpu_ = g;
             queue_family_ = u32(family);
             props_ = p;
+            api_ = std::min<u32>(api, VK_API_VERSION_1_3);
         }
     }
     if (!gpu_) {
         error = old.empty() ? "no Vulkan device that can draw to the screen"
-                            : fmt::format("the graphics driver is too old for the Vulkan renderer ({}; the game needs 1.3)", old);
+                            : fmt::format("the graphics driver is too old for the Vulkan renderer ({}; the game needs Vulkan 1.3, or 1.1 "
+                                          "with those extensions)", old);
         return false;
     }
     return true;
@@ -499,10 +642,8 @@ bool VkDisplay::RestoreSurface() {
     if (!surface_ && !SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr))
         return false; // (no native window yet)
 #endif
-    if (!surface_ && !SDL_Vulkan_CreateSurface(window_, instance_, nullptr, &surface_)) {
-        surface_ = VK_NULL_HANDLE;
+    if (!surface_ && !MakeSurface())
         return false;
-    }
     std::string error;
     if (!CreateSwapchain(error)) {
         if (swapchain_failures_++ % 600 == 0) // (every frame while the window is minimised)
@@ -640,16 +781,23 @@ void VkDisplay::Shutdown() {
         presenter_.join();
     }
     DropSurface();
-    if (device_)
+    if (device_ && vkapi::fn.DestroyDevice)
         vkDestroyDevice(device_, nullptr);
     if (messenger_)
         if (auto fn = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(instance_, "vkDestroyDebugUtilsMessengerEXT")))
             fn(instance_, messenger_, nullptr);
-    if (instance_)
+    if (instance_ && vkapi::fn.DestroyInstance)
         vkDestroyInstance(instance_, nullptr);
     device_ = VK_NULL_HANDLE;
     instance_ = VK_NULL_HANDLE;
     messenger_ = VK_NULL_HANDLE;
+    // (as new: Init may be called again, e.g. without a replacement driver that did not start)
+    gpu_ = VK_NULL_HANDLE;
+    queue_ = VK_NULL_HANDLE;
+    extensions_.clear();
+    validating_ = false;
+    job_quit_ = job_pending_ = false;
+    present_result_ = 0;
 }
 
 } // namespace gpu

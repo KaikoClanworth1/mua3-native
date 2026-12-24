@@ -968,12 +968,15 @@ void VulkanRenderer::EmulateCullingGs() {
 
 // Old lists go at the end of a frame: never mid-frame, where a frame's earlier lists would be lost before the draws
 // that read them.
+// Lists no frame has written for two seconds go, a little at a time: every 32 frames once there are a few thousand.
+// (Waiting for 65536 of them made one sweep of 15 to 30 ms every half minute or so on a phone: a late frame.)
 void VulkanRenderer::EvictCullLists() {
-    if (cull_lists_.size() <= 65536)
-        return;
     const u32 now = u32(frame_counter_);
+    if (cull_lists_.size() <= 4096 || now - cull_swept_ < 32)
+        return;
+    cull_swept_ = now;
     for (auto it = cull_lists_.begin(); it != cull_lists_.end();) {
-        if (now - it->second.frame > 8) {
+        if (now - it->second.frame > 120) {
             cull_src_.erase(it->first);
             it = cull_lists_.erase(it);
         } else

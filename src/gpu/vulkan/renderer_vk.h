@@ -23,7 +23,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include <vulkan/vulkan.h>
+#include "gpu/vulkan/vk_api.h"
 
 #include "core/memory.h"
 #include "gpu/dxbc/spirv.h"
@@ -168,6 +168,7 @@ private:
         u64 last_use = 0;
         u64 edge_key = 0;        // of its bytes on its first and last memory page (see GetTexture)
         bool edge_check = false; // a neighbour on one of those pages was written: compare them at the next use
+        u64 checked_epoch = 0;   // Gpu::MemEpoch when its pages' write flags were last looked at (once per epoch and frame)
     };
     struct TexelBuffer { // a typed buffer the shaders fetch from (the guest's buffer textures)
         Buffer buf;
@@ -180,6 +181,7 @@ private:
         // (its decal tables: the rings under the heroes, effects) without the write tracking seeing it.
         std::vector<u8> shadow;
         u64 compared_frame = 0;
+        u64 checked_epoch = 0; // (as Texture::checked_epoch)
         // Rewritten contents go into the same buffer unless commands of the batch being recorded already read it.
         u64 used_batch = 0, out_bytes = 0;
     };
@@ -600,6 +602,7 @@ private:
         u32 frame; // frame_counter_ when it was last written
     };
     std::unordered_map<u64, CullList> cull_lists_;
+    u32 cull_swept_ = 0; // the frame of the last sweep (EvictCullLists)
     struct CullSource {
         u64 addr;       // the culling draw's own indices (the list is those, as u32)
         u32 index_size; // bytes per source index
@@ -616,6 +619,10 @@ private:
     Image dummy_1d_[3], dummy_2d_[3], dummy_3d_[3], dummy_cube_[3]; // by int kind
     std::unordered_map<u32, VkImageView> dummy_views_;
     VkSampler dummy_sampler_ = VK_NULL_HANDLE;
+    // The sampler of a sampler-table entry, by the entry's address, while the memory epoch stays the same: the draws
+    // between two submits read the same few entries again and again.
+    std::unordered_map<u64, VkSampler> sampler_by_entry_;
+    u64 sampler_epoch_ = 0;
     VkDescriptorSetLayout empty_layout_ = VK_NULL_HANDLE;
     std::unordered_map<std::string, int> logged_;
     bool Once(const std::string& what) { return logged_[what]++ == 0; }
