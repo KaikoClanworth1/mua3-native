@@ -46,6 +46,36 @@ void LogDevice() {
              (u64(sysconf(_SC_PHYS_PAGES)) * u64(sysconf(_SC_PAGESIZE))) >> 20);
 }
 
+// The launcher's part of a failed start. start_problem.txt: the game could not start, a headline and then what the
+// player can do; the launcher shows it once. starting.txt: there from the start until the game has run for a minute,
+// so a start that ends without a word (a crash, the system closing the app for memory) is noticed too.
+const char* const kStartProblem = "start_problem.txt";
+const char* const kStarting = "starting.txt";
+
+int StartProblem(const std::string& headline, const std::string& advice) {
+    LOG_ERROR("Main", "the game could not start: {} {}", headline, advice);
+    if (FILE* f = std::fopen(kStartProblem, "w")) {
+        std::fprintf(f, "%s\n%s\n", headline.c_str(), advice.c_str());
+        std::fclose(f);
+    }
+    std::remove(kStarting);
+    return 1;
+}
+
+// A Vulkan start error in the player's words. (The renderer's text names the driver's version in brackets.)
+int VulkanProblem(const std::string& error) {
+    const bool old = error.find("needs 1.3") != std::string::npos;
+    if (!old)
+        return StartProblem("The graphics could not start on this phone.",
+                            "The graphics driver reported: " + error + ". Restarting the phone can help. If it stays, send us the log (mua3.log).");
+    std::string has;
+    if (const size_t a = error.find('('), b = error.find(';'); a != std::string::npos && b != std::string::npos && b > a)
+        has = " (" + error.substr(a + 1, b - a - 1) + ")";
+    return StartProblem("This phone's graphics driver does not support what the game needs yet.",
+                        "The game needs Vulkan 1.3" + has + ". We are working on support for older drivers. Nothing is wrong "
+                        "with your game files, and a system update for the phone may bring a newer driver.");
+}
+
 // Starts the game on the files in the current folder. False: it could not start (the log says why).
 android::Touch g_touch;
 
@@ -55,7 +85,8 @@ bool StartGame(android::VkDisplay& display, const core::Config& cfg) {
         if (!chk.Ok()) {
             for (auto& l : chk.lines)
                 LOG_ERROR("Main", "game data check failed: {}", l);
-            LOG_ERROR("Main", "{}", chk.Message());
+            StartProblem("The game files on this phone did not pass the check.",
+                         chk.Message() + " In the launcher, CHECK THE GAME FILES shows the details; INSTALL AGAIN puts them right.");
             return false;
         }
         LOG_INFO("Main", "game data check: {} checks passed", chk.checks);
@@ -63,7 +94,7 @@ bool StartGame(android::VkDisplay& display, const core::Config& cfg) {
     static core::System sys(cfg); // (lives as long as the process)
     std::string error;
     if (!sys.Load(error)) {
-        LOG_ERROR("Main", "Load failed: {}", error);
+        StartProblem("The game's code could not be loaded.", error + ". Installing the game again from your dump usually puts this right.");
         return false;
     }
     static gpu::VulkanRenderer renderer(display);
@@ -93,6 +124,9 @@ int main(int, char**) {
         return 1;
     common::RotateLog("mua3", 10);
     common::SetLogFile("mua3.log");
+    std::remove(kStartProblem);
+    if (FILE* f = std::fopen(kStarting, "w"))
+        std::fclose(f);
     // The phone's default: the scene at two thirds (1280x720 on a 1080p picture), the HUD and text at full size. At
     // full size the Fold 7 holds the same frame rate but reaches severe heat within minutes (docs/android_perf.md).
     // (A test run's MUA3_VK_SCALE3 wins.)
@@ -102,19 +136,23 @@ int main(int, char**) {
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0"); // (fingers are the on-screen pad, not a mouse)
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {
-        LOG_ERROR("Main", "SDL_Init failed: {}", SDL_GetError());
-        return 1;
+        return StartProblem("The app could not start its screen, sound and controls.", fmt::format("The system reported: {}. Restarting the phone can help.", SDL_GetError()));
     }
     SDL_Window* window = SDL_CreateWindow("MUA3 Native", 1280, 720, SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE);
     if (!window) {
-        LOG_ERROR("Main", "no window: {}", SDL_GetError());
-        return 1;
+        return StartProblem("The app could not open its window.", fmt::format("The system reported: {}. Restarting the phone can help.", SDL_GetError()));
     }
     android::VkDisplay display;
     std::string error;
     if (!display.Init(window, error)) {
-        LOG_ERROR("Main", "Vulkan: {}", error);
-        return 1;
+        return VulkanProblem(error);
+    }
+    // Test builds: the two failed starts a player can meet, to see the launcher's screen for each.
+    if (const char* t = std::getenv("MUA3_TEST_START")) {
+        if (!std::strcmp(t, "vulkan"))
+            return VulkanProblem("the graphics driver is too old for the Vulkan renderer (Adreno (TM) 730 has Vulkan 1.1; the game needs 1.3)");
+        if (!std::strcmp(t, "crash"))
+            PANIC("a test of a start that ends without a reason");
     }
     static core::Config cfg; // (the running game keeps a reference)
     cfg.Load("mua3.ini");
@@ -138,6 +176,10 @@ int main(int, char**) {
     hle::SetAudioOutput([](const s16* pcm, size_t frames) { platform::Audio().Push(pcm, frames); },
                         [] { return platform::Audio().Queued(); });
     const bool running = StartGame(display, cfg);
+    if (!running)
+        return 1; // (StartGame left the reason for the launcher)
+    const auto started = std::chrono::steady_clock::now();
+    bool starting = true;
     static platform::Input input;
     input.Init(core::InputBackend::SDL, cfg.camera_speed, cfg.button_layout);
     input.SetDeadzones(cfg.left_deadzone, cfg.right_deadzone);
@@ -210,6 +252,10 @@ int main(int, char**) {
         }
         // (the renderer shows the game's frames from its own thread; this one only handles events)
         SDL_Delay(foreground ? 8 : 50);
+        if (starting && std::chrono::steady_clock::now() - started > std::chrono::seconds(60)) {
+            starting = false;
+            std::remove(kStarting);
+        }
         (void)frame;
         if (running && std::chrono::steady_clock::now() >= next_dump && std::getenv("MUA3_WATCH")) {
             next_dump += std::chrono::seconds(15);

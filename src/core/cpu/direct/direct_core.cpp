@@ -291,6 +291,18 @@ u64 EsrOf(const ucontext_t* uc) {
 }
 } // namespace
 
+static std::atomic<unsigned> g_thread_counts[2][512];
+static inline void CountHere(int kind) {
+    g_thread_counts[kind][unsigned(gettid()) & 511].fetch_add(1, std::memory_order_relaxed);
+}
+static std::atomic<unsigned> g_call_counts[256];
+unsigned CallCount(unsigned number) {
+    return g_call_counts[number & 255].load(std::memory_order_relaxed);
+}
+unsigned ThreadCount(int kind, int tid) {
+    return g_thread_counts[kind & 1][unsigned(tid) & 511].load(std::memory_order_relaxed);
+}
+
 void SetFaultHandler(FaultHandler handler) {
     g_fault_handler = handler;
     InstallSignals();
@@ -593,6 +605,8 @@ extern "C" int mua3_svc_entry(cpu::direct::Ctx* c) {
     c->st.pc = next;
     switch (r->kind) {
     case Kind::Svc:
+        CountHere(1);
+        g_call_counts[r->arg & 255].fetch_add(1, std::memory_order_relaxed);
         core.ServiceRequests();
         core.cb_.svc(r->arg);
         break;
@@ -634,6 +648,7 @@ extern "C" void mua3_signal_handler(int sig, siginfo_t* info, void* ucv) {
     if (sig == SIGSEGV && g_fault_handler) {
         const u64 esr = EsrOf(uc);
         const bool data_abort = (esr >> 26) == 0x24 || (esr >> 26) == 0x25;
+        CountHere(0);
         if (g_fault_handler(addr, data_abort && (esr & 0x40)))
             return;
     }

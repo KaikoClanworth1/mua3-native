@@ -80,6 +80,7 @@ public class BootActivity extends Activity {
     private String updateError = "";
     private File updateTestApi;     // test builds: a saved answer in place of GitHub's
     private String updateTestCurrent; // test builds: in place of this build's version
+    private int testVulkan;           // test builds: in place of the phone's Vulkan version (extra vulkan_version)
     private boolean updateTestDry;    // test builds: download and check, then stop before Android's installer
 
     @Override
@@ -110,6 +111,7 @@ public class BootActivity extends Activity {
                 updateTestApi = new File(extras.getString("update_api"));
             updateTestCurrent = extras.getString("update_current");
             updateTestDry = extras.getBoolean("update_dry", false);
+            testVulkan = extras.getInt("vulkan_version", 0);
         }
         buildFrame();
         if (android.os.Build.VERSION.SDK_INT >= 33)
@@ -273,7 +275,118 @@ public class BootActivity extends Activity {
         Intent game = new Intent(this, GameActivity.class);
         if (testBuild() && getIntent().getExtras() != null)
             game.putExtras(getIntent().getExtras());
+        new File(filesDir(), "start_problem.txt").delete();
+        new File(filesDir(), "starting.txt").delete();
         startActivity(game);
+    }
+
+    // ---------------------------------------------------------------- a start that failed
+
+    // The game says why it could not start (start_problem.txt: a headline, then what to do), or it ended while
+    // starting without saying anything (starting.txt is still there and its process is gone). Shown once.
+    private boolean showStartProblem() {
+        File problem = new File(filesDir(), "start_problem.txt"), starting = new File(filesDir(), "starting.txt");
+        String head, body;
+        if (problem.exists()) {
+            String[] lines = readText(problem, 4000).split("\n", 2);
+            head = lines[0].trim();
+            body = lines.length > 1 ? lines[1].trim() : "";
+            problem.delete();
+            starting.delete();
+            if (head.isEmpty())
+                return false;
+        } else if (starting.exists() && !gameRunning()) {
+            starting.delete();
+            head = "The game stopped while it was starting.";
+            String last = lastLogError();
+            android.app.ActivityManager.MemoryInfo mem = new android.app.ActivityManager.MemoryInfo();
+            ((android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(mem);
+            body = (last.isEmpty()
+                    ? "It did not say why. Close other apps and try again: the system closes an app that needs more memory than is free"
+                            + String.format(Locale.US, " (this phone has %.1f GB, %.1f GB free now).", mem.totalMem / 1e9, mem.availMem / 1e9)
+                    : "The last error in its log: " + last)
+                    + "\n\nIf it keeps happening, send us the log: Android/data/" + getPackageName() + "/files/mua3.log";
+        } else {
+            return false;
+        }
+        home = false;
+        side.removeAllViews();
+        status.setText(head);
+        status.setTextColor(RED);
+        side.addView(text(body, 14, TEXT, body()));
+        TextView back = button("BACK", true, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { showHome(); }
+        });
+        side.addView(back);
+        back.requestFocus();
+        return true;
+    }
+
+    private Typeface body() { return body; }
+
+    private boolean gameRunning() {
+        try {
+            for (android.app.ActivityManager.RunningAppProcessInfo p : ((android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE)).getRunningAppProcesses())
+                if (p.processName != null && p.processName.endsWith(":game"))
+                    return true;
+        } catch (Exception e) {
+            // (no list: take it as gone)
+        }
+        return false;
+    }
+
+    private static String readText(File f, int max) {
+        try (FileInputStream in = new FileInputStream(f)) {
+            long skip = f.length() - max;
+            if (skip > 0)
+                in.skip(skip);
+            byte[] b = new byte[max];
+            int n = 0, r;
+            while (n < max && (r = in.read(b, n, max - n)) > 0)
+                n += r;
+            return new String(b, 0, n, "UTF-8");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    // The newest error line of the game's log, without its time and thread.
+    private String lastLogError() {
+        String[] lines = readText(new File(filesDir(), "mua3.log"), 16000).split("\n");
+        for (int i = lines.length - 1; i >= 0; i--) {
+            int at = Math.max(lines[i].indexOf("[ERROR]"), lines[i].indexOf("[FATAL]"));
+            if (at >= 0) {
+                String s = lines[i].substring(at + 7).trim();
+                int close = s.indexOf(']');
+                if (s.startsWith("[") && close > 0)
+                    s = s.substring(close + 1).trim();
+                return s.length() > 300 ? s.substring(0, 300) + "..." : s;
+            }
+        }
+        return "";
+    }
+
+    // The Vulkan version the phone's graphics driver offers, as the system lists it (0x403000 = 1.3), 0 = none listed.
+    private int vulkanVersion() {
+        try {
+            for (android.content.pm.FeatureInfo f : getPackageManager().getSystemAvailableFeatures())
+                if ("android.hardware.vulkan.version".equals(f.name))
+                    return f.version;
+        } catch (Exception e) {
+            // (no list)
+        }
+        return 0;
+    }
+
+    // Before PLAY or an install of 17 GB: a phone whose driver is older than the game needs is told so.
+    private void addVulkanNote() {
+        int v = testVulkan != 0 ? testVulkan : vulkanVersion();
+        if (v >= 0x403000)
+            return;
+        String has = v == 0 ? "does not list Vulkan" : "has Vulkan " + (v >> 22) + "." + ((v >> 12) & 0x3ff);
+        side.addView(text("This phone's graphics driver " + has + ". The game needs Vulkan 1.3 and will most likely not start here yet. "
+                + "We are working on support for older drivers." + (hasGame() ? "" : " You may want to wait before installing the game (about 17 GB)."), 13, RED, body));
     }
 
     // ---------------------------------------------------------------- home
@@ -287,6 +400,7 @@ public class BootActivity extends Activity {
         status.setText(have ? "The game is installed." : marker().exists() ? "The last install did not finish. Install the game again to play." : "The game is not installed yet.\nYou need your own dump of it (.nsp or .xci) and the prod.keys of your console, on this phone.");
         status.setTextColor(TEXT);
         addUpdateRow();
+        addVulkanNote();
         TextView playButton = button("PLAY", true, new View.OnClickListener() {
             @Override
             public void onClick(View v) { play(); }
@@ -1163,7 +1277,7 @@ public class BootActivity extends Activity {
     protected void onResume() {
         super.onResume();
         // Back from the game: Play may have become possible, or the screen is still the home screen.
-        if (side != null && home && !busy)
+        if (side != null && home && !busy && !showStartProblem())
             showHome();
     }
 

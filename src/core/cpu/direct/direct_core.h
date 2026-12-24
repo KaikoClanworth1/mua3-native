@@ -24,6 +24,11 @@ static_assert(offsetof(Ctx, stub_ret) == 888);
 using FaultHandler = bool (*)(std::uintptr_t address, bool write);
 void SetFaultHandler(FaultHandler handler);
 
+// Test counters (MUA3_LATE_LOG): how often a thread left the game's code, by the low 9 bits of its thread id.
+// kind 0 = memory faults taken, 1 = system calls.
+unsigned ThreadCount(int kind, int tid);
+unsigned CallCount(unsigned number); // system calls with this number, all threads
+
 // The calling thread's guest context, or null on a thread that runs no guest code.
 Ctx* CurrentCtx();
 

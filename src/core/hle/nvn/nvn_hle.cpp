@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdlib>
 #ifndef _WIN32
+#include "core/cpu/direct/direct_core.h"
 #include <dirent.h>
 #include <cstdio>
 #include <map>
@@ -1611,6 +1612,18 @@ void WindowAcquireTexture(State& s) {
 // MUA3_LATE_LOG=1 (tests): for a frame over 22 ms, which threads used the most CPU in it and what the same threads used
 // in the frame before, which tells work that ran long (and whose) from a wait that ended late. Called by the
 // presenting thread once a frame; reads every thread's CPU clock (about 40 short system calls a frame).
+// Nanoseconds a thread has waited for a core while ready to run (the kernel's count).
+static double RunDelayMs(int tid) {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/schedstat", tid);
+    unsigned long long run = 0, wait = 0;
+    if (FILE* f = std::fopen(path, "r")) {
+        if (std::fscanf(f, "%llu %llu", &run, &wait) != 2)
+            wait = 0;
+        std::fclose(f);
+    }
+    return double(wait) / 1e6;
+}
 static void LateFrameLog(double wall) {
     static const bool on = std::getenv("MUA3_LATE_LOG") != nullptr;
     if (!on)
@@ -1618,6 +1631,10 @@ static void LateFrameLog(double wall) {
     struct T {
         std::string name;
         double last = 0, cur = 0, prev = 0; // CPU ms: clock at the last present, used in this frame, in the one before
+        int tid = 0;
+        unsigned n_last[2]{}, n_cur[2]{}, n_prev[2]{}; // memory faults and system calls, the same way
+        bool watch = false;                            // the game's main thread and the GPU thread: waits for a core too
+        double w_last = 0, w_cur = 0, w_prev = 0;
     };
     static std::map<int, T> threads;
     static int frame = 0, shown = 0;
@@ -1636,6 +1653,8 @@ static void LateFrameLog(double wall) {
                     std::fclose(f);
                 }
                 threads[tid].name = name;
+                threads[tid].tid = tid;
+                threads[tid].watch = !std::strcmp(name, "g:main") || !std::strcmp(name, "GPU");
             }
             closedir(dir);
         }
@@ -1655,15 +1674,45 @@ static void LateFrameLog(double wall) {
         t.cur = t.last ? now - t.last : 0;
         t.last = now;
         all += t.cur;
+        for (int k = 0; k < 2; k++) {
+            const unsigned n = ::cpu::direct::ThreadCount(k, t.tid);
+            t.n_prev[k] = t.n_cur[k];
+            t.n_cur[k] = n - t.n_last[k];
+            t.n_last[k] = n;
+        }
+        if (t.watch) {
+            const double w = RunDelayMs(t.tid);
+            t.w_prev = t.w_cur;
+            t.w_cur = t.w_last ? w - t.w_last : 0;
+            t.w_last = w;
+        }
         top.emplace_back(t.cur, &t);
         ++it;
+    }
+    static unsigned c_last[256], c_cur[256], c_prev[256];
+    for (unsigned i = 0; i < 256; i++) {
+        const unsigned n = ::cpu::direct::CallCount(i);
+        c_prev[i] = c_cur[i];
+        c_cur[i] = n - c_last[i];
+        c_last[i] = n;
     }
     if (wall > 22 && wall < 100 && shown < 600) {
         shown++;
         std::sort(top.begin(), top.end(), [](auto& x, auto& y) { return x.first > y.first; });
         std::string s;
         for (size_t i = 0; i < top.size() && i < 5; i++)
-            s += fmt::format(" {} {:.1f} ({:.1f})", top[i].second->name, top[i].first, top[i].second->prev);
+        {
+            const T& t = *top[i].second;
+            s += fmt::format(" {} {:.1f} ({:.1f})", t.name, top[i].first, t.prev);
+            if (t.n_cur[0] + t.n_prev[0] + t.n_cur[1] + t.n_prev[1])
+                s += fmt::format(" [faults {} ({}), calls {} ({})]", t.n_cur[0], t.n_prev[0], t.n_cur[1], t.n_prev[1]);
+            if (t.watch)
+                s += fmt::format(" [waited for a core {:.1f} ({:.1f})]", t.w_cur, t.w_prev);
+        }
+        s += "; system calls by number:";
+        for (unsigned i = 0; i < 256; i++)
+            if (c_cur[i] >= 20 || c_cur[i] >= c_prev[i] + 10)
+                s += fmt::format(" {:#x}: {} ({})", i, c_cur[i], c_prev[i]);
         LOG_INFO("NVN", "late frame: {:.1f} ms after one of {:.1f}; CPU ms of all threads {:.1f}; most (and in the frame before):{}", wall, wall_prev, all, s);
     }
     wall_prev = wall;
