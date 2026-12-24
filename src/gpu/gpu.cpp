@@ -8,9 +8,11 @@
 #include <vector>
 
 #include <windows.h>
+#ifdef _WIN32
 #include <dbghelp.h>
 #include <tlhelp32.h>
 #pragma comment(lib, "dbghelp.lib")
+#endif
 
 #include "core/memory.h"
 #include "gpu/renderer.h"
@@ -143,6 +145,15 @@ Gpu::~Gpu() {
         watchdog_.join();
 }
 
+#ifndef _WIN32
+// (host stacks of other threads: not on Android yet)
+struct ThreadStack {};
+static int WalkStack(HANDLE, DWORD64 (&)[24]) { return 0; }
+static std::string StackText(const DWORD64*, int, const char*) { return " (not available on this system)"; }
+static std::vector<ThreadStack> WalkAllThreads(DWORD, DWORD) { return {}; }
+static std::string AllThreadText(const std::vector<ThreadStack>&) { return {}; }
+static DWORD GetThreadId(HANDLE) { return 0; }
+#else
 // ---------------------------------------------------------------- watchdog stacks
 // A thread's host stack: raw return addresses while it is suspended (it may hold the heap or loader lock, so nothing
 // here allocates or names), named by StackText after it runs again.
@@ -263,6 +274,8 @@ static std::string AllThreadText(const std::vector<ThreadStack>& ts) {
     return out;
 }
 
+#endif // _WIN32
+
 void Gpu::WatchdogMain() {
     SetThreadDescription(GetCurrentThread(), L"GPU watchdog");
     // A stall: no job finished for 5 s while one runs or some wait in the queue (a thread stuck in a job, or one that
@@ -273,11 +286,19 @@ void Gpu::WatchdogMain() {
     bool all_dumped = false; // this stall's every-thread dump was written
     // the thread's CPU time beside its stack: climbing with a stack that does not move is a spin, flat is a wait
     auto cpu_s = [&] {
+#ifndef _WIN32
+        clockid_t clock;
+        timespec ts{};
+        if (pthread_getcpuclockid(thread_.native_handle(), &clock) != 0 || clock_gettime(clock, &ts) != 0)
+            return 0.0;
+        return double(ts.tv_sec) + double(ts.tv_nsec) / 1e9;
+#else
         FILETIME c, e, k, u;
         if (!GetThreadTimes(static_cast<HANDLE>(thread_.native_handle()), &c, &e, &k, &u))
             return 0.0;
         auto v = [](const FILETIME& f) { return double((u64(f.dwHighDateTime) << 32) | f.dwLowDateTime) / 1e7; };
         return v(k) + v(u);
+#endif
     };
     while (running_) {
         Sleep(500);
@@ -301,7 +322,7 @@ void Gpu::WatchdogMain() {
         if (s < next_report)
             continue;
         next_report = s < 10 ? 10 : s * 2; // at 5 s, 10 s, 20 s, 40 s ...
-        HANDLE th = static_cast<HANDLE>(thread_.native_handle());
+        HANDLE th = (HANDLE)thread_.native_handle();
         DWORD64 pcs[24];
         const int n = WalkStack(th, pcs);
         // At the first report of a stall, every other thread too (once per stall): the GPU thread is usually blocked

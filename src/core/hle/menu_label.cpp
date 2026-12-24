@@ -25,6 +25,11 @@ Mask Render(const std::wstring& text, const wchar_t* face, int weight, bool ital
     Mask m;
     m.w = w, m.h = h;
     m.a.assign(size_t(w) * h, 0);
+#ifndef _WIN32
+    // (no text renderer on this system yet: an empty picture, which callers treat as "the font cannot draw it")
+    (void)text, (void)face, (void)weight, (void)italic, (void)px, (void)x, (void)y;
+    return m;
+#else
     HDC dc = CreateCompatibleDC(nullptr);
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
@@ -56,6 +61,7 @@ Mask Render(const std::wstring& text, const wchar_t* face, int weight, bool ital
     DeleteObject(bmp);
     DeleteDC(dc);
     return m;
+#endif
 }
 
 // Ink rows/columns (coverage > 1/4).

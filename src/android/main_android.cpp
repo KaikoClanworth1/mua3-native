@@ -1,0 +1,191 @@
+// MUA3 Native on Android: the game's entry, called by SDL's activity (android/java/.../GameActivity.java).
+// So far (docs/android_plan.md, steps 1-3): the window with its Vulkan swapchain, and the game running beside it
+// with the Vulkan renderer (gpu/vulkan).
+#include <atomic>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+
+#include <chrono>
+#include <string>
+#include <thread>
+
+#include <sys/system_properties.h>
+#include <unistd.h>
+
+#include "android/touch.h"
+#include "android/vk_display.h"
+#include "common/common.h"
+#include "common/crash.h"
+#include "core/config.h"
+#include "core/hle/audio_output.h"
+#include "core/kernel/kernel.h"
+#include "core/system.h"
+#include "gpu/gpu.h"
+#include "gpu/nvn_encoder.h"
+#include "gpu/vulkan/renderer_vk.h"
+#include "loader/verify.h"
+#include "platform/platform.h"
+
+namespace {
+
+std::string Prop(const char* name) {
+    char v[PROP_VALUE_MAX]{};
+    __system_property_get(name, v);
+    return v;
+}
+
+void LogDevice() {
+    LOG_INFO("Main", "MUA3 Native {} on {} {} (Android {}, SDK {}), chip {} {}", common::Version(), Prop("ro.product.manufacturer"),
+             Prop("ro.product.model"), Prop("ro.build.version.release"), Prop("ro.build.version.sdk"),
+             Prop("ro.soc.manufacturer"), Prop("ro.soc.model"));
+    LOG_INFO("Main", "memory pages {} KB, {} CPUs, {} MB of RAM", sysconf(_SC_PAGESIZE) >> 10, sysconf(_SC_NPROCESSORS_ONLN),
+             (u64(sysconf(_SC_PHYS_PAGES)) * u64(sysconf(_SC_PAGESIZE))) >> 20);
+}
+
+// Starts the game on the files in the current folder. False: it could not start (the log says why).
+android::Touch g_touch;
+
+bool StartGame(android::VkDisplay& display, const core::Config& cfg) {
+    if (!std::getenv("MUA3_SKIP_DATA_CHECK")) {
+        const loader::DataCheck chk = loader::CheckGameData(cfg.game_dir, true);
+        if (!chk.Ok()) {
+            for (auto& l : chk.lines)
+                LOG_ERROR("Main", "game data check failed: {}", l);
+            LOG_ERROR("Main", "{}", chk.Message());
+            return false;
+        }
+        LOG_INFO("Main", "game data check: {} checks passed", chk.checks);
+    }
+    static core::System sys(cfg); // (lives as long as the process)
+    std::string error;
+    if (!sys.Load(error)) {
+        LOG_ERROR("Main", "Load failed: {}", error);
+        return false;
+    }
+    static gpu::VulkanRenderer renderer(display);
+    // The on-screen controls: drawn by the renderer over each frame, labelled with the launcher's font (an asset).
+    if (size_t size = 0; void* ttf = SDL_LoadFile("fonts/Exo2-ExtraBoldItalic.ttf", &size)) {
+        if (g_touch.LoadFont(static_cast<const u8*>(ttf), size))
+            renderer.SetOverlayAtlas(g_touch.AtlasPixels(), g_touch.AtlasWidth(), g_touch.AtlasHeight());
+        SDL_free(ttf);
+    } else {
+        LOG_WARN("Main", "the controls' font is missing ({}): no labels", SDL_GetError());
+    }
+    renderer.overlay_source = [](std::vector<gpu::VulkanRenderer::OverlayItem>& out, u32 w, u32 h) { g_touch.Draw(out, w, h); };
+    gpu::G().SetRenderer(&renderer);
+    gpu::InstallNvnEncoder(gpu::G());
+    sys.Start();
+    return true;
+}
+
+} // namespace
+
+int main(int, char**) {
+    const char* folder = std::getenv("MUA3_FOLDER");
+    if (!folder || chdir(folder) != 0)
+        return 1;
+    common::RotateLog("mua3", 10);
+    common::SetLogFile("mua3.log");
+    LogDevice();
+
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0"); // (fingers are the on-screen pad, not a mouse)
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {
+        LOG_ERROR("Main", "SDL_Init failed: {}", SDL_GetError());
+        return 1;
+    }
+    SDL_Window* window = SDL_CreateWindow("MUA3 Native", 1280, 720, SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE);
+    if (!window) {
+        LOG_ERROR("Main", "no window: {}", SDL_GetError());
+        return 1;
+    }
+    android::VkDisplay display;
+    std::string error;
+    if (!display.Init(window, error)) {
+        LOG_ERROR("Main", "Vulkan: {}", error);
+        return 1;
+    }
+    static core::Config cfg; // (the running game keeps a reference)
+    cfg.Load("mua3.ini");
+    platform::Audio().Init(core::AudioBackend::SDL, cfg.mute ? 0 : cfg.volume);
+    hle::SetAudioOutput([](const s16* pcm, size_t frames) { platform::Audio().Push(pcm, frames); },
+                        [] { return platform::Audio().Queued(); });
+    const bool running = StartGame(display, cfg);
+    static platform::Input input;
+    input.Init(core::InputBackend::SDL, cfg.camera_speed, cfg.button_layout);
+    input.SetDeadzones(cfg.left_deadzone, cfg.right_deadzone);
+    platform::g_extra_player1_input = [](hle::hid::PadInput& pad) { return g_touch.Fill(pad); };
+
+    // SDL does not queue the app's life cycle events: they only reach an event watcher, called on this thread from
+    // inside the event pump (which then blocks while the app is off the screen).
+    struct Life {
+        android::VkDisplay* display;
+        core::Config* cfg;
+        std::atomic<bool> foreground{true};
+    };
+    static Life life;
+    life.display = &display;
+    life.cfg = &cfg;
+    SDL_AddEventWatch(
+        [](void*, SDL_Event* e) -> bool {
+            if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) { // the surface goes away with the screen (home, lock)
+                life.foreground = false;
+                life.display->SetForeground(false);
+                g_touch.ReleaseAll();
+                platform::Audio().SetVolume(0);
+                LOG_INFO("Main", "to the background");
+            } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+                life.foreground = true;
+                life.display->SetForeground(true);
+                platform::Audio().SetVolume(life.cfg->mute ? 0 : life.cfg->volume);
+                LOG_INFO("Main", "to the foreground");
+            }
+            return true;
+        },
+        nullptr);
+    bool quit = false;
+    std::atomic<bool>& foreground = life.foreground;
+    u64 frame = 0;
+    auto next_dump = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (!quit) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            switch (e.type) {
+            case SDL_EVENT_QUIT:
+            case SDL_EVENT_TERMINATING:
+                quit = true;
+                break;
+            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+                LOG_INFO("Main", "window is now {}x{} pixels", e.window.data1, e.window.data2);
+                display.WindowResized();
+                break;
+            case SDL_EVENT_FINGER_DOWN:
+            case SDL_EVENT_FINGER_MOTION:
+            case SDL_EVENT_FINGER_UP:
+            case SDL_EVENT_FINGER_CANCELED: {
+                int w = 1, h = 1;
+                SDL_GetWindowSizeInPixels(window, &w, &h);
+                g_touch.OnEvent(e, w, h);
+                break;
+            }
+            default:
+                break;
+            }
+        }
+        if (running) {
+            int pads = 0;
+            SDL_free(SDL_GetGamepads(&pads));
+            g_touch.SetControllerConnected(pads > 0);
+            input.Update(foreground);
+        }
+        // (the renderer shows the game's frames from its own thread; this one only handles events)
+        SDL_Delay(foreground ? 8 : 50);
+        (void)frame;
+        if (running && std::chrono::steady_clock::now() >= next_dump && std::getenv("MUA3_WATCH")) {
+            next_dump += std::chrono::seconds(15);
+            core::Sys().Kern().DumpAllThreads();
+        }
+    }
+    LOG_INFO("Main", "closing");
+    _exit(0); // (game threads are still running: no orderly teardown yet)
+}

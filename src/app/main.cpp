@@ -39,11 +39,13 @@
 #include "gpu/shader/harvest.h"
 #include "gpu/gpu.h"
 #include "gpu/nvn_encoder.h"
+#include "gpu/vulkan/renderer_vk.h"
 #include "platform/platform.h"
 
 namespace {
 
 gpu::D3D11Renderer* g_renderer = nullptr;
+gpu::VulkanRenderer* g_vk_renderer = nullptr; // (MUA3_RENDERER=vulkan: g_renderer and g_display stay null)
 // "Graphics device was reset" toast after a device-lost recovery (platform::Display::RecoverDevice), until then.
 std::chrono::steady_clock::time_point g_device_toast_until{};
 platform::Display* g_display = nullptr;
@@ -64,8 +66,8 @@ ImVec2 UiVec(float x, float y) { return ImVec2(x * g_ui, y * g_ui); }
 // Settings changed in the game's GRAPHICS page (core::System::UpdateConfig): the window mode and size, and the
 // overlay's FPS counter. The frame limiter reads the running config itself.
 // Hidden test instances keep their window as it is.
-void ApplyGameSettings(const core::Config& n, core::Config& cfg, platform::Display& display, platform::Input& input,
-                       bool keep_window) {
+// (The part that is not about the window, shared with the Vulkan loop: ApplyGameSettings below does both.)
+void ApplyInputAndSoundSettings(const core::Config& n, core::Config& cfg, platform::Input& input, bool keep_window) {
     cfg.show_fps = n.show_fps;
     cfg.fps_limit = n.fps_limit;
     cfg.vsync = n.vsync;
@@ -89,6 +91,11 @@ void ApplyGameSettings(const core::Config& n, core::Config& cfg, platform::Displ
     cfg.hud_off = n.hud_off;
     LOG_INFO("Main", "settings from the game: {} {}x{}, fps limit {}, show fps {}", n.fullscreen ? "fullscreen" : "window",
              n.width, n.height, n.fps_limit, n.show_fps);
+}
+
+void ApplyGameSettings(const core::Config& n, core::Config& cfg, platform::Display& display, platform::Input& input,
+                       bool keep_window) {
+    ApplyInputAndSoundSettings(n, cfg, input, keep_window);
     if (keep_window)
         return;
     SDL_Window* w = display.Window();
@@ -257,6 +264,115 @@ void DrawOverlay(const core::Config& cfg, platform::Input& input, bool& show) {
 }
 
 u64 ParseButtons(const std::string& btns);
+void PollCommandFile(platform::Input* input);
+void RunInputScript(const fs::path& path, bool diagnostics);
+
+// MUA3_RENDERER=vulkan (development, until the GRAPHICS menu offers it): the game drawn by the Vulkan renderer
+// (gpu/vulkan) instead of Direct3D 11. The renderer shows its frames itself, from the GPU thread; this loop only
+// handles the window's events, input and the test command file. No overlay and no in-game window settings yet.
+int RunVulkan(core::Config& cfg, core::System& sys, const fs::path& input_script, bool diagnostics, int watch_seconds) {
+    if (!gpu::VkDisplay::LibraryPresent()) {
+        LOG_ERROR("Main", "MUA3_RENDERER=vulkan, but this PC has no Vulkan library (vulkan-1.dll)");
+        MessageBoxA(nullptr, "This PC has no Vulkan support (vulkan-1.dll is missing). Update the graphics driver, or use Direct3D 11.",
+                    "MUA3 Native", MB_ICONERROR);
+        return 1;
+    }
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {
+        LOG_ERROR("Main", "SDL_Init failed: {}", SDL_GetError());
+        return 1;
+    }
+    const bool test_instance = std::getenv("MUA3_HEADLESS") != nullptr;
+    SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_VULKAN;
+    if (test_instance)
+        flags |= SDL_WINDOW_HIDDEN;
+    SDL_Window* window = SDL_CreateWindow("Marvel Ultimate Alliance 3: The Black Order (Vulkan)", cfg.width, cfg.height, flags);
+    if (!window) {
+        LOG_ERROR("Main", "SDL_CreateWindow failed: {}", SDL_GetError());
+        return 1;
+    }
+    static gpu::VkDisplay display; // (static: the GPU thread uses them until the process ends)
+    std::string error;
+    display.SetVsync(cfg.vsync);
+    if (!display.Init(window, error)) {
+        LOG_ERROR("Main", "Vulkan: {}", error);
+        MessageBoxA(nullptr, ("The Vulkan renderer could not start: " + error).c_str(), "MUA3 Native", MB_ICONERROR);
+        return 1;
+    }
+    if (cfg.fullscreen && !test_instance)
+        SDL_SetWindowFullscreen(window, true);
+    platform::Input input;
+    input.Init(cfg.input, cfg.camera_speed, cfg.button_layout);
+    input.SetMouseCamera(cfg.mouse_camera, cfg.mouse_sensitivity);
+    input.SetDeadzones(cfg.left_deadzone, cfg.right_deadzone);
+    input.SetKeyboardOwnPlayer(cfg.keyboard_own_player);
+    platform::Audio().Init(cfg.audio, cfg.mute ? 0 : cfg.volume);
+    hle::SetAudioOutput([](const s16* pcm, size_t frames) { platform::Audio().Push(pcm, frames); },
+                        [] { return platform::Audio().Queued(); });
+    static gpu::VulkanRenderer renderer(display);
+    renderer.SetRenderScale(u32(std::clamp(cfg.resolution_scale, 1, 4)) * 3); // (0 = auto: the game's own size here)
+    gpu::G().SetRenderer(&renderer);
+    gpu::InstallNvnEncoder(gpu::G());
+    g_vk_renderer = &renderer;
+    sys.Start();
+    // Test aid: MUA3_PROFILE=<delay seconds> samples the GPU thread for 10 s.
+    if (const char* p = std::getenv("MUA3_PROFILE"))
+        common::StartSamplingProfiler(gpu::G().NativeThreadHandle(), "GPU thread", 10, std::atoi(p));
+    if (!input_script.empty())
+        std::thread([input_script, diagnostics] { RunInputScript(input_script, diagnostics); }).detach();
+    const bool read_pads = !test_instance || std::getenv("MUA3_TEST_PADS") != nullptr;
+    auto next_dump = std::chrono::steady_clock::now() + std::chrono::seconds(watch_seconds);
+    bool quit = false, focused = true;
+    u32 settings_generation = sys.ConfigGeneration();
+    while (!quit && !sys.ExitRequested()) {
+        if (const u32 g = sys.ConfigGeneration(); g != settings_generation) { // changed in the game's menus
+            settings_generation = g;
+            const core::Config n = sys.CfgSnapshot();
+            ApplyInputAndSoundSettings(n, cfg, input, test_instance);
+            display.SetVsync(n.vsync);
+            if (!test_instance) {
+                const bool fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+                if (n.fullscreen != fullscreen)
+                    SDL_SetWindowFullscreen(window, n.fullscreen);
+                if (!n.fullscreen && (n.width != cfg.width || n.height != cfg.height || n.fullscreen != cfg.fullscreen)) {
+                    SDL_SetWindowSize(window, n.width, n.height);
+                    SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+                }
+            }
+            cfg.width = n.width, cfg.height = n.height, cfg.fullscreen = n.fullscreen;
+        }
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            switch (e.type) {
+            case SDL_EVENT_QUIT:
+            case SDL_EVENT_WINDOW_CLOSE_REQUESTED: quit = true; break;
+            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: display.NoteResize(); break;
+            case SDL_EVENT_WINDOW_FOCUS_GAINED: focused = true; break;
+            case SDL_EVENT_WINDOW_FOCUS_LOST: focused = false; break;
+            case SDL_EVENT_KEY_DOWN:
+                if (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))
+                    SDL_SetWindowFullscreen(window, !(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN));
+                break;
+            default: break;
+            }
+        }
+        if (!g_script_active && read_pads && input_script.empty())
+            input.Update(focused);
+        input.MouseCamera(window, focused);
+        PollCommandFile(&input);
+        SDL_Delay(4);
+        if (watch_seconds > 0 && std::chrono::steady_clock::now() >= next_dump) {
+            sys.Kern().DumpAllThreads();
+            next_dump += std::chrono::seconds(watch_seconds);
+        }
+    }
+    LOG_INFO("Main", "{}", sys.ExitRequested() ? "Quit Game chosen in the game menu, exiting" : "Window closed, exiting");
+    if (read_pads)
+        input.StopRumble();
+    platform::Audio().Shutdown();
+    std::fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), 0);
+    return 0;
+}
 
 // Test aid: external control channel. Each line of mua3_cmd.txt is executed then the file is deleted:
 //   press <BUTTON>[+BUTTON...] [hold_ms]     tap buttons on player 1
@@ -392,6 +508,20 @@ void PollCommandFile(platform::Input* input) {
                 g_script_active = false;
             } else if (cmd == "shot" && g_renderer) {
                 g_renderer->RequestFrameShot(fs::u8path(arg));
+            } else if (cmd == "shot" && g_vk_renderer) {
+                g_vk_renderer->RequestFrameShot(fs::u8path(arg));
+            } else if (cmd == "shotseq" && g_vk_renderer) { // shotseq <prefix> <N>: the next N frames, consecutive
+                // (a path without spaces: the third word is the count)
+                LOG_INFO("Main", "frame sequence: {} frames to {}_NNN.bmp", hold, arg);
+                g_vk_renderer->RequestFrameSequence(fs::u8path(arg), hold);
+            } else if (cmd == "tracepasses" && g_vk_renderer) { // tracepasses <N>: every pass of the next N frames
+                g_vk_renderer->trace_passes_ = std::max(std::atoi(arg.c_str()), 1);
+            } else if (cmd == "gputimes" && g_vk_renderer) { // GPU time by pass and kernel into the log, on / off
+                g_vk_renderer->gpu_times_ = !g_vk_renderer->gpu_times_;
+            } else if (cmd == "dumprt" && g_vk_renderer) {
+                g_vk_renderer->dump_surfaces_ = true;
+            } else if (cmd == "tracedraws" && g_vk_renderer) { // tracedraws <N>: the next N draws into the log
+                g_vk_renderer->trace_draws_ = std::atoi(arg.c_str());
             } else if (cmd == "shotui" && g_display) { // the window as shown, overlay included
                 g_display->capture_path = fs::u8path(arg);
             } else if (cmd == "chapter") { // chapter <N> [S:P]: the debug save's next CONTINUE (MUA3_DEBUG_STAGE only)
@@ -1003,6 +1133,9 @@ int main(int argc, char** argv) {
             }
         }
     }
+
+    if (const char* r = std::getenv("MUA3_RENDERER"); r && !_stricmp(r, "vulkan"))
+        return RunVulkan(cfg, sys, input_script, !diag_dir.empty(), watch_seconds);
 
     platform::Display display;
     const bool display_ok = display.Init(cfg, "Marvel Ultimate Alliance 3: The Black Order");

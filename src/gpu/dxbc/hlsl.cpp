@@ -174,7 +174,7 @@ std::vector<Token> Lex(const std::string& src) {
 }
 
 // ================================================================ types and AST
-enum class B : u8 { Void, Bool, Int, Uint, Float };
+enum class B : u8 { Void, Bool, Int, Uint, Float, Double }; // (Double: only the SPIR-V generator, below)
 struct Ty {
     B b = B::Void;
     u8 n = 1;
@@ -183,7 +183,11 @@ struct Ty {
 
 bool ParseScalarType(const std::string& s, Ty& t) {
     static const std::pair<const char*, B> bases[] = {{"bool", B::Bool}, {"int", B::Int}, {"uint", B::Uint}, {"float", B::Float},
-                                                      {"half", B::Float}, {"dword", B::Uint}};
+                                                      {"half", B::Float}, {"dword", B::Uint},
+#ifdef MUA3_HLSL_FRONT_END_ONLY // (the DXBC generator has no doubles: for it "double" stays an unknown name)
+                                                      {"double", B::Double},
+#endif
+    };
     for (auto& [name, b] : bases) {
         const size_t l = std::strlen(name);
         if (s.compare(0, l, name) != 0)
@@ -872,6 +876,7 @@ private:
     }
 };
 
+#ifndef MUA3_HLSL_FRONT_END_ONLY // (gpu/dxbc/spirv.cpp includes this file for the front end above)
 // ================================================================ code generation
 // D3D10/11 tokenized program format constants.
 enum Opcode : u32 {
@@ -2856,9 +2861,11 @@ private:
 public:
     // set by CallUser; declared here so FuncInfo stays a plain struct above
 };
+#endif // MUA3_HLSL_FRONT_END_ONLY
 
 } // namespace
 
+#ifndef MUA3_HLSL_FRONT_END_ONLY
 bool CompileHlsl(const std::string& source, Stage stage, std::vector<u8>& out, std::string& err) {
     try {
         Parser p(Lex(source));
@@ -2872,5 +2879,6 @@ bool CompileHlsl(const std::string& source, Stage stage, std::vector<u8>& out, s
         return false;
     }
 }
+#endif // MUA3_HLSL_FRONT_END_ONLY
 
 } // namespace gpu::dxbc

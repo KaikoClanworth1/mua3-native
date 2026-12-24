@@ -20,6 +20,13 @@ inline u64 GuestCall(recomp::State& s, u64 pc, std::initializer_list<u64> args,
     int i = 0;
     for (u64 a : args)
         s.x[i++] = a;
+#if defined(__aarch64__) // direct execution: the function itself (or the hooked one's original) until it returns
+    const auto original = h ? h->original.load() : recomp::Fn();
+    (original ? original : recomp::Fn::Guest(pc))(s);
+    const u64 result = s.x[0];
+    std::memcpy(&s, &saved, sizeof(recomp::State));
+    return result;
+#else
     s.x[30] = kHostReturn;
     s.pc = pc;
     if (const auto fn = h ? h->original.load(std::memory_order_acquire) : nullptr) {
@@ -44,6 +51,7 @@ inline u64 GuestCall(recomp::State& s, u64 pc, std::initializer_list<u64> args,
     if (!done)
         LOG_ERROR("Menu", "guest call to {} did not return (stopped at {:#x})", core::Sys().Symbolize(pc), stop);
     return r;
+#endif
 }
 
 // Runs the overridden function itself for the caller (arguments and return address as they are).

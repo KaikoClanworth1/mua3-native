@@ -1,14 +1,95 @@
 #include "crypto/crypto.h"
 
 #include <algorithm>
+#include <bit>
 #include <fstream>
 
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
+#else
+#include <arm_neon.h>
+#endif
 
 namespace crypto {
 
+#ifndef _WIN32
+// Android (arm64): the CPU's AES instructions. key_ points to the 11 encryption and 11 decryption round keys.
+namespace {
+struct RoundKeys {
+    uint8x16_t enc[11], dec[11];
+};
+const u8* Sbox() {
+    static const auto table = [] {
+        std::array<u8, 256> s{};
+        u8 p = 1, q = 1;
+        do { // p runs through the field's elements (times 3), q through their inverses
+            p = u8(p ^ (p << 1) ^ ((p & 0x80) ? 0x1B : 0));
+            q ^= u8(q << 1);
+            q ^= u8(q << 2);
+            q ^= u8(q << 4);
+            if (q & 0x80)
+                q ^= 0x09;
+            const u8 x = u8(q ^ std::rotl(q, 1) ^ std::rotl(q, 2) ^ std::rotl(q, 3) ^ std::rotl(q, 4));
+            s[p] = u8(x ^ 0x63);
+        } while (p != 1);
+        s[0] = 0x63;
+        return s;
+    }();
+    return table.data();
+}
+} // namespace
+
+Aes128::Aes128(const Key128& key) {
+    const u8* sbox = Sbox();
+    u8 w[176];
+    std::memcpy(w, key.data(), 16);
+    u8 rcon = 1;
+    for (int i = 16; i < 176; i += 4) {
+        u8 t[4] = {w[i - 4], w[i - 3], w[i - 2], w[i - 1]};
+        if (i % 16 == 0) {
+            const u8 t0 = t[0];
+            t[0] = u8(sbox[t[1]] ^ rcon), t[1] = sbox[t[2]], t[2] = sbox[t[3]], t[3] = sbox[t0];
+            rcon = u8((rcon << 1) ^ ((rcon & 0x80) ? 0x1B : 0));
+        }
+        for (int k = 0; k < 4; k++)
+            w[i + k] = u8(w[i - 16 + k] ^ t[k]);
+    }
+    auto* rk = new RoundKeys;
+    for (int r = 0; r < 11; r++)
+        rk->enc[r] = vld1q_u8(w + r * 16);
+    rk->dec[0] = rk->enc[10];
+    for (int r = 1; r < 10; r++)
+        rk->dec[r] = vaesimcq_u8(rk->enc[10 - r]);
+    rk->dec[10] = rk->enc[0];
+    key_ = rk;
+}
+
+Aes128::~Aes128() { delete static_cast<RoundKeys*>(key_); }
+
+void Aes128::EncryptEcb(const u8* in, u8* out, size_t size) const {
+    const auto* rk = static_cast<const RoundKeys*>(key_);
+    for (size_t i = 0; i + 16 <= size; i += 16) {
+        uint8x16_t b = vld1q_u8(in + i);
+        for (int r = 0; r < 9; r++)
+            b = vaesmcq_u8(vaeseq_u8(b, rk->enc[r]));
+        b = veorq_u8(vaeseq_u8(b, rk->enc[9]), rk->enc[10]);
+        vst1q_u8(out + i, b);
+    }
+}
+
+void Aes128::DecryptEcb(const u8* in, u8* out, size_t size) const {
+    const auto* rk = static_cast<const RoundKeys*>(key_);
+    for (size_t i = 0; i + 16 <= size; i += 16) {
+        uint8x16_t b = vld1q_u8(in + i);
+        for (int r = 0; r < 9; r++)
+            b = vaesimcq_u8(vaesdq_u8(b, rk->dec[r]));
+        b = veorq_u8(vaesdq_u8(b, rk->dec[9]), rk->dec[10]);
+        vst1q_u8(out + i, b);
+    }
+}
+#else
 Aes128::Aes128(const Key128& key) {
     BCRYPT_ALG_HANDLE alg{};
     BCRYPT_KEY_HANDLE k{};
@@ -40,6 +121,7 @@ void Aes128::DecryptEcb(const u8* in, u8* out, size_t size) const {
     BCryptDecrypt((BCRYPT_KEY_HANDLE)key_, (PUCHAR)in, ULONG(size), nullptr, nullptr, 0, out, ULONG(size),
                   &done, 0);
 }
+#endif // _WIN32
 
 static void IncrementBE(std::array<u8, 16>& ctr) {
     for (int i = 15; i >= 0; i--)

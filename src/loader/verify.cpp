@@ -1,7 +1,11 @@
 #include "loader/verify.h"
 #include <fstream>
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include "crypto/sha256.h"
+#endif
 #include "loader/formats.h"
 #include "loader/storage.h"
 
@@ -36,6 +40,24 @@ HashResult Sha256File(const fs::path& path, u8 out[32], std::string* why) {
     std::ifstream f(path, std::ios::binary);
     if (!f)
         return HashResult::Unreadable;
+#ifndef _WIN32
+    if (std::getenv("MUA3_TEST_HASH_FAIL")) {
+        if (why)
+            *why = "SHA-256 failed (test)";
+        return HashResult::ApiError;
+    }
+    crypto::Sha256 sha;
+    std::vector<char> block(1 << 20);
+    while (f) {
+        f.read(block.data(), std::streamsize(block.size()));
+        if (const auto n = f.gcount(); n > 0)
+            sha.Update(block.data(), size_t(n));
+    }
+    if (!f.eof())
+        return HashResult::Unreadable;
+    sha.Final(out);
+    return HashResult::Ok;
+#else
     auto api = [&](const char* step, long status) {
         if (why)
             *why = fmt::format("{} failed (NTSTATUS {:#010x})", step, u32(status));
@@ -66,6 +88,7 @@ HashResult Sha256File(const fs::path& path, u8 out[32], std::string* why) {
         BCryptDestroyHash(h);
     BCryptCloseAlgorithmProvider(alg, 0);
     return r;
+#endif
 }
 
 std::string DataCheck::Message() const {

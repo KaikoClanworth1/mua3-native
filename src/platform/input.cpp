@@ -335,6 +335,8 @@ void Input::Update(bool focused) {
     }
     if (KeyboardAndMouse(keys, mouse, p))
         act[int(hle::prompts::Device::Keyboard)] = true;
+    if (g_extra_player1_input)
+        g_extra_player1_input(p);
     // The prompts follow a new touch only (a device's input appearing, not held or drifting), at most once a second,
     // so a drifting stick or a held key cannot make them flicker between two devices.
     std::optional<hle::prompts::Device> device;

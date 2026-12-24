@@ -1,4 +1,7 @@
 #pragma once
+#if defined(__aarch64__) // the game's own code runs there: no recompiled code (core/cpu/direct)
+#include "core/cpu/direct/guest_state.h"
+#else
 // Runtime support for statically recompiled guest code (see src/tools/recomp.cpp).
 //
 // The generator translates each guest basic block with dynarmic's A64 frontend and emits one C++ statement per IR
@@ -1312,3 +1315,4 @@ RC_INLINE void CallIc(State& s, u64& slot) {
 }
 } // namespace recomp
 // ==== end of inline caches ====
+#endif // !__aarch64__

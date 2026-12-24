@@ -1,5 +1,6 @@
 #include "common/common.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -10,8 +11,13 @@
 #include <fstream>
 #include <mutex>
 
+#include <utility>
+
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 namespace common {
 
@@ -35,7 +41,11 @@ void SetLogFile(const fs::path& path) {
     std::lock_guard lk(g_log_mutex);
     if (g_log_file)
         std::fclose(g_log_file);
+#ifdef _WIN32
     g_log_file = _wfopen(path.c_str(), L"w");
+#else
+    g_log_file = std::fopen(path.c_str(), "w");
+#endif
 }
 
 // Writes everything queued so far.
@@ -52,7 +62,18 @@ static void FlushLog() {
         text += fmt::format("[log] {} lines dropped (writer behind)\n", dropped);
     if (text.empty())
         return;
+#ifdef __ANDROID__ // (stderr goes nowhere in an app: logcat instead, in pieces under its line limit)
+    for (size_t at = 0; at < text.size();) {
+        size_t end = std::min(text.size(), at + 3500);
+        if (end < text.size())
+            if (const size_t nl = text.rfind('\n', end); nl != std::string::npos && nl > at)
+                end = nl + 1;
+        __android_log_print(ANDROID_LOG_INFO, "MUA3", "%.*s", int(end - at), text.data() + at);
+        at = end;
+    }
+#else
     std::fwrite(text.data(), 1, text.size(), stderr);
+#endif
     if (g_log_file) {
         std::fwrite(text.data(), 1, text.size(), g_log_file);
         std::fflush(g_log_file);
@@ -88,6 +109,7 @@ struct LogMirror {
     u8* base = nullptr;
     u64 cap = 0;
     LogMirror() {
+#ifdef _WIN32
         char name[128]{};
         if (!GetEnvironmentVariableA("MUA3_TEST_STATE", name, sizeof(name)) || !name[0])
             return;
@@ -102,6 +124,7 @@ struct LogMirror {
         cap = kSize - 64;
         std::memcpy(base, "MUA3LOG1", 8);
         std::memcpy(base + 8, &cap, 8);
+#endif
     }
     void Append(const std::string& line) { // (under g_queue_mutex: one writer at a time)
         auto* pos = reinterpret_cast<std::atomic<u64>*>(base + 16);
@@ -143,8 +166,10 @@ void LogRaw(LogLevel level, const char* category, std::string_view message) {
 
 void Panic(std::string_view message) {
     LogRaw(LogLevel::Fatal, "Panic", message); // (written at once)
+#ifdef _WIN32
     if (IsDebuggerPresent())
         __debugbreak();
+#endif
     std::fflush(stderr);
     std::abort();
 }

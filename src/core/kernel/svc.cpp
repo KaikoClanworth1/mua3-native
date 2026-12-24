@@ -60,6 +60,17 @@ void PreciseSleep(s64 ns) {
     using clock = std::chrono::steady_clock;
     constexpr s64 kTail = 500'000;
     const auto deadline = clock::now() + std::chrono::nanoseconds(ns);
+#ifndef _WIN32
+    if (ns > kTail) { // (an absolute deadline: no drift from the calls around it)
+        timespec until;
+        clock_gettime(CLOCK_MONOTONIC, &until);
+        const s64 at = s64(until.tv_sec) * 1'000'000'000 + until.tv_nsec + (ns - kTail);
+        until.tv_sec = time_t(at / 1'000'000'000);
+        until.tv_nsec = long(at % 1'000'000'000);
+        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, nullptr) == EINTR) {
+        }
+    }
+#else
     if (ns > kTail) {
         static thread_local HANDLE timer =
             CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -73,6 +84,7 @@ void PreciseSleep(s64 ns) {
             std::this_thread::sleep_for(std::chrono::nanoseconds(coarse));
         }
     }
+#endif
     for (;;) {
         const s64 left = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - clock::now()).count();
         if (left <= 0)

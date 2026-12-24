@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MUA3 Native: the Android app (scripts/android/build_apk.py builds it and sets the version). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.kaikoclanworth1.mua3"
+    android:installLocation="auto">
+
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
+
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <application
+        android:label="MUA3 Native"
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:hardwareAccelerated="true"
+        android:appCategory="game"
+        android:isGame="true"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+        <!-- CPU profiles over adb (simpleperf), as for any shipped app: sampling only, no debugging access. -->
+        <profileable android:shell="true" />
+
+        <!-- SDL reads SDL_ENV.* into its environment: landscape only. -->
+        <meta-data android:name="SDL_ENV.SDL_ORIENTATIONS" android:value="LandscapeLeft LandscapeRight" />
+
+        <!-- The launcher: play, install the game from the player's own dump, check or remove its files. -->
+        <activity
+            android:name=".BootActivity"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="density|orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- The game (SDL's activity), in a process of its own: it reserves the game's whole address space, and when
+             it ends or fails the launcher is still there. It handles every configuration change itself: folding or unfolding the
+             phone must not restart it. -->
+        <activity
+            android:name=".GameActivity"
+            android:process=":game"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:screenOrientation="sensorLandscape"
+            android:resizeableActivity="true"
+            android:preferMinimalPostProcessing="true"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|density|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation" />
+    </application>
+</manifest>

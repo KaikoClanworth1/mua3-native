@@ -11,10 +11,12 @@
 #include <thread>
 
 #include <windows.h>
+#ifdef _WIN32
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <wrl/client.h>
+#endif
 
 #include "core/memory.h"
 #include "core/system.h"
@@ -33,14 +35,18 @@ namespace video {
 
 namespace {
 
+#ifdef _WIN32
 using Microsoft::WRL::ComPtr;
+#endif
 
 struct Movie {
     std::mutex mutex;
     fs::path pending;  // movie to (re)start at the next VIC execute
     fs::path path;     // movie being decoded
     std::chrono::steady_clock::time_point started;
+#ifdef _WIN32
     ComPtr<IMFSourceReader> reader;
+#endif
 #ifdef MUA3_HAVE_FFMPEG
     AVFormatContext* fmt = nullptr; // FFmpeg (Wine/Proton, or MUA3_VIDEO=ffmpeg): demuxer, decoder, buffers
     AVCodecContext* dec = nullptr;
@@ -83,11 +89,15 @@ Movie& M() {
 }
 
 bool UnderWine() {
+#ifdef _WIN32
     static const bool wine = [] {
         const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
         return ntdll && GetProcAddress(ntdll, "wine_get_version");
     }();
     return wine;
+#else
+    return false;
+#endif
 }
 
 #ifdef MUA3_HAVE_FFMPEG
@@ -265,6 +275,9 @@ bool NextFrameFf(Movie& m) {
 }
 #endif
 
+#ifndef _WIN32
+bool StartMf() { return false; } // (no decoder on this system yet: movies stay black)
+#else
 bool StartMf() {
     thread_local bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     (void)com;
@@ -290,8 +303,12 @@ void ReadFormat(Movie& m, IMFMediaType* t, bool nv12) {
     }
 }
 
+#endif
+
 bool OpenDecoder(Movie& m, const fs::path& path) {
+#ifdef _WIN32
     m.reader.Reset();
+#endif
     m.frame.clear();
     m.yuv = m.nv12 = false;
     m.eof = false;
@@ -302,6 +319,9 @@ bool OpenDecoder(Movie& m, const fs::path& path) {
     if (UseFfmpeg() && OpenFf(m, path))
         return true;
 #endif
+#ifndef _WIN32
+    return false;
+#else
     if (!StartMf())
         return false;
     ComPtr<IMFAttributes> attr;
@@ -352,6 +372,7 @@ bool OpenDecoder(Movie& m, const fs::path& path) {
     ReadFormat(m, cur.Get(), nv12);
     LOG_INFO("Video", "playing {} ({}x{}, {})", path.filename().string(), m.width, m.height, nv12 ? "NV12" : "RGB");
     return true;
+#endif
 }
 
 bool DecodeFrame(Movie& m) {
@@ -359,6 +380,9 @@ bool DecodeFrame(Movie& m) {
     if (m.dec)
         return !m.eof && NextFrameFf(m);
 #endif
+#ifndef _WIN32
+    return false;
+#else
     if (!m.reader || m.eof)
         return false;
     for (int tries = 0; tries < 8; tries++) {
@@ -421,6 +445,7 @@ bool DecodeFrame(Movie& m) {
         return true;
     }
     return false;
+#endif
 }
 
 void StopWorker(Movie& m) {
