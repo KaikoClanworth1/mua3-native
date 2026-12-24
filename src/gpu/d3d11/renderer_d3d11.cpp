@@ -4391,7 +4391,7 @@ void D3D11Renderer::Draw() {
         pipe_.vs = vs->vs.Get();
         ctx_->VSSetShader(pipe_.vs, nullptr, 0);
     }
-    if (ID3D11PixelShader* p = ps ? ps->ps.Get() : nullptr; pipe_.ps != p) {
+    if (ID3D11PixelShader* p = !ps ? nullptr : m.alpha_test ? shaders_->WithAlphaTest(ps) : ps->ps.Get(); pipe_.ps != p) {
         pipe_.ps = p;
         ctx_->PSSetShader(p, nullptr, 0);
     }

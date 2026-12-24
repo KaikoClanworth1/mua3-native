@@ -45,6 +45,11 @@ struct HostShader {
     shader::TranslateResult info;
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
+    // Pixel shaders end with the alpha test as a discard behind a run-time switch (drv_misc.w). Where that is the
+    // shader's only discard, `ps` is made without it (alpha_cut), so the driver can run depth and stencil tests before
+    // shading; a draw with the alpha test on uses ps_alpha, made from the unchanged bytecode at the first such draw.
+    ComPtr<ID3D11PixelShader> ps_alpha;
+    bool alpha_cut = false;
     ComPtr<ID3D11ComputeShader> cs;
     ComPtr<ID3D11ComputeShader> cs_ref; // MUA3_DXBC_VERIFY: the same kernel compiled by FXC, for A/B checks
     bool direct_dxbc = false;           // compiled by the FXC-free backend
@@ -141,6 +146,7 @@ public:
     bool WaitReady(HostShader* s, std::chrono::nanoseconds budget);
     // Creates the D3D object of a Ready shader whose bytecode was only loaded (created == false). GPU thread.
     void Realize(HostShader* s);
+    ID3D11PixelShader* WithAlphaTest(HostShader* s); // (GPU thread) the pixel shader object for a draw with the alpha test on
     // Moves the cache to a new device after the old one was lost (device removed / reset): waits for any object
     // creation in flight, drops every D3D object made on the old device (vertex / pixel ones are made again at
     // their next draw, compute ones right here from their kept bytecode). Translations stay. Display thread, with

@@ -138,6 +138,7 @@ constexpr int kTranslatorVersion = 35; // 35: IPA multipliers other than rcp(pos
 // so no kTranslatorVersion bump: their failure markers are retried instead)
 // 4: 3D-texture depth compares and cut-off programs (translator 6672dd6): the same, failed programs retried once
 constexpr u8 kFailGeneration = 4;
+static std::atomic<u32> alpha_cut_count{0}, alpha_kept_count{0};
 static bool TestDeviceLost(); // (MUA3_TEST_SHADER_LOST)
 
 
@@ -1332,6 +1333,44 @@ static bool ClearSkipOptimization(std::vector<u8>& blob) {
     return false;
 }
 
+// A pixel shader whose only discard is the alpha test the translator appends (HostShader::alpha_cut): that instruction
+// becomes NOPs and the container is signed again. False (blob unchanged) with no discard, or with more than one: the
+// game's own discards stay, and such a shader gains nothing from losing ours.
+static bool CutAlphaTestDiscard(std::vector<u8>& blob) {
+    auto u32_at = [&](size_t o) { u32 v; std::memcpy(&v, &blob[o], 4); return v; };
+    if (blob.size() < 32 || std::memcmp(blob.data(), "DXBC", 4) != 0)
+        return false;
+    const u32 chunks = u32_at(28);
+    for (u32 i = 0; i < chunks && 36 + size_t(i) * 4 <= blob.size(); i++) {
+        const size_t c = u32_at(32 + i * 4);
+        if (c + 16 > blob.size() || (std::memcmp(&blob[c], "SHEX", 4) != 0 && std::memcmp(&blob[c], "SHDR", 4) != 0))
+            continue;
+        const size_t end = std::min(blob.size(), c + 8 + size_t(u32_at(c + 4)));
+        size_t at = 0;
+        u32 at_len = 0, discards = 0;
+        for (size_t o = c + 16; o + 4 <= end;) {
+            const u32 t = u32_at(o);
+            const u32 op = t & 0x7FF;
+            const u32 len = op == 0x35 ? (o + 8 <= end ? u32_at(o + 4) : 0) : (t >> 24) & 0x7F; // (custom data: its own length)
+            if (!len || o + size_t(len) * 4 > end)
+                return false;
+            if (op == 0x0D) // discard
+                discards++, at = o, at_len = len;
+            o += size_t(len) * 4;
+        }
+        if (discards != 1)
+            return false;
+        const u32 nop = (1u << 24) | 0x3A;
+        for (u32 k = 0; k < at_len; k++)
+            std::memcpy(&blob[at + size_t(k) * 4], &nop, 4);
+        u32 sum[4];
+        dxbc::Checksum(blob.data(), blob.size(), sum);
+        std::memcpy(&blob[4], sum, 16);
+        return true;
+    }
+    return false;
+}
+
 // AMD's Windows driver gets no shader marked "do not optimise": an RX 580 on a PC with 8 logical CPUs hung on the title
 // screen's lighting shader every time (report 20261223-044419-822146), the only AMD PC under Windows seen with marked
 // shaders. The Steam Deck's driver ignores the mark; other cards keep the bytecode they have. MUA3_CLEAR_SKIPOPT=0/1.
@@ -1699,8 +1738,25 @@ bool ShaderCache::CreateObject(HostShader& s, const std::vector<u8>& blob, std::
         hr = dev_->CreateVertexShader(blob.data(), blob.size(), nullptr, &s.vs);
     else if (s.stage == shader::Stage::Compute)
         hr = dev_->CreateComputeShader(blob.data(), blob.size(), nullptr, &s.cs);
-    else
-        hr = dev_->CreatePixelShader(blob.data(), blob.size(), nullptr, &s.ps);
+    else {
+        // MUA3_CUT_ALPHA_TEST=1 turns it on. Off by default: the Vulkan renderer gained 10 ms a frame from the same
+        // change on a phone GPU, but on a desktop card the lighting draws cost 0.1-0.4 ms and showed no difference;
+        // to be measured on the Steam Deck and on integrated graphics.
+        static const bool keep = std::getenv("MUA3_CUT_ALPHA_TEST") == nullptr;
+        std::vector<u8> cut;
+        if (!keep) {
+            cut = blob;
+            if (!CutAlphaTestDiscard(cut))
+                cut.clear();
+        }
+        s.ps_alpha.Reset();
+        s.alpha_cut = !cut.empty();
+        const auto& use = cut.empty() ? blob : cut;
+        hr = dev_->CreatePixelShader(use.data(), use.size(), nullptr, &s.ps);
+        if (s.alpha_cut)
+            if (const u32 n = ++alpha_cut_count; n == 1 || n == 100 || n == 1000)
+                LOG_INFO("Shader", "pixel shaders made without the alpha-test discard: {} so far", n);
+    }
     if (&blob != &s.dxbc)
         s.dxbc = blob; // kept: input layouts (vertex), recreation after the object was released, ResetDevice
     if (s.key[6]) // a motion-vector variant has them if its signature names VELPREV (cached bytecode included)
@@ -1722,6 +1778,21 @@ bool ShaderCache::CreateObject(HostShader& s, const std::vector<u8>& blob, std::
         return false;
     }
     return true;
+}
+
+ID3D11PixelShader* ShaderCache::WithAlphaTest(HostShader* s) {
+    if (!s->alpha_cut || !s->ps)
+        return s->ps.Get();
+    if (!s->ps_alpha) {
+        if (s->dxbc.empty())
+            GetBytecode(*s, s->dxbc);
+        std::shared_lock dl(device_mutex_);
+        if (FAILED(dev_->CreatePixelShader(s->dxbc.data(), s->dxbc.size(), nullptr, &s->ps_alpha)))
+            return s->ps.Get(); // (the device is gone; the draw is dropped with it)
+        if (const u32 n = ++alpha_kept_count; n == 1 || n == 100 || n == 1000)
+            LOG_INFO("Shader", "pixel shaders also made with the alpha test (drawn with it on): {} so far", n);
+    }
+    return s->ps_alpha.Get();
 }
 
 void ShaderCache::Realize(HostShader* s) {
@@ -1819,6 +1890,7 @@ void ShaderCache::ResetDevice(ID3D11Device* dev) {
         if (s.vs || s.ps || was_lost) { // made again from the kept bytecode at its next draw (Realize), as after Tick's release
             s.vs.Reset();
             s.ps.Reset();
+            s.ps_alpha.Reset();
             s.created = false;
             s.creating = false;
             dropped++;
@@ -3650,6 +3722,7 @@ void ShaderCache::PrepareStage(const std::string& stage) {
                 live_objects--;
             s.vs.Reset();
             s.ps.Reset();
+            s.ps_alpha.Reset();
             s.created.store(false, std::memory_order_release);
         } else if (s.creating.exchange(true, std::memory_order_acq_rel)) {
             continue; // (CreateObjectsAhead is making it right now)
@@ -3704,6 +3777,7 @@ void ShaderCache::Tick() {
                 continue;
             s.vs.Reset();
             s.ps.Reset();
+            s.ps_alpha.Reset();
             s.created = false;
             s.creating = false;
             n++;
