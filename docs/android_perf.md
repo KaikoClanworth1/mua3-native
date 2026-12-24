@@ -218,3 +218,42 @@ the 10-minute runs of the locked-60 check are still to do.
 - **What is left in the present** is the present call itself ("shown") taking 20-26 ms, now and then 38-55 ms, with no
   wait for the GPU: ST091 22 times, ST081 9, ST040 9, ST050 5, ST101 2, ST070 1, ST060 0 in the measured part and the
   minute before. No fixed distance between them. With the Vulkan chat.
+
+## The present call, the frame-rate hint, what a late frame is made of: 2026-12-24
+
+Same short protocol and settings as the table above. fps avg / worst 5 s / late %.
+
+| Scene | Run | Result | GPU thread busy |
+|---|---|---|---|
+| ST020 | plain, 7074bcb | 59.9 / 58.9 / 5.2 | 60 % |
+| ST091 | plain (five runs) | 59.3 / 58.1 / 7.5, 59.7 / 57.6 / 4.0, 59.6 / 56.9 / 5.3, 59.7 / 56.9 / 5.9, 59.9 / 59.5 / 2.3 | 54-61 % |
+| ST091 | frame-rate hint (three) | 59.9 / 59.5 / 2.2, 59.7 / 56.6 / 3.5, 59.6 / 56.4 / 2.5 | 62-64 % |
+| ST091 | present on its own thread | 59.9 / 58.4 / 4.5 | 62 % |
+| ST040 | plain (three) | 59.7 / 57.5 / 4.5, 59.8 / 58.8 / 6.9, 59.5 / 54.3 / 3.9 | 72-73 % |
+| ST040 | frame-rate hint (three) | 59.2 / 56.0 / 3.7, 59.6 / 57.3 / 4.0, 59.9 / 59.2 / 3.5 | 66-78 % |
+| ST040 | present on its own thread | 59.9 / 58.1 / 5.1 | 58 % |
+
+- **Runs of one scene differ a lot** (ST091 plain: 2.3 to 7.5 % late). One run proves nothing here; three each way is
+  the least.
+- **The frame-rate hint** (`Surface.setFrameRate(60)` on each new surface, GameActivity): late frames 2.7 % against
+  5.0 % on average in ST091 and 3.8 % against 5.1 % in ST040. The worst 5 s does not change. On by default since
+  6df462f; `MUA3_SURFACE_FPS=0` turns it off. The cover screen stayed at 120 Hz through a whole fight either way
+  (61 samples, one every 5 s), and nothing else asks the system for a rate.
+- **The present on a thread of its own** (`MUA3_VK_ASYNC_PRESENT=1`, Vulkan stage 5c5baa1): the present call itself
+  takes 1-10 ms on many frames of the heavy scenes, and now and then 20-55 ms. On its own thread that time leaves the
+  GPU thread (ST040: 72 -> 58 % busy, GPU-thread frames of 15 ms or more 2409 -> 294), but late frames stay the same.
+  A test switch still; home, lock and rotate are not tried with it.
+- **What a late frame is made of** (`MUA3_LATE_LOG`, which now counts memory faults, system calls by number with the
+  time inside them, and the time the main and GPU threads waited for a core):
+  - No thread waits for a core (0.0-0.5 ms). Threads are not short of cores.
+  - All threads together use 17-30 ms of CPU in most late frames: the frame is late from waiting, not from work.
+  - In late frames the game makes 3-4 times its usual lock and condition calls (0x1B, 0x1C, 0x1D), IPC calls (0x21)
+    and yields (0x0B); the worst ones (60-70 ms, about one every ten seconds in ST091/ST040) have 900-1300 of each,
+    600-900 yields and 11 threads created and ended: the game's own burst of loading or spawning.
+  - The calls themselves are cheap here: unlock 9 us, signal 1 us, address signal 8 us, IPC 40-60 us, 11 thread
+    starts under 1.5 ms. The kernel layer is not what makes these frames long.
+  - About 70 % of late frames have a GPU-thread frame of 16 ms or more within 45 ms, but 8-12 % of all GPU-thread
+    frames are that long, so by chance alone it would be about 45 %: a part of the late frames, not all.
+  - One game thread takes 79 memory faults every frame (write tracking of a page it writes each frame): steady, a few
+    tenths of a millisecond, not a cause of late frames.
+- **Memory:** the game holds 3.0 GB (2.5 GB of it its own data) in an ST091 fight, graphics memory not counted.
