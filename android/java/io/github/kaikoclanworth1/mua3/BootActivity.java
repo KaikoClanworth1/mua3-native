@@ -72,6 +72,15 @@ public class BootActivity extends Activity {
     private boolean busy;        // a check or a removal is running
     private boolean home;        // the home screen is showing
     private String pickFolder;   // a test extra: where the file chooser opens
+    // The updater (Updater.java). updateState: 0 nothing known, 1 checking, 2 up to date, 3 a newer version, 4 downloading,
+    // 5 handed to Android's installer, 6 failed.
+    private static final int UP_NONE = 0, UP_CHECKING = 1, UP_CURRENT = 2, UP_AVAILABLE = 3, UP_DOWNLOADING = 4, UP_INSTALLING = 5, UP_FAILED = 6;
+    private int updateState = UP_NONE, updatePercent;
+    private Updater.Release updateRelease;
+    private String updateError = "";
+    private File updateTestApi;     // test builds: a saved answer in place of GitHub's
+    private String updateTestCurrent; // test builds: in place of this build's version
+    private boolean updateTestDry;    // test builds: download and check, then stop before Android's installer
 
     @Override
     protected void onCreate(Bundle state) {
@@ -93,6 +102,13 @@ public class BootActivity extends Activity {
         }
         if (extras != null)
             pickFolder = extras.getString("pick_folder");
+        if (extras != null && (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            // (test builds: a saved answer in the app's own folder, and another "installed" version to compare with)
+            if (extras.getString("update_api") != null)
+                updateTestApi = new File(extras.getString("update_api"));
+            updateTestCurrent = extras.getString("update_current");
+            updateTestDry = extras.getBoolean("update_dry", false);
+        }
         buildFrame();
         if (android.os.Build.VERSION.SDK_INT >= 33)
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
@@ -130,6 +146,16 @@ public class BootActivity extends Activity {
             clearPicks();
             showHome();
         }
+        checkUpdate(false);
+        if (Updater.ACTION_INSTALL.equals(getIntent().getAction()))
+            installAnswer(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (Updater.ACTION_INSTALL.equals(intent.getAction()))
+            installAnswer(intent);
     }
 
     // ---------------------------------------------------------------- the frame
@@ -256,6 +282,7 @@ public class BootActivity extends Activity {
         final boolean have = hasGame();
         status.setText(have ? "The game is installed." : marker().exists() ? "The last install did not finish. Install the game again to play." : "The game is not installed yet.\nYou need your own dump of it (.nsp or .xci) and the prod.keys of your console, on this phone.");
         status.setTextColor(TEXT);
+        addUpdateRow();
         TextView playButton = button("PLAY", true, new View.OnClickListener() {
             @Override
             public void onClick(View v) { play(); }
@@ -281,7 +308,212 @@ public class BootActivity extends Activity {
                 public void onClick(View v) { confirmRemove(); }
             }));
         }
-        (have ? playButton : side.getChildAt(1)).requestFocus();
+        if (updateState != UP_AVAILABLE && updateState != UP_DOWNLOADING && updateState != UP_INSTALLING) {
+            TextView check = button(updateState == UP_CHECKING ? "CHECKING FOR UPDATES..." : "CHECK FOR UPDATES", false, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { checkUpdate(true); }
+            });
+            enable(check, updateState != UP_CHECKING);
+            side.addView(check);
+            if (updateState == UP_CURRENT)
+                side.addView(text("This is the newest version" + (updateRelease != null && updateRelease.url.isEmpty()
+                        ? " for Android (" + updateRelease.version + " has no Android package)." : "."), 12, DIM, body));
+            else if (updateState == UP_FAILED && updateRelease == null)
+                side.addView(text("Could not check: " + updateError, 12, RED, body));
+        }
+        (have ? playButton : side.getChildAt(side.indexOfChild(playButton) + 1)).requestFocus();
+    }
+
+    // ---------------------------------------------------------------- updates
+
+    private String currentVersion() { return updateTestCurrent != null ? updateTestCurrent : versionName(); }
+
+    private void refreshHome() {
+        if (side != null && home && !busy)
+            showHome();
+    }
+
+    // The row at the top of the first page while there is a newer version: what it is, what is new, and UPDATE NOW.
+    private void addUpdateRow() {
+        if (updateRelease == null || updateRelease.url.isEmpty() || updateState == UP_NONE || updateState == UP_CHECKING || updateState == UP_CURRENT)
+            return;
+        final Updater.Release r = updateRelease;
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable box = new GradientDrawable();
+        box.setColor(Color.rgb(0x10, 0x24, 0x1A));
+        box.setCornerRadius(dp(14));
+        box.setStroke(dp(1), updateState == UP_FAILED ? RED : Color.rgb(0x4C, 0xC0, 0x7A));
+        row.setBackground(box);
+        row.setPadding(dp(14), dp(10), dp(14), dp(8));
+        String head = updateState == UP_DOWNLOADING ? "DOWNLOADING " + r.version + "  " + updatePercent + "%"
+                    : updateState == UP_INSTALLING ? "INSTALLING " + r.version
+                    : updateState == UP_FAILED ? "UPDATE FAILED" : "NEW VERSION " + r.version;
+        row.addView(text(head, 17, updateState == UP_FAILED ? RED : Color.rgb(0x4C, 0xC0, 0x7A), heading));
+        String sub = updateState == UP_FAILED ? updateError
+                   : updateState == UP_INSTALLING ? "Android asks you to confirm the update."
+                   : String.format(Locale.US, "Downloads it (%.0f MB) and installs it. Your game, saves, mods and settings stay.", r.size / 1048576.0);
+        row.addView(text(sub, 12, DIM, body));
+        if (updateState == UP_AVAILABLE && !r.notes.isEmpty()) {
+            String notes = r.notes.length() > 900 ? r.notes.substring(0, 900) + "..." : r.notes;
+            TextView n = text("What's new\n" + notes, 12, TEXT, body);
+            n.setPadding(0, dp(6), 0, 0);
+            row.addView(n);
+        }
+        if (updateState == UP_AVAILABLE || updateState == UP_FAILED) {
+            LinearLayout strip = new LinearLayout(this);
+            strip.setOrientation(LinearLayout.HORIZONTAL);
+            strip.addView(small(updateState == UP_FAILED ? "TRY AGAIN" : "UPDATE NOW", true, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { startUpdate(); }
+            }));
+            row.addView(strip);
+        }
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(6), 0, dp(6));
+        side.addView(row, lp);
+    }
+
+    // Asks for the newest release. `asked`: the player pressed the button (a failed check is then shown).
+    private void checkUpdate(final boolean asked) {
+        if (updateState == UP_CHECKING || updateState == UP_DOWNLOADING || updateState == UP_INSTALLING)
+            return;
+        if (!asked && updateState != UP_NONE)
+            return;
+        updateState = UP_CHECKING;
+        updateRelease = null;
+        if (asked)
+            refreshHome();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                Updater.Release found = null;
+                String why = "";
+                try {
+                    found = Updater.latest(updateTestApi);
+                } catch (Exception e) {
+                    why = e.getMessage() == null || e.getMessage().isEmpty() ? "no connection" : e.getMessage();
+                    if (e instanceof java.io.IOException)
+                        why = "no connection to GitHub";
+                }
+                final Updater.Release r = found;
+                final String error = why;
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        updateRelease = r;
+                        updateError = error;
+                        if (r == null)
+                            updateState = asked ? UP_FAILED : UP_NONE; // (a check nobody asked for fails silently)
+                        else
+                            updateState = !r.url.isEmpty() && Updater.newer(r.version, currentVersion()) ? UP_AVAILABLE : UP_CURRENT;
+                        android.util.Log.i("MUA3", "update check: " + (r == null ? error : r.version + (r.url.isEmpty() ? " (no Android package)" : "")
+                                + ", this is " + currentVersion() + ": " + (updateState == UP_AVAILABLE ? "update available" : "up to date")));
+                        refreshHome();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void updateFailed(String why) {
+        updateError = why;
+        updateState = UP_FAILED;
+        android.util.Log.w("MUA3", "update: " + why);
+        refreshHome();
+    }
+
+    // UPDATE NOW: Android must first allow this app to hand it an update; then download, check, and Android's installer.
+    private void startUpdate() {
+        if (updateRelease == null || updateRelease.url.isEmpty() || updateState == UP_DOWNLOADING || updateState == UP_INSTALLING)
+            return;
+        if (!updateTestDry && !getPackageManager().canRequestPackageInstalls()) {
+            new AlertDialog.Builder(this)
+                .setTitle("Allow updates from this app")
+                .setMessage("Android installs an update that an app downloaded only when you have allowed that app to do so. The next screen is Android's "
+                        + "own setting for MUA3 Native: turn on \"Allow from this source\", come back and press UPDATE NOW again. Android still asks you "
+                        + "to confirm every update.")
+                .setPositiveButton("Open the setting", (dlg, w) -> {
+                    try {
+                        startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+                    } catch (Exception e) {
+                        updateFailed("This phone has no setting to allow updates from an app. Download the update from the releases page instead.");
+                    }
+                })
+                .setNegativeButton("Not now", null)
+                .show();
+            return;
+        }
+        final Updater.Release r = updateRelease;
+        updateState = UP_DOWNLOADING;
+        updatePercent = 0;
+        refreshHome();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String problem = "";
+                try {
+                    File apk = Updater.download(r, new File(getCacheDir(), "update"), updateTestApi != null, new Updater.Progress() {
+                        @Override
+                        public void at(long done, long total) {
+                            final int pc = (int) (done * 100 / Math.max(total, 1));
+                            if (pc != updatePercent)
+                                handler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        updatePercent = pc;
+                                        refreshHome();
+                                    }
+                                });
+                        }
+                    });
+                    problem = Updater.verify(BootActivity.this, apk);
+                    if (problem.isEmpty() && updateTestDry) {
+                        problem = "Test: the download passed every check; it was not handed to Android's installer.";
+                    } else if (problem.isEmpty()) {
+                        handler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                updateState = UP_INSTALLING;
+                                refreshHome();
+                            }
+                        });
+                        Updater.install(BootActivity.this, apk, BootActivity.class);
+                    } else {
+                        apk.delete();
+                    }
+                } catch (Exception e) {
+                    problem = "Could not download the update: " + (e instanceof java.io.IOException && !(e instanceof java.io.FileNotFoundException)
+                            ? "the connection failed" : e.getMessage()) + ".";
+                }
+                final String said = problem;
+                if (!said.isEmpty())
+                    handler.post(new Runnable() {
+                        @Override
+                        public void run() { updateFailed(said); }
+                    });
+            }
+        }).start();
+    }
+
+    // Android's installer answers: first with its own confirmation screen to show, then with the result. (After a
+    // successful update this app has been replaced and started again; there is no answer to read then.)
+    private void installAnswer(Intent intent) {
+        int status = intent.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, android.content.pm.PackageInstaller.STATUS_FAILURE);
+        if (status == android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
+            try {
+                startActivity(confirm);
+            } catch (Exception e) {
+                updateFailed("Android's installer could not be opened.");
+            }
+            return;
+        }
+        if (status == android.content.pm.PackageInstaller.STATUS_SUCCESS)
+            return;
+        String detail = intent.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE);
+        updateFailed(status == android.content.pm.PackageInstaller.STATUS_FAILURE_ABORTED ? "The update was not installed (cancelled)."
+                : "Android did not install the update" + (detail == null || detail.isEmpty() ? "." : ": " + detail));
     }
 
     private void checkFiles() {
