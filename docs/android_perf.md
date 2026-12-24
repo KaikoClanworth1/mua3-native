@@ -191,3 +191,30 @@ ST020 at 1280x720 on Vulkan stage 41572a9 (59.3 fps, 4.2 % late), the last 100 s
   phone's H.264 decoder: 1920x1080 at 2.8 ms a picture.
 - **Test builds after the 0.4.14 release** need `build_apk.py --version-code` above 414000 until master's tag is merged,
   or Android refuses them as a downgrade.
+
+## The eight other scenes at 1280x720: 2026-12-24 morning
+
+Short protocol (150 s played, then 90 s measured), cover screen, on the charger, scene at 1280x720 with the full-size
+HUD (`MUA3_VK_SCALE3=2`, the phone default), late-frame and slow-frame logs on. Start at 35.4-36.0 C skin, end at
+42-43.5 C (thermal status 2). ST030 on 3ba848d, the others on b681e03 (Vulkan stage 7074bcb). These are not warm runs:
+the 10-minute runs of the locked-60 check are still to do.
+
+| Scene | Stage | fps avg | worst 5 s | last min | p50 ms | p99 ms | late % | GPU % | GPU MHz | GPU thread % | cores busy |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| ch 3 2:1 | ST030 | 59.8 | 58.4 | 59.9 | 16.66 | 20.76 | 1.7 | 79 | 402 | 58 | 1.74 |
+| ch 8 3:3 | ST081 | 59.8 | 58.8 | 59.8 | 16.61 | 23.84 | 6.2 | 72 | 482 | 60 | 1.46 |
+| ch 6 1:6 | ST060 | 59.9 | 59.6 | 59.9 | 16.65 | 20.55 | 1.8 | 73 | 364 | 53 | 1.45 |
+| ch 4 2:2 | ST040 | 59.7 | 57.5 | 59.6 | 16.57 | 22.64 | 4.5 | 77 | 483 | 73 | 1.86 |
+| ch 9 3:2 | ST091 | 59.3 | 58.1 | 59.3 | 16.61 | 36.02 | 7.5 | 67 | 503 | 61 | 1.62 |
+| ch 5 1:6 | ST050 | 59.6 | 57.8 | 59.6 | 16.65 | 22.43 | 2.7 | 76 | 426 | 67 | 1.85 |
+| ch 10 2:1 | ST101 | 59.9 | 59.0 | 59.9 | 16.68 | 20.55 | 3.0 | 64 | 417 | 51 | 1.37 |
+| ch 7 0:4 | ST070 | 60.0 | 59.8 | 60.0 | 16.64 | 21.80 | 2.9 | 69 | 479 | 54 | 1.40 |
+
+- Against the locked-60 bar (average 59.5+, worst 5 s 58+, under 1 % late): the averages hold except ST091; the worst
+  5 s misses in ST040 and ST050; **no scene is under 1 % late frames.**
+- **The 50-70 ms presents were the test's own screenshots.** With the present split in parts (7074bcb), the three long
+  presents of every run sit in "after" with 14-19 ms of "blit and submit", each at a `shot shots/fightN.bmp` command
+  of phone_run. Not a fault of the game.
+- **What is left in the present** is the present call itself ("shown") taking 20-26 ms, now and then 38-55 ms, with no
+  wait for the GPU: ST091 22 times, ST081 9, ST040 9, ST050 5, ST101 2, ST070 1, ST060 0 in the measured part and the
+  minute before. No fixed distance between them. With the Vulkan chat.
