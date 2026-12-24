@@ -94,6 +94,12 @@ public class BootActivity extends Activity {
         if (extras != null)
             pickFolder = extras.getString("pick_folder");
         buildFrame();
+        if (android.os.Build.VERSION.SDK_INT >= 33)
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                                                                       new android.window.OnBackInvokedCallback() {
+                                                                           @Override
+                                                                           public void onBackInvoked() { handleBack(); }
+                                                                       });
         if (Native.installStatus().startsWith(Native.RUNNING + "\t")) {
             showProgress(); // (the launcher was closed and opened again during an install)
         } else if (extras != null && extras.getString("install_files") != null) {
@@ -902,15 +908,20 @@ public class BootActivity extends Activity {
         }
     }
 
-    @Override
-    public void onBackPressed() {
+    // Back: asks before stopping an install, returns from the install or mods page to the first page, and closes the
+    // launcher there. (Android 13 and later hand Back to a registered callback; onBackPressed is no longer called
+    // for an app built for Android 16.)
+    private void handleBack() {
         if (installing)
             confirmCancel();
         else if (side != null && !home && !busy)
-            showHome(); // (from the install or mods page)
+            showHome();
         else if (!busy)
-            super.onBackPressed();
+            finish();
     }
+
+    @Override
+    public void onBackPressed() { handleBack(); }
 
     @Override
     protected void onResume() {
