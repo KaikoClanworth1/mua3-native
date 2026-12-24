@@ -1272,11 +1272,11 @@ bool VulkanRenderer::Compile(Shader& s, std::string hlsl) {
         LOG_ERROR("Vulkan", "shader {:016x} ({}): SPIR-V generation failed: {}", s.hash, stage_name, err);
         return false;
     }
-    // Debug: shader_override/<hash>.cs.spv replaces a compute kernel's module (same bindings; e.g. the dumped one
-    // put through spirv-opt on a PC, to see what a driver's compiler accepts).
+    // Debug: shader_override/<hash>.<cs|ps|vs>.spv replaces a shader's module (same bindings; e.g. the dumped one put
+    // through spirv-opt on a PC, to see what a driver's compiler accepts or how much faster its result runs).
     static const bool spv_overrides = fs::exists("shader_override");
-    if (spv_overrides && s.stage == shader::Stage::Compute) {
-        const fs::path file = fs::path("shader_override") / fmt::format("{:016x}.cs.spv", s.hash);
+    if (spv_overrides) {
+        const fs::path file = fs::path("shader_override") / fmt::format("{:016x}.{}.spv", s.hash, s.stage == shader::Stage::Vertex ? "vs" : s.stage == shader::Stage::Compute ? "cs" : "ps");
         std::error_code ec;
         if (fs::exists(file, ec)) {
             const auto bytes = common::ReadFile(file);
@@ -2537,6 +2537,9 @@ void VulkanRenderer::Draw() {
     // ---- the pass. The depth target stays bound read-only after a draw sampled it, while draws write no depth.
     if (depth_in_place && depth_general_)
         depth->want_general = true, general_draws_ += depth->general;
+    if (trace_passes_ > 0 && depth_in_place && !m.depth_test) // (the full-screen draws over the depth target: which shaders)
+        LOG_INFO("Vulkan", "  full-screen draw over depth: ps {:016x} (variant {:016x}) vs {:016x}, {} vertices, {} colour targets, blend {}",
+                 ps_base ? ps_base->hash : 0, ps ? ps->hash : 0, vs_base->hash, dr.count, color_count, m.blend_enable[0]);
     const bool depth_ro = depth && !depth->general && (depth_in_place || (in_pass_ && pass_depth_ == depth && pass_depth_ro_ && !WritesDepthStencil(m)));
     bool same = in_pass_ && pass_count_ == color_count && pass_depth_ == depth && pass_depth_ro_ == depth_ro;
     for (u32 i = 0; same && i < color_count; i++)
