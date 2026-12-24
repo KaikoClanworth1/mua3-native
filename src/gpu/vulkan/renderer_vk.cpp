@@ -168,6 +168,7 @@ void VulkanRenderer::SetRenderScale(u32 thirds) {
 static constexpr u64 kHeavyBuild = 128 << 10; // bytes of SPIR-V from which a compute kernel counts as a long build
 void VulkanRenderer::StartBuilders() {
     build_sync_ = std::getenv("MUA3_VK_SYNC_BUILD") != nullptr;
+    strip_alpha_test_ = std::getenv("MUA3_VK_KEEP_ALPHA_TEST") == nullptr; // (debug: the old shaders, to compare)
     {
         u32 qn = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(display_.Gpu(), &qn, nullptr);
@@ -1546,14 +1547,16 @@ void VulkanRenderer::SplitKernel(std::string& hlsl, u32 min_lines, u64 hash) {
 // declaration would receive converted values): the same text with those declarations changed, as the Direct3D
 // renderer's ShaderCache::GetVariant makes it.
 VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds, u32 tex_uint, u32 tex_sint, u32 gmem_windows, u32 fixed_swizzle,
-                                                   const u32* swizzles) {
+                                                   const u32* swizzles, bool no_alpha_test) {
     if (!base || !base->ok)
         return base;
     if (base->stage != shader::Stage::Compute || gmem_windows >= shader::kGmemWindows)
         gmem_windows = 0;
     if (base->stage != shader::Stage::Compute || !base->big_text || !swizzles)
         fixed_swizzle = 0;
-    if (!attr_kinds && !tex_uint && !tex_sint && !gmem_windows && !fixed_swizzle) {
+    if (base->stage != shader::Stage::Fragment || !strip_alpha_test_)
+        no_alpha_test = false;
+    if (!attr_kinds && !tex_uint && !tex_sint && !gmem_windows && !fixed_swizzle && !no_alpha_test) {
         EnsureCompiled(*base);
         return base;
     }
@@ -1565,6 +1568,8 @@ VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds,
     for (u32 t = 0; t < 32; t++)
         if ((fixed_swizzle >> t) & 1)
             vh = (vh ^ (0x5357000000000000ull | (u64(t) << 32) | swizzles[t])) * 0x9E3779B97F4A7C15ull;
+    if (no_alpha_test)
+        vh = (vh ^ 0x4E4F415400000001ull) * 0xC2B2AE3D27D4EB4Full;
     const u32 split = base->big_text ? split_lines_ : 0;
     if (split)
         vh = (vh ^ (0x53504C0000000000ull | split)) * 0xC2B2AE3D27D4EB4Full;
@@ -1606,6 +1611,17 @@ VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds,
         hlsl.insert(vsin, "float4 Snorm1010102(uint4 v) {\n"
                           "    const int4 s = int4(v << uint4(22u, 22u, 22u, 30u)) >> int4(22, 22, 22, 30);\n"
                           "    return max(float4(s) / float4(511.0f, 511.0f, 511.0f, 1.0f), -1.0f);\n}\n");
+    // The alpha test is in every pixel shader as a `discard` behind a run-time switch. A shader that can discard gets
+    // its depth and stencil tests after shading from some drivers (a phone's above all): every pixel of a full-screen
+    // lighting draw is then shaded before the stencil test throws most of them away. Draws without the alpha test
+    // (nearly all) use a variant without those lines; what the game's own code discards stays.
+    if (no_alpha_test) {
+        static const std::string head = "    if (drv_misc.w != 0u) { float ref = asfloat(drv_misc.z);", tail = "if (!at_pass) discard; }\n";
+        const size_t a = hlsl.find(head);
+        const size_t b = a == std::string::npos ? a : hlsl.find(tail, a);
+        if (b != std::string::npos)
+            hlsl.erase(a, b + tail.size() - a);
+    }
     // Integer textures: typed declarations, and loads reinterpreted so the shader sees the raw integer bits.
     for (u32 t = 0; t < 32; t++) {
         if (!((tex_uint | tex_sint) & (1u << t)))
@@ -2197,7 +2213,7 @@ void VulkanRenderer::Draw() {
     if (ps_base) {
         ReadStageTextures(*ps_base, m.cb[kCbFragment], m.tic_base, ps_tex);
         IntegerTextures(*ps_base, ps_tex, tu, ts);
-        ps = GetVariant(ps_base, 0, tu, ts);
+        ps = GetVariant(ps_base, 0, tu, ts, 0, 0, nullptr, !m.alpha_test);
     }
     if (!vs->ok || (ps && !ps->ok))
         return skip("shader variant not usable");
