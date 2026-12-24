@@ -283,6 +283,11 @@ private:
     std::atomic<bool> prewarm_reported_{true};
     std::atomic<s64> prewarm_end_ns{0}; // when the last queued shader finished (the report waits for a Present)
     bool replaying_ = false; // Tick() is recreating manifest variants
+    // Strict loop shaders (AMD under Windows, MUA3_STRICT_LOOPS): loop shaders always built with FXC's optimiser, and
+    // bytecode stored without it counts as missing (MapPack, GetBytecode). Decided before the pack is opened.
+    bool strict_loops_ = false;
+    u32 strict_dropped_ = 0; // unoptimised entries left out with no optimised one yet (MapPack)
+    void DecideStrictLoops();
 
     // Programs the game set up (shader/anticipate.h): looked up here, so one never seen before compiles before its
     // first draw. (The game sets up all of its ~4700 programs at boot, so this says nothing about which a level draws:

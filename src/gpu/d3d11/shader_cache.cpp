@@ -552,6 +552,8 @@ bool FailureApplies(shader::Stage stage, u64 hash) {
 } // namespace
 
 
+static bool HasSkipOptimization(const u8* p, size_t n); // (below, with ClearSkipOptimization)
+
 ShaderCache::ShaderCache(ID3D11Device* dev, unsigned build_workers) : dev_(dev), setup_(build_workers != 0) {
     LOG_INFO("Shader", "opening the shader cache");
     g_setup_children = setup_;
@@ -559,6 +561,7 @@ ShaderCache::ShaderCache(ID3D11Device* dev, unsigned build_workers) : dev_(dev),
     fs::create_directories(dump_dir_, ec);
     fs::create_directories(cache_dir_, ec);
     overrides_ = fs::exists("shader_override", ec);
+    DecideStrictLoops();
     OpenPack();
     LoadStagePrograms();
     if (!build_workers)
@@ -1073,6 +1076,7 @@ std::pair<size_t, size_t> ShaderCache::MapPack() {
     }
     size_t entries = 0, pos = 0;
     std::vector<std::pair<u64, u64>> refs; // PackDxbcRef: program, TextKey
+    std::vector<u64> dropped_dxbc, dropped_text; // (strict loop shaders: unoptimised entries left out)
     if (pack_) {
         // One sequential read of the whole pack: walking its entry headers through page faults read a 200 MB pack
         // from a hard disk in small pieces (24 s at launch, and the prewarm then faulted the bytecode in again).
@@ -1090,7 +1094,10 @@ std::pair<size_t, size_t> ShaderCache::MapPack() {
             std::memcpy(&size, pack_ + pos + 9, 4);
             if (pos + 13 + size > pack_size_)
                 break; // a partial entry at the end (crashed mid-write): ignored, overwritten by the next append
-            if (kind == PackDxbc)
+            // strict loop shaders: unoptimised bytecode is left out (built again; a later entry, optimised, wins)
+            if ((kind == PackDxbc || kind == PackText) && strict_loops_ && HasSkipOptimization(pack_ + pos + 13, size))
+                (kind == PackDxbc ? dropped_dxbc : dropped_text).push_back(hash);
+            else if (kind == PackDxbc)
                 pack_dxbc_[hash] = {pos + 13, size};
             else if (kind == PackInfo)
                 pack_info_[hash] = {pos + 13, size};
@@ -1114,6 +1121,17 @@ std::pair<size_t, size_t> ShaderCache::MapPack() {
     for (const auto& [hash, key] : refs) // (the same bytes as its PackText entry)
         if (auto t = pack_text_.find(key); t != pack_text_.end())
             pack_dxbc_[hash] = t->second;
+    // Dropped entries the pack already has an optimised one for (built again in an earlier launch) are not missing.
+    u32 missing_dxbc = 0, missing_text = 0;
+    for (const u64 h : dropped_dxbc)
+        missing_dxbc += !pack_dxbc_.count(h);
+    for (const u64 h : dropped_text)
+        missing_text += !pack_text_.count(h);
+    strict_dropped_ = missing_dxbc + missing_text;
+    if (strict_loops_ && (!dropped_dxbc.empty() || !dropped_text.empty()))
+        LOG_INFO("Shader", "strict loop shaders: {} bytecodes and {} shared texts in the pack were built without FXC's "
+                 "optimiser: {} and {} of them are left out (built again, optimised, at their next use), the rest were "
+                 "built again already", dropped_dxbc.size(), dropped_text.size(), missing_dxbc, missing_text);
     return {pos, entries};
 }
 
@@ -1250,7 +1268,7 @@ void ShaderCache::PackPut(PackKind kind, u64 hash, std::span<const u8> data) {
 }
 
 bool ShaderCache::HasBytecode(const HostShader& s) const {
-    return pack_dxbc_.count(s.hash) || fs::exists(CachePath(s, StageTarget(s.stage)));
+    return pack_dxbc_.count(s.hash) || (!strict_loops_ && fs::exists(CachePath(s, StageTarget(s.stage))));
 }
 
 // The HLSL compiler's identity for TextKey: its file version and size (Microsoft's beside mua3.exe, or the system's:
@@ -1300,37 +1318,50 @@ bool ShaderCache::NarrowsGmem() {
 // FXC marks what it built with D3DCOMPILE_SKIP_OPTIMIZATION (LoopFxcFlags, PCs with 8 logical CPUs or fewer) with a
 // flag that tells the graphics driver to leave it unoptimised as well. Clears it and signs the container again;
 // false: not set (or not a shader).
-static bool ClearSkipOptimization(std::vector<u8>& blob) {
-    constexpr u32 kSkipOptimization = 1u << 15; // (D3D11_1_SB_GLOBAL_FLAG_SKIP_OPTIMIZATION)
-    auto u32_at = [&](size_t o) { u32 v; std::memcpy(&v, &blob[o], 4); return v; };
-    if (blob.size() < 32 || std::memcmp(blob.data(), "DXBC", 4) != 0)
-        return false;
+constexpr u32 kSkipOptimization = 1u << 15; // (D3D11_1_SB_GLOBAL_FLAG_SKIP_OPTIMIZATION)
+// The offset of the shader's dcl_globalFlags token, or 0 (none, or not a shader).
+static size_t GlobalFlagsAt(const u8* p, size_t n) {
+    auto u32_at = [&](size_t o) { u32 v; std::memcpy(&v, p + o, 4); return v; };
+    if (n < 32 || std::memcmp(p, "DXBC", 4) != 0)
+        return 0;
     const u32 chunks = u32_at(28);
-    for (u32 i = 0; i < chunks && 36 + size_t(i) * 4 <= blob.size(); i++) {
+    for (u32 i = 0; i < chunks && 36 + size_t(i) * 4 <= n; i++) {
         const size_t c = u32_at(32 + i * 4);
-        if (c + 16 > blob.size() || (std::memcmp(&blob[c], "SHEX", 4) != 0 && std::memcmp(&blob[c], "SHDR", 4) != 0))
+        if (c + 16 > n || (std::memcmp(p + c, "SHEX", 4) != 0 && std::memcmp(p + c, "SHDR", 4) != 0))
             continue;
-        const size_t end = std::min(blob.size(), c + 8 + size_t(u32_at(c + 4)));
+        const size_t end = std::min(n, c + 8 + size_t(u32_at(c + 4)));
         for (size_t o = c + 16; o + 4 <= end;) { // (after the version and the length; the flags are declared first)
-            u32 t = u32_at(o);
+            const u32 t = u32_at(o);
             const u32 op = t & 0x7FF, len = (t >> 24) & 0x7F;
-            if (op == 0x6A) { // dcl_globalFlags
-                if (!(t & kSkipOptimization))
-                    return false;
-                t &= ~kSkipOptimization;
-                std::memcpy(&blob[o], &t, 4);
-                u32 sum[4];
-                dxbc::Checksum(blob.data(), blob.size(), sum);
-                std::memcpy(&blob[4], sum, 16);
-                return true;
-            }
+            if (op == 0x6A) // dcl_globalFlags
+                return o;
             if (op == 0x35 || !len) // (custom data: no flags before it)
-                return false;
+                return 0;
             o += size_t(len) * 4;
         }
-        return false;
+        return 0;
     }
-    return false;
+    return 0;
+}
+static bool HasSkipOptimization(const u8* p, size_t n) {
+    const size_t o = GlobalFlagsAt(p, n);
+    u32 t = 0;
+    if (o)
+        std::memcpy(&t, p + o, 4);
+    return o && (t & kSkipOptimization);
+}
+static bool ClearSkipOptimization(std::vector<u8>& blob) {
+    if (!HasSkipOptimization(blob.data(), blob.size()))
+        return false;
+    const size_t o = GlobalFlagsAt(blob.data(), blob.size());
+    u32 t;
+    std::memcpy(&t, &blob[o], 4);
+    t &= ~kSkipOptimization;
+    std::memcpy(&blob[o], &t, 4);
+    u32 sum[4];
+    dxbc::Checksum(blob.data(), blob.size(), sum);
+    std::memcpy(&blob[4], sum, 16);
+    return true;
 }
 
 // A pixel shader whose only discard is the alpha test the translator appends (HostShader::alpha_cut): that instruction
@@ -1392,9 +1423,44 @@ bool ShaderCache::ForDriver(std::vector<u8>& blob) {
     return true;
 }
 
+// Strict loop shaders: on AMD's Windows driver, unoptimised loop bytecode hangs the GPU (a TDR, "device hung") on the
+// title screen on PCs with 8 logical CPUs or fewer, where FXC skips its optimiser for loop shaders (RX 580 at 6 and 8
+// CPUs, RX 9070 XT at 8, report 20261224-192428-8c4e79; clearing the mark, ecd2b5b, did not help). There every loop
+// shader is built with FXC's optimiser, and bytecode stored without it counts as missing: built again, and the newer
+// entry later in the pack wins. AMD and not Wine (the Steam Deck's driver runs it fine); MUA3_STRICT_LOOPS=0/1
+// overrides (tests on other cards). A player's own MUA3_FXC_SKIPOPT_LOOPS still wins over it.
+void ShaderCache::DecideStrictLoops() {
+    int mode = -1;
+    if (const char* e = std::getenv("MUA3_STRICT_LOOPS"); e && (*e == '0' || *e == '1'))
+        mode = *e == '1';
+    bool amd = false;
+    if (mode < 0 && dev_) {
+        ComPtr<IDXGIDevice> dd;
+        ComPtr<IDXGIAdapter> ad;
+        DXGI_ADAPTER_DESC desc{};
+        amd = SUCCEEDED(dev_->QueryInterface(IID_PPV_ARGS(&dd))) && SUCCEEDED(dd->GetAdapter(&ad)) &&
+              SUCCEEDED(ad->GetDesc(&desc)) && desc.VendorId == 0x1002;
+    }
+    strict_loops_ = mode == 1 || (mode < 0 && amd && !UnderWine());
+    if (!strict_loops_)
+        return;
+    if (const char* e = std::getenv("MUA3_FXC_SKIPOPT_LOOPS"); e && *e) {
+        LOG_INFO("Shader", "strict loop shaders: MUA3_FXC_SKIPOPT_LOOPS={} is set, so it decides", e);
+        strict_loops_ = *e == '0';
+        return;
+    }
+    // Before SkipLoopOptimisation is first asked (it decides once), and for the compile children, which inherit it.
+    _putenv_s("MUA3_FXC_SKIPOPT_LOOPS", "0");
+    SetEnvironmentVariableW(L"MUA3_FXC_SKIPOPT_LOOPS", L"0");
+    LOG_INFO("Shader", "strict loop shaders ({}): loop shaders built with FXC's optimiser, unoptimised bytecode built "
+             "again", mode == 1 ? "MUA3_STRICT_LOOPS" : "AMD under Windows");
+}
+
 bool ShaderCache::HasBytecodeFor(u64 hash, shader::Stage stage) const {
+    // (strict: loose files are not trusted unread; the pack holds everything a current version wrote)
     return pack_dxbc_.count(hash) ||
-           fs::exists(cache_dir_ / fmt::format("{:016x}_{}_v{}.dxbc", hash, StageTarget(stage), kTranslatorVersion));
+           (!strict_loops_ &&
+            fs::exists(cache_dir_ / fmt::format("{:016x}_{}_v{}.dxbc", hash, StageTarget(stage), kTranslatorVersion)));
 }
 
 bool ShaderCache::GetBytecode(const HostShader& s, std::vector<u8>& out) {
@@ -1403,6 +1469,8 @@ bool ShaderCache::GetBytecode(const HostShader& s, std::vector<u8>& out) {
         return true;
     }
     out = common::ReadFile(CachePath(s, StageTarget(s.stage)));
+    if (strict_loops_ && HasSkipOptimization(out.data(), out.size()))
+        out.clear(); // (strict loop shaders: built again, optimised; the new file replaces it)
     if (out.empty())
         return false;
     PackPut(PackDxbc, s.hash, out); // folded in: the next launch reads it from the pack
@@ -1576,6 +1644,10 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
                          s.hash, err.substr(0, 200));
                 blob.assign((const u8*)code->GetBufferPointer(), (const u8*)code->GetBufferPointer() + code->GetBufferSize());
                 err.clear();
+                // strict loop shaders: stored without the mark, or it would be dropped and built again at every launch
+                // (the optimiser fails on it every time; these are not the loop shaders strict mode is for)
+                if (strict_loops_)
+                    ClearSkipOptimization(blob);
                 if (!cached.empty()) {
                     common::WriteFile(cached, blob);
                     PackPut(PackDxbc, s.hash, blob);
