@@ -116,6 +116,8 @@ def main():
     # Native libraries without their debug info (the unstripped ones stay in build/android for crash symbols)
     libs = {
         'libmain.so': lib,
+        # (the custom graphics driver loader and its hooks, when external/libadrenotools was there at build time)
+        **{n: NATIVE / n for n in ('libmua3_driver.so', 'libhook_impl.so', 'libmain_hook.so') if (NATIVE / n).exists()},
         'libSDL3.so': NATIVE / 'SDL' / 'libSDL3.so',
         'libc++_shared.so': LLVM / 'sysroot' / 'usr' / 'lib' / 'aarch64-linux-android' / 'libc++_shared.so',
     }
@@ -128,6 +130,8 @@ def main():
         # The font of the on-screen controls and the launcher (Exo 2, SIL OFL 1.1), with its licence
         for f in sorted((REPO / 'third_party' / 'fonts' / 'exo2').iterdir()):
             apk.write(f, f'assets/fonts/{f.name}')
+        if 'libmua3_driver.so' in libs: # (libadrenotools, BSD-2-Clause: its licence goes with it)
+            apk.write(MAIN / 'external' / 'libadrenotools' / 'LICENSE', 'assets/licenses/libadrenotools-LICENSE.txt')
         for name in libs:
             apk.write(OUT / 'lib' / name, f'lib/arm64-v8a/{name}')
     run(BUILD_TOOLS / 'zipalign.exe', '-f', '-P', '16', '4', OUT / 'base.apk', OUT / 'aligned.apk')

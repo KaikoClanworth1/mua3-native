@@ -9,6 +9,7 @@
 #include <string>
 #include <thread>
 
+#include <dlfcn.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
 
@@ -60,6 +61,63 @@ int StartProblem(const std::string& headline, const std::string& advice) {
     }
     std::remove(kStarting);
     return 1;
+}
+
+// The mark of a start on a custom graphics driver (Drivers.java): there until the game has run for a minute. When
+// the next start finds it, that driver failed and the launcher goes back to the phone's own.
+const char* const kDriverStarting = "driver_starting.txt";
+
+// The system's Vulkan library opened on the custom driver the player chose (MUA3_DRIVER_DIR + MUA3_DRIVER_LIB, set
+// by GameActivity), as vkGetInstanceProcAddr; null when none is chosen or it could not be loaded (the log says why;
+// the phone's own driver is used then). Test builds: MUA3_DRIVER_SYSTEM=1 takes the phone's own driver through the
+// same loader.
+void* CustomVulkan() {
+    const char* dir = std::getenv("MUA3_DRIVER_DIR");
+    const char* lib = std::getenv("MUA3_DRIVER_LIB");
+    const char* name = std::getenv("MUA3_DRIVER_NAME");
+    const bool system = std::getenv("MUA3_DRIVER_SYSTEM") != nullptr;
+    if (!(dir && lib) && !system)
+        return nullptr;
+    const std::string what = dir && lib ? fmt::format("graphics driver \"{}\" ({})", name ? name : "", lib) : std::string("the phone's own driver through the loader");
+#ifdef MUA3_DRIVER_LOADER
+    const char* hooks = std::getenv("MUA3_NATIVE_LIB_DIR");
+    if (!hooks) {
+        LOG_WARN("Main", "{}: the app's library folder is not known; the phone's own driver is used", what);
+        return nullptr;
+    }
+    if (FILE* f = std::fopen(kDriverStarting, "w")) // (a crash from here on is this driver's: see above)
+        std::fclose(f);
+    void* loader = dlopen("libmua3_driver.so", RTLD_NOW);
+    if (!loader) {
+        LOG_WARN("Main", "{}: the driver loader did not load ({}); the phone's own driver is used", what, dlerror());
+        std::remove(kDriverStarting);
+        return nullptr;
+    }
+    auto ready = reinterpret_cast<int (*)()>(dlsym(loader, "mua3_driver_loader_ready"));
+    auto open = reinterpret_cast<void* (*)(const char*, const char*, const char*)>(dlsym(loader, "mua3_open_vulkan"));
+    if (!ready || !open || !ready()) {
+        LOG_WARN("Main", "{}: custom drivers cannot be loaded on this Android version; the phone's own driver is used", what);
+        std::remove(kDriverStarting);
+        return nullptr;
+    }
+    void* vulkan = dir && lib ? open(hooks, dir, lib) : open(hooks, nullptr, nullptr);
+    void* entry = vulkan ? dlsym(vulkan, "vkGetInstanceProcAddr") : nullptr;
+    if (!entry) {
+        LOG_WARN("Main", "{}: it could not be loaded; the phone's own driver is used", what);
+        std::remove(kDriverStarting);
+        return nullptr;
+    }
+    // (the first call through it: the Vulkan library answers with its version)
+    using GetProc = void (*(*)(void*, const char*))();
+    unsigned version = 0;
+    if (auto fn = reinterpret_cast<int (*)(unsigned*)>(reinterpret_cast<GetProc>(entry)(nullptr, "vkEnumerateInstanceVersion")))
+        fn(&version);
+    LOG_INFO("Main", "{}: loaded (Vulkan library {}.{}.{})", what, version >> 22, (version >> 12) & 0x3ff, version & 0xfff);
+    return entry;
+#else
+    LOG_WARN("Main", "{} was chosen, but this build cannot load custom drivers: the phone's own driver is used", what);
+    return nullptr;
+#endif
 }
 
 // A Vulkan start error in the player's words. (The renderer's text names the driver's version in brackets.)
@@ -142,13 +200,9 @@ int main(int, char**) {
     if (!window) {
         return StartProblem("The app could not open its window.", fmt::format("The system reported: {}. Restarting the phone can help.", SDL_GetError()));
     }
-    // A custom graphics driver the player chose in the launcher (MUA3_DRIVER_DIR, MUA3_DRIVER_LIB). The loader for
-    // it is not part of this build yet: said in the log, and the phone's own driver is used.
-    if (const char* lib = std::getenv("MUA3_DRIVER_LIB")) {
-        const char* name = std::getenv("MUA3_DRIVER_NAME");
-        LOG_WARN("Main", "graphics driver \"{}\" ({}) was chosen, but this build cannot load custom drivers: the phone's own driver is used",
-                 name ? name : "", lib);
-    }
+    // A custom graphics driver the player chose in the launcher (CustomVulkan above). Null: the phone's own.
+    void* custom_vulkan = CustomVulkan();
+    (void)custom_vulkan; // (handed to the renderer once its Init takes an entry point: with the Vulkan chat)
     android::VkDisplay display;
     std::string error;
     if (!display.Init(window, error)) {
@@ -262,6 +316,7 @@ int main(int, char**) {
         if (starting && std::chrono::steady_clock::now() - started > std::chrono::seconds(60)) {
             starting = false;
             std::remove(kStarting);
+            std::remove(kDriverStarting);
         }
         (void)frame;
         if (running && std::chrono::steady_clock::now() >= next_dump && std::getenv("MUA3_WATCH")) {

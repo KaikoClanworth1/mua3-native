@@ -1,9 +1,10 @@
 // MUA3 Native - custom graphics drivers: the packages a player added (a Turnip build for an Adreno chip, say), kept in
 // the app's internal storage, and which one the game should load in place of the phone's own driver.
 //
-// A package is a .zip with a meta.json at its top that names one driver library ("libraryName"). Only that library and
-// meta.json are ever taken out of a package, and the library must be a 64-bit ARM shared object. Nothing from a
-// package is run by this app: the library is only handed to the Vulkan loader as the driver.
+// A package is a .zip with a meta.json at its top that names the driver library ("libraryName"); it may hold more
+// libraries the driver needs beside it (the format: libadrenotools, tools/ADPKG.md). Only meta.json and the .so files
+// at the top of the package are taken out, and each must be a 64-bit ARM shared object. Nothing from a package is run
+// by this app: the libraries are only handed to the Vulkan loader as the driver.
 //
 // A driver that does not start must not lock the player out: the game leaves a mark before it starts Vulkan on a
 // custom driver and takes it away once frames are shown. A mark that is still there at the next start means the
@@ -26,7 +27,8 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 final class Drivers {
-    static final long MAX_ZIP = 300L << 20, MAX_LIBRARY = 200L << 20;
+    static final long MAX_ZIP = 300L << 20, MAX_LIBRARY = 200L << 20, MAX_ALL = 400L << 20;
+    private static final String LIBRARY_NAME = "[A-Za-z0-9._+-]{1,96}\\.so";
     private static final int MAX_META = 64 << 10;
 
     static final class Driver {
@@ -61,7 +63,7 @@ final class Drivers {
             return out;
         java.util.Arrays.sort(dirs);
         for (File d : dirs) {
-            if (!d.isDirectory())
+            if (!d.isDirectory() || d.getName().startsWith("."))
                 continue;
             try {
                 Driver v = parse(readAll(new FileInputStream(new File(d, "meta.json")), MAX_META));
@@ -166,32 +168,43 @@ final class Drivers {
             String folder = safeName(d.name.isEmpty() ? fallbackName : d.name);
             File dir = new File(root(c), folder), tmp = new File(root(c), ".adding");
             root(c).mkdirs();
-            tmp.delete();
-            try (InputStream in = z.getInputStream(lib); OutputStream out = new FileOutputStream(tmp)) {
-                byte[] buf = new byte[1 << 16];
-                long total = 0;
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    total += n;
-                    if (total > MAX_LIBRARY)
-                        throw new Problem("The driver library is larger than 200 MB.");
-                    out.write(buf, 0, n);
+            clear(tmp);
+            if (!tmp.mkdirs())
+                throw new Problem("Could not make the driver's folder.");
+            // The driver and the libraries beside it: plain names at the top of the package, each checked.
+            long total = 0;
+            for (Enumeration<? extends ZipEntry> e = z.entries(); e.hasMoreElements();) {
+                ZipEntry en = e.nextElement();
+                String name = en.getName();
+                if (en.isDirectory() || !name.matches(LIBRARY_NAME) || name.startsWith("."))
+                    continue;
+                File out = new File(tmp, name);
+                try (InputStream in = z.getInputStream(en); OutputStream o = new FileOutputStream(out)) {
+                    byte[] buf = new byte[1 << 16];
+                    long size = 0;
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        size += n;
+                        total += n;
+                        if (size > MAX_LIBRARY || total > MAX_ALL)
+                            throw new Problem("The libraries in the package are too large to be a driver.");
+                        o.write(buf, 0, n);
+                    }
                 }
+                String why = notArm64Library(out);
+                if (why != null) {
+                    clear(tmp);
+                    throw new Problem((name.equals(d.library) ? "The driver in the package" : name + " in the package") + " is not usable here: " + why + ".");
+                }
+                out.setReadOnly();
             }
-            String why = notArm64Library(tmp);
-            if (why != null) {
-                tmp.delete();
-                throw new Problem("The driver in the package is not usable here: " + why + ".");
+            try (OutputStream out = new FileOutputStream(new File(tmp, "meta.json"))) {
+                out.write(meta);
             }
             remove(c, folder); // (the same driver added again replaces the old copy)
-            if (!dir.mkdirs() && !dir.isDirectory())
-                throw new Problem("Could not make the driver's folder.");
-            File target = new File(dir, d.library);
-            if (!tmp.renameTo(target))
+            if (!tmp.renameTo(dir)) {
+                clear(tmp);
                 throw new Problem("Could not store the driver.");
-            target.setReadOnly();
-            try (OutputStream out = new FileOutputStream(new File(dir, "meta.json"))) {
-                out.write(meta);
             }
             return d.name.isEmpty() ? folder : d.name;
         } catch (Problem p) {
@@ -199,7 +212,7 @@ final class Drivers {
         } catch (java.util.zip.ZipException e) {
             throw new Problem("This file is not a .zip package.");
         } catch (Exception e) {
-            new File(root(c), ".adding").delete();
+            clear(new File(root(c), ".adding"));
             throw new Problem("Could not read the package (" + e + ").");
         }
     }
@@ -209,7 +222,7 @@ final class Drivers {
         Driver d = new Driver();
         d.library = j.optString("libraryName", "");
         // A plain file name: no folders, no "..", nothing but the driver library itself.
-        if (!d.library.matches("[A-Za-z0-9._+-]{1,96}\\.so") || d.library.startsWith("."))
+        if (!d.library.matches(LIBRARY_NAME) || d.library.startsWith("."))
             throw new Exception("no usable libraryName");
         d.name = clean(j.optString("name", ""), 60);
         d.description = clean(j.optString("description", ""), 300);
@@ -243,6 +256,14 @@ final class Drivers {
         if (type != 3)
             return "it is not a shared library";
         return null;
+    }
+
+    private static void clear(File dir) {
+        File[] files = dir.listFiles();
+        if (files != null)
+            for (File f : files)
+                f.delete();
+        dir.delete();
     }
 
     private static String safeName(String s) {

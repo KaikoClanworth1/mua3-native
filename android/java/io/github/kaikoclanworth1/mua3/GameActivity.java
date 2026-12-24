@@ -24,8 +24,8 @@ public class GameActivity extends SDLActivity {
                 Os.setenv("MUA3_DRIVER_DIR", new java.io.File(Drivers.root(this), driver.folder).getAbsolutePath() + "/", true);
                 Os.setenv("MUA3_DRIVER_LIB", driver.library, true);
                 Os.setenv("MUA3_DRIVER_NAME", driver.name, true);
-                Os.setenv("MUA3_NATIVE_LIB_DIR", getApplicationInfo().nativeLibraryDir + "/", true);
             }
+            Os.setenv("MUA3_NATIVE_LIB_DIR", getApplicationInfo().nativeLibraryDir + "/", true);
             // Test builds: MUA3_* extras (adb shell am start ... --es MUA3_X value) become environment variables of the
             // game. A released app takes none.
             boolean test = (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;

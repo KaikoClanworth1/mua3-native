@@ -75,3 +75,51 @@ target_compile_options(main PRIVATE -march=armv8-a+crypto -fno-strict-aliasing -
 target_link_libraries(main PRIVATE fmt::fmt SDL3::SDL3-shared vulkan log android mediandk)
 # (--no-dependent-libraries: shared files name Windows libraries in #pragma comment(lib))
 target_link_options(main PRIVATE -Wl,--no-undefined -Wl,--no-dependent-libraries)
+
+# Custom graphics drivers (optional): libadrenotools from external/ (scripts/fetch-deps.sh), built into its own
+# library beside libmain.so, which loads it only when the player chose a driver. Without the folder the app builds
+# the same and the launcher's GRAPHICS DRIVER page stays out.
+set(ADRENO ${EXT}/libadrenotools)
+if(EXISTS ${ADRENO}/src/driver.cpp AND EXISTS ${ADRENO}/lib/linkernsbypass/android_linker_ns.cpp)
+    # One function of it is corrected on the way in (upstream issue 26, "Incompatibility with upcoming Android 17"):
+    # it lifts the branch protection from the page of a stack variable instead of the linker function it is about
+    # to call, ignores a refusal, and walks code without a bound. Here: the right page, read and execute only, a
+    # bound of 64 instructions, and when the system refuses, the loader reports "not usable" instead of crashing.
+    file(READ ${ADRENO}/lib/linkernsbypass/android_linker_ns.cpp NS_SOURCE)
+    set(NS_OLD_1 "mprotect(align_ptr(reinterpret_cast<void *>(&dlopen)), getpagesize(), PROT_WRITE | PROT_READ | PROT_EXEC);")
+    set(NS_NEW_1 "if (mprotect(align_ptr(reinterpret_cast<void *>(&dlopen)), getpagesize(), PROT_READ | PROT_EXEC) != 0) return static_cast<loader_dlopen_t>(nullptr);")
+    set(NS_OLD_2 "while (!blInstr->Verify())\n            blInstr++;")
+    set(NS_NEW_2 "for (int walked{}; !blInstr->Verify(); blInstr++)\n            if (++walked > 64) return static_cast<loader_dlopen_t>(nullptr);")
+    set(NS_OLD_3 "mprotect(align_ptr(reinterpret_cast<void *>(&loader_dlopen)), getpagesize(), PROT_WRITE | PROT_READ | PROT_EXEC);")
+    set(NS_NEW_3 "if (!loader_dlopen || mprotect(align_ptr(reinterpret_cast<void *>(loader_dlopen)), getpagesize(), PROT_READ | PROT_EXEC) != 0) return;")
+    foreach(N 1 2 3)
+        string(FIND "${NS_SOURCE}" "${NS_OLD_${N}}" NS_AT)
+        if(NS_AT EQUAL -1)
+            message(FATAL_ERROR "external/libadrenotools is not the pinned version: correction ${N} does not apply (scripts/fetch-deps.sh)")
+        endif()
+        string(REPLACE "${NS_OLD_${N}}" "${NS_NEW_${N}}" NS_SOURCE "${NS_SOURCE}")
+    endforeach()
+    file(WRITE ${CMAKE_BINARY_DIR}/adrenotools/android_linker_ns.cpp "${NS_SOURCE}")
+
+    add_library(linkernsbypass STATIC ${CMAKE_BINARY_DIR}/adrenotools/android_linker_ns.cpp
+                                      ${ADRENO}/lib/linkernsbypass/elf_soname_patcher.cpp)
+    target_include_directories(linkernsbypass PUBLIC ${ADRENO}/lib/linkernsbypass)
+    target_link_libraries(linkernsbypass PUBLIC android dl)
+
+    # The hooks, loaded by name from the app's native library folder into the driver's linker namespace.
+    add_library(hook_impl SHARED ${ADRENO}/src/hook/hook_impl.cpp)
+    target_include_directories(hook_impl PRIVATE ${ADRENO}/include)
+    target_link_libraries(hook_impl PRIVATE linkernsbypass log)
+    set_target_properties(hook_impl PROPERTIES CXX_VISIBILITY_PRESET hidden)
+    add_library(main_hook SHARED ${ADRENO}/src/hook/main_hook.c)
+    target_link_options(main_hook PRIVATE -z global)
+    target_link_libraries(main_hook PRIVATE hook_impl)
+
+    # (Only the driver loading of libadrenotools: not its BCn patcher, file redirection or memory import.)
+    add_library(mua3_driver SHARED ${SRC}/android/driver/driver_open.cpp ${ADRENO}/src/driver.cpp)
+    target_include_directories(mua3_driver PRIVATE ${ADRENO}/include ${ADRENO}/src)
+    target_link_libraries(mua3_driver PRIVATE linkernsbypass log)
+    set_target_properties(mua3_driver PROPERTIES CXX_VISIBILITY_PRESET hidden)
+    add_dependencies(main mua3_driver hook_impl main_hook)
+    target_compile_definitions(main PRIVATE MUA3_DRIVER_LOADER=1)
+endif()
