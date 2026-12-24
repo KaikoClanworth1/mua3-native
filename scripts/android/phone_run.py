@@ -301,11 +301,10 @@ def run(a):
     if not a.keep_cache and a.cold:
         as_app(f'rm -f {FILES}/shader_cache/vulkan_*.bin')
     extras = {'MUA3_DEBUG_STAGE': '1', 'MUA3_CHAPTER': str(a.chapter), 'MUA3_CHECKPOINT': a.checkpoint, 'MUA3_SAVE_TEMPLATE': 'debug_template',
-              'MUA3_DEBUG_HEROLEVEL': str(a.herolevel or 10 + 6 * a.chapter), 'MUA3_COMMANDS': '1', 'MUA3_MUTE': '1', 'MUA3_OVER_LOCK': '1'}
+              'MUA3_DEBUG_HEROLEVEL': str(a.herolevel or 10 + 6 * a.chapter), 'MUA3_COMMANDS': '1', 'MUA3_MUTE': '1'}
     for e in a.env or []:
         k, _, v = e.partition('=')
         extras[k] = v
-    sh('input keyevent KEYCODE_WAKEUP')  # (the screen only; a locked phone stays locked, the test build shows above the lock)
     sh(f'am start -n {PKG}/.BootActivity --ez play true ' + ' '.join(f'--es {k} {v}' for k, v in extras.items()))
     g = Game()
     for _ in range(20):  # (the game starts a new log)
