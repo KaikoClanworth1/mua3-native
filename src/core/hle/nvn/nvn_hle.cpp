@@ -18,6 +18,13 @@
 #include <fstream>
 #include <atomic>
 #include <cstdlib>
+#ifndef _WIN32
+#include <dirent.h>
+#include <cstdio>
+#include <map>
+#include <vector>
+#include <time.h>
+#endif
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -1600,6 +1607,69 @@ void WindowAcquireTexture(State& s) {
     TimelineEvent("acquire", index);
     Return(s, 0);
 }
+#ifndef _WIN32
+// MUA3_LATE_LOG=1 (tests): for a frame over 22 ms, which threads used the most CPU in it and what the same threads used
+// in the frame before, which tells work that ran long (and whose) from a wait that ended late. Called by the
+// presenting thread once a frame; reads every thread's CPU clock (about 40 short system calls a frame).
+static void LateFrameLog(double wall) {
+    static const bool on = std::getenv("MUA3_LATE_LOG") != nullptr;
+    if (!on)
+        return;
+    struct T {
+        std::string name;
+        double last = 0, cur = 0, prev = 0; // CPU ms: clock at the last present, used in this frame, in the one before
+    };
+    static std::map<int, T> threads;
+    static int frame = 0, shown = 0;
+    static double wall_prev = 0;
+    if (frame++ % 120 == 0) { // the thread list, every two seconds
+        if (DIR* dir = opendir("/proc/self/task")) {
+            while (dirent* e = readdir(dir)) {
+                const int tid = std::atoi(e->d_name);
+                if (tid <= 0 || threads.count(tid))
+                    continue;
+                char path[64], name[32]{};
+                std::snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+                if (FILE* f = std::fopen(path, "r")) {
+                    if (std::fgets(name, sizeof(name), f))
+                        name[std::strcspn(name, "\n")] = 0;
+                    std::fclose(f);
+                }
+                threads[tid].name = name;
+            }
+            closedir(dir);
+        }
+    }
+    std::vector<std::pair<double, const T*>> top;
+    double all = 0;
+    for (auto it = threads.begin(); it != threads.end();) {
+        timespec ts;
+        const clockid_t clk = clockid_t((~unsigned(it->first) << 3) | 6); // this thread's CPU clock
+        if (clock_gettime(clk, &ts) != 0) {
+            it = threads.erase(it); // gone
+            continue;
+        }
+        T& t = it->second;
+        const double now = double(ts.tv_sec) * 1e3 + double(ts.tv_nsec) / 1e6;
+        t.prev = t.cur;
+        t.cur = t.last ? now - t.last : 0;
+        t.last = now;
+        all += t.cur;
+        top.emplace_back(t.cur, &t);
+        ++it;
+    }
+    if (wall > 22 && wall < 100 && shown < 600) {
+        shown++;
+        std::sort(top.begin(), top.end(), [](auto& x, auto& y) { return x.first > y.first; });
+        std::string s;
+        for (size_t i = 0; i < top.size() && i < 5; i++)
+            s += fmt::format(" {} {:.1f} ({:.1f})", top[i].second->name, top[i].first, top[i].second->prev);
+        LOG_INFO("NVN", "late frame: {:.1f} ms after one of {:.1f}; CPU ms of all threads {:.1f}; most (and in the frame before):{}", wall, wall_prev, all, s);
+    }
+    wall_prev = wall;
+}
+#endif
+
 // void nvnQueuePresentTexture(NVNqueue*, NVNwindow*, int textureIndex)
 void QueuePresentTexture(State& s) {
     const u64 window = s.x[1];
@@ -1631,6 +1701,11 @@ void QueuePresentTexture(State& s) {
     const auto now = std::chrono::steady_clock::now();
     if (q.last_present != std::chrono::steady_clock::time_point{})
         q.frame_ms.push_back(std::chrono::duration<float, std::milli>(now - q.last_present).count());
+
+#ifndef _WIN32
+    if (!q.frame_ms.empty())
+        LateFrameLog(double(q.frame_ms.back()));
+#endif
     q.last_present = now;
     if (now - q.fps_t0 > std::chrono::seconds(5)) {
         const double secs = std::chrono::duration<double>(now - q.fps_t0).count();

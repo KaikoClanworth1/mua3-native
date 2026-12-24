@@ -126,3 +126,51 @@ Same conditions as the table above (cover screen, charger, start at skin 33 C, 1
 - **A start in portrait:** one run started behind the portrait lock screen kept a 1080x2520 swapchain for the whole run
   (its result is void). Stage a04b9c8 asks the surface's size again after a new swapchain; the case has not come up
   again, so the fix is not confirmed on the phone.
+
+## Pixel shaders without the alpha-test discard: 2026-12-24
+
+Cover screen, on the charger, start skin at most 33 C, 150 s played before 90 s measured (the short protocol, not the
+10-minute warm one). "Late" is the share of frames over 20 ms.
+
+| Scene | Vulkan stage | Scene size | fps avg / worst 5 s / last minute | p99 ms, late | GPU busy, clock | Skin at the end |
+|---|---|---|---|---|---|---|
+| ch 2 ST020, `MUA3_VK_KEEP_ALPHA_TEST=1` (the shaders as before) | b1938bd | 1280x720 | 45.5 / 42.4 / 44.3 | -, 83.7 % | 96 %, 687 MHz | 44.8 C |
+| ch 2 ST020 | b1938bd | 1280x720 | 59.5 / 56.7 / 59.4 | 24.1, 6.2 % | 72 %, 540 MHz | 42.5 C |
+| ch 2 ST020 | b1938bd | 1920x1080 | 58.8 / 53.3 / 59.2 | 26.3, 3.9 % | 75 %, 735 MHz | 45.2 C (status 3) |
+| ch 9 ST090 | b1938bd | 1280x720 | 58.9 / 53.6 / 58.5 | 23.8, 6.7 % | 70 %, 589 MHz | 43.2 C (status 2) |
+| ch 1 ST010 | b1938bd | 1280x720 | 59.8 / 58.8 / 59.9 | 20.3, 1.6 % | 76 %, 443 MHz | 41.1 C (status 1) |
+| ch 11 ST112 | b1938bd | 1280x720 | 59.5 / 58.7 / 59.6 | 33.7, 9.2 % | 64 %, 409 MHz | 41.3 C (status 2) |
+
+- **What changed:** every generated pixel shader ended with a run-time alpha-test block holding a `discard`. A shader
+  that can discard makes the Adreno run depth and stencil tests after shading, so the six full-screen lighting draws
+  shaded every pixel and the stencil test threw most away afterwards. Stage b1938bd builds the shader without that block
+  for draws whose alpha test is off. GPU time a frame in ST020 at 1280x720 (`MUA3_VK_GPU_TIMES=2`): 22.3 ms with the old
+  shaders, 12.0-12.5 ms with the new ones in the same build; the piece with three of the lighting draws 7.3-8.0 -> 2.4-2.5 ms.
+- **Picture:** checked in three fight shots a run and a contact sheet of a screen recording of ST020: lighting, ink
+  lines, target rings and the floor grates (alpha cut-outs) are right.
+- **Optimising the shaders offline** (spirv-opt -O on the six lighting shaders, loaded through `shader_override`) had
+  gained about 2 of 22 ms before this stage and no frame rate; dropped.
+- **Not locked yet.** The averages are at 60 but 1.6-9.2 % of frames are late and the worst 5 s is under 58 in ST020 and
+  ST090. The GPU has room in every scene, so what is left is on the CPU side (next section).
+- **1920x1080** now reaches the same frame rate in ST020 but heats the phone to status 3 within four minutes; 1280x720
+  stays the phone's default.
+
+## Where the late frames come from: 2026-12-24
+
+`MUA3_LATE_LOG=1` writes, for every frame over 22 ms, each thread's CPU time in that frame and in the one before.
+ST020 at 1280x720 on Vulkan stage 41572a9 (59.3 fps, 4.2 % late), the last 100 s of the fight, 154 late frames:
+
+- **62 % are the GPU thread, in bursts.** 95 frames (mean 34.9 ms) have the GPU thread at 15-39 ms of CPU against its
+  normal 8-14 ms. They come in about 14 bursts of 4-8 frames in a row. No shader or pipeline is built in that time; in
+  a third of the bursts the game's main thread is also long in the first frame (something spawns). With the Vulkan chat.
+- **38 % are single frames of 22-27 ms** in which the game's main and render threads run about double (9.9 and 9.4 ms
+  against 4 and 5.5) and the GPU thread is normal.
+- The GPU thread is never waiting in a late frame of the first kind, and the timeline (`MUA3_NVN_TIMELINE`) shows it
+  idle before a late frame of the second kind: nothing is late because of a wait or a timer.
+- **Tried, no clear gain** (ST112, 60 s measured each, late frames 1.9-7 % with 4.3-9.2 % in plain runs, which is inside
+  the spread between runs): Android performance hints (`MUA3_ADPF=1`, `2`, and with `MUA3_ADPF_TARGET_MS=4` so the
+  system sees the frame threads as over budget), and `MUA3_PRIME=2` / `3` (the busiest frame threads only on the two
+  4.47 GHz cores). The game's threads sit on the 3.53 GHz cores at 2.0-2.7 GHz; the two fastest cores stay at their
+  lowest clock.
+- The draw path of the GPU thread by section (`MUA3_VK_DRAW_PROF=1`, same scene): of 8.0 ms a frame, textures made
+  ready 2.1-2.6, constants and descriptor sets 2.2-2.4, pass, state and the draw call 1.6-1.8, the rest under 0.5 each.

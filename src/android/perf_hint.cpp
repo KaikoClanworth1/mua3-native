@@ -10,6 +10,7 @@
 #include "android/perf_hint.h"
 
 #include <dlfcn.h>
+#include <sched.h>
 #include <dirent.h>
 #include <unistd.h>
 
@@ -94,7 +95,10 @@ void Run(int mode) {
         LOG_INFO("Main", "performance hints: not offered by this Android");
         return;
     }
-    constexpr int64_t kTarget = 14'000'000; // of a 16.7 ms frame: room for the present
+    // Of a 16.7 ms frame: room for the present. MUA3_ADPF_TARGET_MS (tests): a lower target makes the system see the
+    // reported average as over budget, so it raises clocks; late frames come from single long frames, not the average.
+    const char* target_env = std::getenv("MUA3_ADPF_TARGET_MS");
+    const int64_t kTarget = target_env ? std::max<int64_t>(1, std::atoll(target_env)) * 1'000'000 : 14'000'000;
     constexpr size_t kThreads = 6;
     void* session = nullptr;
     std::vector<int32_t> tids;
@@ -166,9 +170,76 @@ void Run(int mode) {
     }
 }
 
+// MUA3_PRIME=n (tests): the n busiest frame threads may only run on the fastest cores (the ones with the highest
+// top clock), picked again every ten seconds; a thread that drops out of the n gets every core back. To see whether
+// frames that run long on the middle cores fit the frame on the fast ones.
+void RunPrime(int count) {
+    cpu_set_t fast, all;
+    CPU_ZERO(&fast);
+    CPU_ZERO(&all);
+    long best = 0;
+    std::vector<std::pair<int, long>> cores;
+    for (int c = 0; c < 64; c++) {
+        char path[96];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+        FILE* f = std::fopen(path, "r");
+        if (!f)
+            continue;
+        long khz = 0;
+        if (std::fscanf(f, "%ld", &khz) == 1) {
+            cores.emplace_back(c, khz);
+            best = std::max(best, khz);
+            CPU_SET(c, &all);
+        }
+        std::fclose(f);
+    }
+    std::string names;
+    for (auto& [c, khz] : cores)
+        if (khz == best) {
+            CPU_SET(c, &fast);
+            names += fmt::format(" {}", c);
+        }
+    if (cores.empty() || CPU_COUNT(&fast) == int(cores.size())) {
+        LOG_INFO("Main", "fast cores: no faster group among {} cores", cores.size());
+        return;
+    }
+    LOG_INFO("Main", "fast cores:{} ({} MHz); the {} busiest frame threads go there", names, best / 1000, count);
+    std::map<int, Seen> at = Threads();
+    std::vector<int> pinned;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+        std::map<int, Seen> cur = Threads();
+        std::vector<std::pair<u64, int>> use;
+        for (auto& [tid, s] : cur)
+            if (Ours(s.name))
+                if (auto it = at.find(tid); it != at.end() && s.ticks > it->second.ticks)
+                    use.emplace_back(s.ticks - it->second.ticks, tid);
+        std::sort(use.rbegin(), use.rend());
+        std::vector<int> want;
+        for (size_t i = 0; i < use.size() && i < size_t(count); i++)
+            want.push_back(use[i].second);
+        std::sort(want.begin(), want.end());
+        at = std::move(cur);
+        if (want == pinned)
+            continue;
+        for (int t : pinned)
+            if (std::find(want.begin(), want.end(), t) == want.end())
+                sched_setaffinity(t, sizeof(all), &all);
+        std::string who;
+        for (int t : want) {
+            const int r = sched_setaffinity(t, sizeof(fast), &fast);
+            who += fmt::format(" {}({}){}", at[t].name, t, r == 0 ? "" : " refused");
+        }
+        pinned = want;
+        LOG_INFO("Main", "fast cores: now{}", who);
+    }
+}
+
 } // namespace
 
 void Start() {
+    if (const char* p = std::getenv("MUA3_PRIME"); p && std::atoi(p) > 0)
+        std::thread(RunPrime, std::atoi(p)).detach();
     const char* e = std::getenv("MUA3_ADPF");
     const int mode = e ? std::atoi(e) : 0;
     if (mode <= 0)
