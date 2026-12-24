@@ -18,8 +18,10 @@ public class GameActivity extends SDLActivity {
     protected void onCreate(Bundle state) {
         try {
             Os.setenv("MUA3_FOLDER", getExternalFilesDir(null).getAbsolutePath(), true);
-            // MUA3_* extras (adb shell am start ... --es MUA3_X value) become environment variables of the game.
-            Bundle b = getIntent().getExtras();
+            // Test builds: MUA3_* extras (adb shell am start ... --es MUA3_X value) become environment variables of the
+            // game. A released app takes none.
+            boolean test = (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+            Bundle b = test ? getIntent().getExtras() : null;
             if (b != null)
                 for (String k : b.keySet())
                     if (k.startsWith("MUA3_") && b.get(k) != null)

@@ -61,7 +61,10 @@ add_library(main SHARED
     ${ANDROID_SOURCES})
 # src/android/compat first: its windows.h and friends stand in for the few small Win32 calls shared code makes.
 target_include_directories(main PRIVATE ${SRC}/android/compat ${SRC} ${EXT}/imgui)
-target_compile_definitions(main PRIVATE MUA3_VERSION="${MUA3_VERSION}" MUA3_WITH_JIT=0 NOMINMAX)
+target_compile_definitions(main PRIVATE MUA3_WITH_JIT=0 NOMINMAX)
+# (the version only where it is used: a new version then rebuilds two files, not everything)
+set_source_files_properties(${SRC}/android/crash_android.cpp ${SRC}/common/crash.cpp
+                            PROPERTIES COMPILE_DEFINITIONS MUA3_VERSION="${MUA3_VERSION}")
 set_source_files_properties(${SRC}/core/cpu/direct/direct_stubs.S PROPERTIES COMPILE_OPTIONS "")
 target_compile_options(main PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-include${SRC}/android/compat/crt_names.h>)
 target_compile_options(fmt PRIVATE -include cstdlib) # (this fmt uses malloc without it)

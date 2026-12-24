@@ -1,6 +1,7 @@
 # Builds the Android runtime (android/CMakeLists.txt) with the NDK, under the shared build lock, on CPUs 8-15 at
 # below-normal priority, with no window.   scripts\android\build.ps1 [-Target main] [-Jobs 4] [-KeepGoing]
-param([string]$Target = 'main', [int]$Jobs = 4, [switch]$KeepGoing, [string]$Config = 'RelWithDebInfo')
+# -VersionName 0.4.14: the version a release build shows (default: git describe, read again at every build).
+param([string]$Target = 'main', [int]$Jobs = 4, [switch]$KeepGoing, [string]$Config = 'RelWithDebInfo', [string]$VersionName = '')
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path "$PSScriptRoot\..\..").Path
 $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { 'D:\Android\sdk' }
@@ -52,11 +53,11 @@ try {
     }
     Set-Content $log "build $(Get-Date -Format s)" -Encoding utf8
     $code = 0
-    if (-not (Test-Path "$out\build.ninja")) {
+    if ($true) { # (every time: the configure step reads the version)
         $toolchain = (Join-Path $ndk 'build\cmake\android.toolchain.cmake') -replace '\\', '/'
         $code = Invoke-Hidden "$cmakeBin\cmake.exe" ("-S `"$repo\android`" -B `"$out`" -G Ninja -DCMAKE_TOOLCHAIN_FILE=`"$toolchain`" " +
             "-DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=$Config " +
-            "-DCMAKE_MAKE_PROGRAM=`"$cmakeBin\ninja.exe`"")
+            "-DCMAKE_MAKE_PROGRAM=`"$cmakeBin\ninja.exe`" -DMUA3_VERSION_NAME=`"$VersionName`"")
     }
     if ($code -eq 0) {
         $k = if ($KeepGoing) { '-k 0' } else { '' }

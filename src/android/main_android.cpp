@@ -93,6 +93,10 @@ int main(int, char**) {
         return 1;
     common::RotateLog("mua3", 10);
     common::SetLogFile("mua3.log");
+    // The phone's default: the scene at two thirds (1280x720 on a 1080p picture), the HUD and text at full size. At
+    // full size the Fold 7 holds the same frame rate but reaches severe heat within minutes (docs/android_perf.md).
+    // (A test run's MUA3_VK_SCALE3 wins.)
+    setenv("MUA3_VK_SCALE3", "2", 0);
     LogDevice();
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");

@@ -94,7 +94,9 @@ public class BootActivity extends Activity {
             heading = Typeface.DEFAULT_BOLD;
             body = Typeface.DEFAULT;
         }
-        Bundle extras = getIntent().getExtras();
+        // Start options (the list at the top of this file) are for test builds: a released app ignores every one, so
+        // nothing another app or a shortcut sends can steer it.
+        Bundle extras = testBuild() ? getIntent().getExtras() : null;
         if (extras != null && extras.getBoolean("play", false) && hasGame()) {
             play();
             finish();
@@ -102,7 +104,7 @@ public class BootActivity extends Activity {
         }
         if (extras != null)
             pickFolder = extras.getString("pick_folder");
-        if (extras != null && (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+        if (extras != null) {
             // (test builds: a saved answer in the app's own folder, and another "installed" version to compare with)
             if (extras.getString("update_api") != null)
                 updateTestApi = new File(extras.getString("update_api"));
@@ -214,7 +216,7 @@ public class BootActivity extends Activity {
         left.setOrientation(LinearLayout.VERTICAL);
         left.setGravity(Gravity.CENTER_VERTICAL);
         left.addView(text("MUA3 NATIVE", 40, GOLD, heading));
-        left.addView(text("Android test build " + versionName(), 14, DIM, body));
+        left.addView(text((testBuild() ? "Android test build " : "Android, early test version ") + versionName(), 14, DIM, body));
         View rule = new View(this);
         rule.setBackgroundColor(GOLD);
         LinearLayout.LayoutParams rl = new LinearLayout.LayoutParams(dp(120), dp(3));
@@ -265,9 +267,11 @@ public class BootActivity extends Activity {
         }
     }
 
+    private boolean testBuild() { return (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0; }
+
     private void play() {
         Intent game = new Intent(this, GameActivity.class);
-        if (getIntent().getExtras() != null)
+        if (testBuild() && getIntent().getExtras() != null)
             game.putExtras(getIntent().getExtras());
         startActivity(game);
     }

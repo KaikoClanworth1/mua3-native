@@ -46,10 +46,11 @@ def run(*args, **kw):
     subprocess.run([str(a) for a in args], check=True, creationflags=NO_WINDOW, **kw)
 
 
-def version():
-    """(name, code) from git describe: v0.4.13-7-gabc -> 0.4.13-7-gabc, 413007 (commits since the tag last)."""
-    d = subprocess.run(['git', 'describe', '--tags', '--always', '--dirty'], cwd=REPO, capture_output=True, text=True,
-                       creationflags=NO_WINDOW).stdout.strip() or 'dev'
+def version(name=None):
+    """(name, code) from git describe: v0.4.13-7-gabc -> 0.4.13-7-gabc, 413007 (commits since the tag last).
+    `name`: a release's version in place of git describe (0.4.14 -> 414000, the code of a build at tag v0.4.14)."""
+    d = name or subprocess.run(['git', 'describe', '--tags', '--always', '--dirty'], cwd=REPO, capture_output=True, text=True,
+                               creationflags=NO_WINDOW).stdout.strip() or 'dev'
     g = re.match(r'v?(\d+)\.(\d+)\.(\d+)(?:-(\d+))?', d)
     if not g:
         return d, 1
@@ -62,6 +63,7 @@ def main():
     ap.add_argument('--debuggable', action='store_true', help='test builds: adb run-as can reach the app')
     ap.add_argument('--new-key', action='store_true', help='make the signing key (once)')
     ap.add_argument('--version-code', type=int, default=0)
+    ap.add_argument('--version-name', help='a release build made off its tag: 0.4.14 (the code follows from it)')
     args = ap.parse_args()
 
     lib = NATIVE / 'libmain.so'
@@ -78,7 +80,7 @@ def main():
             '-dname', 'CN=MUA3 Native')
         print(f'New signing key: {KEYSTORE}. Back it up.')
 
-    version_name, version_code = version()
+    version_name, version_code = version(args.version_name)
     if args.version_code:
         version_code = args.version_code
     if OUT.exists():
