@@ -309,8 +309,105 @@ bool VulkanRenderer::AwaitBuild(const std::atomic<int>& state) {
     return state.load(std::memory_order_acquire) == kReady;
 }
 
+// ---- modules kept on disk
+// Turning a big kernel's text into SPIR-V takes the renderer's thread a tenth of a second to a second, in the middle
+// of play, at every start. What took 20 ms and more is kept in shader_cache/spirv, named by the generator's build and
+// the text's hash, and read back at the next start. MUA3_VK_NO_SPIRV_CACHE=1: off.
+namespace {
+struct SpirvFileHead {
+    u32 magic, version;
+    u64 key, text_size, sum;
+    u32 words, bindings;
+};
+constexpr u32 kSpirvFileMagic = 0x5650534Du; // "MSPV"
+} // namespace
+
+void VulkanRenderer::OpenSpirvStore() {
+    spirv_store_ = std::getenv("MUA3_VK_NO_SPIRV_CACHE") == nullptr;
+    if (!spirv_store_)
+        return;
+    spirv_dir_ = fs::path("shader_cache") / "spirv";
+    const std::string mine = fmt::format("{:016x}_", dxbc::SpirvGeneratorStamp());
+    std::error_code ec;
+    u32 old = 0;
+    std::vector<fs::path> stale;
+    for (fs::directory_iterator it(spirv_dir_, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.size() != 17 + 16 + 4 || it->path().extension() != ".spv")
+            continue;
+        if (name.compare(0, 17, mine) == 0)
+            spirv_stored_.insert(std::strtoull(name.substr(17, 16).c_str(), nullptr, 16));
+        else
+            stale.push_back(it->path()); // (another build of the generator wrote it)
+    }
+    for (const fs::path& p : stale)
+        old += fs::remove(p, ec) ? 1 : 0;
+    LOG_INFO("Vulkan", "modules kept from earlier runs: {}{}", spirv_stored_.size(), old ? fmt::format(" ({} of an older build removed)", old) : "");
+}
+
+bool VulkanRenderer::LoadSpirv(u64 key, u64 text_size, std::vector<u32>& words, std::vector<dxbc::SpirvBinding>& bindings) {
+    const fs::path file = spirv_dir_ / fmt::format("{:016x}_{:016x}.spv", dxbc::SpirvGeneratorStamp(), key);
+    const std::vector<u8> data = common::ReadFile(file);
+    SpirvFileHead h{};
+    if (data.size() < sizeof(h))
+        return false;
+    std::memcpy(&h, data.data(), sizeof(h));
+    if (h.magic != kSpirvFileMagic || h.version != 1 || h.key != key || h.text_size != text_size || h.words < 5 || h.bindings > 4096 ||
+        data.size() != sizeof(h) + u64(h.bindings) * 12 + u64(h.words) * 4)
+        return false;
+    const u8* at = data.data() + sizeof(h);
+    if (ContentHash(at, data.size() - sizeof(h)) != h.sum)
+        return false;
+    bindings.clear();
+    for (u32 i = 0; i < h.bindings; i++, at += 12) {
+        u32 v[3];
+        std::memcpy(v, at, 12);
+        if (v[0] > u32(dxbc::SpirvBinding::WriteBuffer))
+            return false;
+        dxbc::SpirvBinding b;
+        b.kind = dxbc::SpirvBinding::Kind(v[0]);
+        b.binding = v[1];
+        b.reg = v[2];
+        bindings.push_back(b);
+    }
+    words.resize(h.words);
+    std::memcpy(words.data(), at, u64(h.words) * 4);
+    return true;
+}
+
+void VulkanRenderer::SaveSpirv(u64 key, u64 text_size, const std::vector<u32>& words, const std::vector<dxbc::SpirvBinding>& bindings) {
+    std::vector<u8> data(sizeof(SpirvFileHead) + bindings.size() * 12 + words.size() * 4);
+    u8* at = data.data() + sizeof(SpirvFileHead);
+    for (const dxbc::SpirvBinding& b : bindings) {
+        const u32 v[3] = {u32(b.kind), b.binding, b.reg};
+        std::memcpy(at, v, 12);
+        at += 12;
+    }
+    std::memcpy(at, words.data(), words.size() * 4);
+    SpirvFileHead h{};
+    h.magic = kSpirvFileMagic, h.version = 1;
+    h.key = key, h.text_size = text_size;
+    h.words = u32(words.size()), h.bindings = u32(bindings.size());
+    h.sum = ContentHash(data.data() + sizeof(h), data.size() - sizeof(h));
+    std::memcpy(data.data(), &h, sizeof(h));
+    std::error_code ec;
+    fs::create_directories(spirv_dir_, ec);
+    // (written under another name first: a file with the real name is always whole)
+    const fs::path file = spirv_dir_ / fmt::format("{:016x}_{:016x}.spv", dxbc::SpirvGeneratorStamp(), key);
+    fs::path part = file;
+    part += ".part";
+    if (!common::WriteFile(part, data))
+        return;
+    fs::rename(part, file, ec);
+    if (ec)
+        fs::remove(part, ec);
+    else
+        spirv_stored_.insert(key);
+}
+
 // ---- the driver's pipeline cache on disk
 void VulkanRenderer::LoadPipelineCache() {
+    OpenSpirvStore();
     const VkPhysicalDeviceProperties& p = display_.Properties();
     pipeline_cache_path_ = fs::path("shader_cache") / fmt::format("vulkan_{:04x}_{:04x}.bin", p.vendorID, p.deviceID);
     std::vector<u8> data;
@@ -1306,7 +1403,12 @@ bool VulkanRenderer::Compile(Shader& s, std::string hlsl) {
     std::vector<u32> words;
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = dxbc::CompileHlslToSpirv(hlsl, ds, words, err, &s.bindings, nullptr, display_.Features().shaderFloat64);
+    const bool float64 = display_.Features().shaderFloat64;
+    const u64 store_key = spirv_store_ ? (ContentHash(hlsl.data(), hlsl.size()) ^ (u64(ds) + 1) * 0x9E3779B97F4A7C15ull) + (float64 ? 1 : 0) : 0;
+    const bool stored = spirv_store_ && spirv_stored_.count(store_key) && LoadSpirv(store_key, hlsl.size(), words, s.bindings);
+    const bool ok = stored || dxbc::CompileHlslToSpirv(hlsl, ds, words, err, &s.bindings, nullptr, float64);
+    if (ok && !stored && spirv_store_ && std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(20))
+        SaveSpirv(store_key, hlsl.size(), words, s.bindings);
     if (std::getenv("MUA3_VK_DUMP")) { // test aid: every shader's HLSL and SPIR-V into vk_dump/ (for spirv-val on a PC)
         std::error_code ec;
         fs::create_directories("vk_dump", ec);
@@ -1373,7 +1475,7 @@ bool VulkanRenderer::Compile(Shader& s, std::string hlsl) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (shaders_.size() <= 20 || shaders_.size() % 100 == 0 || ms > 200 || (s.stage == shader::Stage::Compute && words.size() * 4 >= kHeavyBuild))
         LOG_INFO("Vulkan", "shader {:016x} ({}): {} KB of HLSL -> {} KB of SPIR-V in {:.1f} ms{} ({} shaders so far)", s.hash, stage_name,
-                 hlsl.size() >> 10, (words.size() * 4) >> 10, ms, "", shaders_.size());
+                 hlsl.size() >> 10, (words.size() * 4) >> 10, ms, stored ? " (kept from an earlier run)" : "", shaders_.size());
     return true;
 }
 

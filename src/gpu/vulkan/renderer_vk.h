@@ -570,6 +570,13 @@ private:
     // Kernels this driver version refused: remembered across starts (shader_cache/vulkan_refused_<...>.txt), so the
     // minute of compiling each one costs is paid once, not at every start.
     fs::path refused_path_;
+    // Modules the generator took long over, kept on disk (shader_cache/spirv): the next start reads them back.
+    fs::path spirv_dir_;
+    std::unordered_set<u64> spirv_stored_; // keys with a file
+    bool spirv_store_ = false;
+    void OpenSpirvStore();
+    bool LoadSpirv(u64 key, u64 text_size, std::vector<u32>& words, std::vector<dxbc::SpirvBinding>& bindings);
+    void SaveSpirv(u64 key, u64 text_size, const std::vector<u32>& words, const std::vector<dxbc::SpirvBinding>& bindings);
     std::unordered_set<u64> refused_;
     std::mutex refused_mutex_;
     u32 split_lines_ = 0; // big kernels: blocks of this many lines and more become functions of their own (0: off)
