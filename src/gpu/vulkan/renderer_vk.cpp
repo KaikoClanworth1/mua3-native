@@ -2999,11 +2999,12 @@ void VulkanRenderer::Present(const PresentInfo& p) {
             LOG_INFO("Vulkan", "slow frame {}: draws {:.1f} ms, dispatches {:.1f} ms, the present before {:.1f} ms (waiting for the GPU {:.1f}, copy-backs {:.1f}, "
                                "{:.1f} MB copied back, waiting for pipelines {:.1f}); textures decoded: {} ({} again after a write, {} by a copy on the GPU), {:.1f} MB, {:.1f} ms; "
                                "texel buffers {:.1f} ms; targets made: {}; {} textures, {} targets kept; the present before in parts: frame end and "
-                               "copy-backs {:.1f}, evictions {:.1f}, surface {:.1f}, next image {:.1f}, blit and submit {:.1f}, shown {:.1f}, after {:.1f}{}",
+                               "copy-backs {:.1f} (memory tick {:.1f}, frame begun and pass ended {:.1f}, copy-backs queued {:.1f}, results applied {:.1f}), evictions {:.1f}, surface {:.1f}, next image {:.1f}, blit and submit {:.1f}, shown {:.1f}, after {:.1f}{}",
                      frame_counter_, draws, disp, pres, d(prof_.wait, slow_prev_.wait), d(prof_.apply, slow_prev_.apply),
                      double(prof_.readback_bytes - slow_prev_.readback_bytes) / 1048576.0, double(slow_.build_ns) / 1e6, slow_.tex_n, slow_.tex_again, slow_.tex_gpu,
                      double(slow_.tex_bytes) / 1048576.0, double(slow_.tex_ns) / 1e6, double(slow_.tb_ns) / 1e6, slow_.surfaces, textures_.size(),
-                     surfaces_.size(), present_part_[0] / 1e6, present_part_[1] / 1e6, present_part_[2] / 1e6, present_part_[3] / 1e6, present_part_[4] / 1e6,
+                     surfaces_.size(), present_part_[0] / 1e6, present_part_[7] / 1e6, present_part_[8] / 1e6, present_part_[9] / 1e6, present_part_[10] / 1e6,
+                     present_part_[1] / 1e6, present_part_[2] / 1e6, present_part_[3] / 1e6, present_part_[4] / 1e6,
                      present_part_[5] / 1e6, present_part_[6] / 1e6, parts);
         }
         slow_prev_ = prof_;
@@ -3021,6 +3022,14 @@ void VulkanRenderer::Present(const PresentInfo& p) {
         present_part_[i] = double(std::chrono::duration_cast<std::chrono::nanoseconds>(now - pt0).count());
         pt0 = now;
     };
+    std::chrono::steady_clock::time_point st0 = pt0;
+    auto psub = [&](u32 i) { // (inside part 0; does not move the parts' own clock)
+        if (!slow_ms_)
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        present_part_[i] = double(std::chrono::duration_cast<std::chrono::nanoseconds>(now - st0).count());
+        st0 = now;
+    };
     EvictCullLists();
     frame_counter_++;
     if (trace_passes_ > 0) {
@@ -3031,9 +3040,11 @@ void VulkanRenderer::Present(const PresentInfo& p) {
     gpu_piece_count_.clear();
     build_wait_ns_ = 30'000'000; // per frame: how long draws and dispatches may wait for pipelines being built
     G().Mem().FrameTick();
+    psub(7);
     common::g_last_present_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
     BeginFrame();
     EndPass("frame end");
+    psub(8);
     Frame& f = Cur();
     // Copy this frame's compute results back (applied to guest memory once the copies have run, a frame or so later;
     // host-side reads of that memory force it earlier: SyncGuest).
@@ -3068,7 +3079,9 @@ void VulkanRenderer::Present(const PresentInfo& p) {
         }
         gpu_dirty_any_ = left;
     }
+    psub(9);
     PollReadbacks(false);
+    psub(10);
     for (auto it = gbufs_.begin(); it != gbufs_.end();) {
         GpuBuf& b = **it;
         if (!b.in_flight && frame_counter_ - b.last_use > 600) {
