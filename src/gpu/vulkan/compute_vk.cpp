@@ -856,6 +856,71 @@ bool VulkanRenderer::RunQuadHelper(GpuBuf& args, u32 off, u32 slot) {
     return true;
 }
 
+// A block-linear image inside a kernel's resident buffer, put in rows into a buffer of its own (from there one copy
+// fills the texture's image): `row_bytes` x `rows` from byte `off`, block height 2^bhl. Recorded where the frame is.
+bool VulkanRenderer::RunDeswizzle(GpuBuf& src, u32 off, u32 row_bytes, u32 rows, u32 bhl) {
+    if (deswizzle_failed_ || !row_bytes || !rows || row_bytes % 4)
+        return false;
+    if (!deswizzle_cs_) {
+        static const char* const text =
+            "cbuffer Params : register(b0) {\n    uint4 p;\n    uint4 q;\n};\n"
+            "ByteAddressBuffer a : register(t0);\nRWByteAddressBuffer o : register(u0);\n"
+            "[numthreads(64, 1, 1)]\nvoid main(uint3 ltid : SV_GroupThreadID, uint3 gid : SV_GroupID) {\n"
+            "    uint x = (gid.x * 64u + ltid.x) * 4u;\n"
+            "    uint y = gid.y;\n"
+            "    if (x < p.y) {\n"
+            "        uint bs = 512u << p.w;\n"
+            "        uint off = p.x + (y >> (3u + p.w)) * q.y * bs + ((y & ((8u << p.w) - 1u)) >> 3u) * 512u + (x >> 6u) * bs;\n"
+            "        off = off + ((x >> 5u) & 1u) * 256u + ((y >> 1u) & 3u) * 64u + ((x >> 4u) & 1u) * 32u + (y & 1u) * 16u + (x & 15u);\n"
+            "        o.Store(q.x + y * p.y + x, a.Load(off));\n"
+            "    }\n}\n";
+        deswizzle_cs_ = std::make_unique<Shader>();
+        deswizzle_cs_->stage = shader::Stage::Compute;
+        deswizzle_cs_->hash = 0x4445535A; // ("DESZ", for the log and dumps)
+        build_inline_ = true;
+        deswizzle_cs_->ok = Compile(*deswizzle_cs_, text);
+        build_inline_ = false;
+        if (!deswizzle_cs_->ok || !deswizzle_cs_->pipeline) {
+            deswizzle_failed_ = true;
+            LOG_WARN("Vulkan", "block-linear textures in kernels' buffers are read from guest memory: their helper kernel did not build");
+            return false;
+        }
+    }
+    const u64 need = u64(row_bytes) * rows;
+    if (deswizzle_buf_.size < need) {
+        if (deswizzle_buf_.buffer)
+            Retire(deswizzle_buf_);
+        deswizzle_buf_ = MakeBuffer(common::AlignUp(need, 0x10000), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
+        if (!deswizzle_buf_.buffer)
+            return false;
+    }
+    Frame& f = Cur();
+    Shader& s = *deswizzle_cs_;
+    const VkDescriptorSet set = AllocSet(s.layout);
+    if (!set)
+        return false;
+    const u64 align = std::max<u64>(256, limits_.minUniformBufferOffsetAlignment);
+    u64 uo;
+    if (!Alloc(f.uniform, 32, align, uo))
+        return false;
+    const u32 params[8] = {off, row_bytes, rows, bhl, 0, (row_bytes + 63) / 64, 0, 0};
+    std::memcpy(f.uniform.map + uo, params, 32);
+    VkDescriptorBufferInfo infos[3] = {{f.uniform.buffer, uo, 32}, {src.buf.buffer, 0, VK_WHOLE_SIZE}, {deswizzle_buf_.buffer, 0, VK_WHOLE_SIZE}};
+    std::vector<VkWriteDescriptorSet> writes;
+    for (auto& b : s.bindings) {
+        const int which = b.kind == dxbc::SpirvBinding::UniformBuffer ? 0 : b.kind == dxbc::SpirvBinding::ReadBuffer ? 1 : 2;
+        writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, b.binding, 0, 1,
+                          which == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &infos[which], nullptr});
+    }
+    vkUpdateDescriptorSets(dev_, u32(writes.size()), writes.data(), 0, nullptr);
+    VkCommandBuffer cmd = f.draw;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipeline_layout, 0, 1, &set, 0, nullptr);
+    vkCmdDispatch(cmd, (row_bytes / 4 + 63) / 64, rows, 1);
+    BufferBarrier(cmd);
+    return true;
+}
+
 // ================================================================ the culling pass
 // MUA3's culling geometry program: for each visible triangle it atomically reserves three slots in an index list
 // (counter address at the geometry stage's c0[0x410], list base at c0[0x420]) and stores the vertex ids. Later draws

@@ -208,6 +208,7 @@ static constexpr u64 kHeavyBuild = 128 << 10; // bytes of SPIR-V from which a co
 void VulkanRenderer::StartBuilders() {
     build_sync_ = std::getenv("MUA3_VK_SYNC_BUILD") != nullptr;
     draw_prof_ = std::getenv("MUA3_VK_DRAW_PROF") != nullptr;
+    texture_gpu_copy_ = std::getenv("MUA3_VK_NO_TEXTURE_GPU_COPY") == nullptr;
     if (const char* e = std::getenv("MUA3_VK_SLOW_LOG"))
         slow_ms_ = u32(std::max(1, std::atoi(e)));
     strip_alpha_test_ = std::getenv("MUA3_VK_KEEP_ALPHA_TEST") == nullptr; // (debug: the old shaders, to compare)
@@ -2996,10 +2997,10 @@ void VulkanRenderer::Present(const PresentInfo& p) {
                     parts += fmt::format("{}{} {:.1f}", i ? ", " : "; draws by section: ", names[i], d(prof_.part[i], slow_prev_.part[i]));
             }
             LOG_INFO("Vulkan", "slow frame {}: draws {:.1f} ms, dispatches {:.1f} ms, the present before {:.1f} ms (waiting for the GPU {:.1f}, copy-backs {:.1f}, "
-                               "{:.1f} MB copied back, waiting for pipelines {:.1f}); textures decoded: {} ({} again after a write), {:.1f} MB, {:.1f} ms; "
+                               "{:.1f} MB copied back, waiting for pipelines {:.1f}); textures decoded: {} ({} again after a write, {} by a copy on the GPU), {:.1f} MB, {:.1f} ms; "
                                "texel buffers {:.1f} ms; targets made: {}; {} textures, {} targets kept{}",
                      frame_counter_, draws, disp, pres, d(prof_.wait, slow_prev_.wait), d(prof_.apply, slow_prev_.apply),
-                     double(prof_.readback_bytes - slow_prev_.readback_bytes) / 1048576.0, double(slow_.build_ns) / 1e6, slow_.tex_n, slow_.tex_again,
+                     double(prof_.readback_bytes - slow_prev_.readback_bytes) / 1048576.0, double(slow_.build_ns) / 1e6, slow_.tex_n, slow_.tex_again, slow_.tex_gpu,
                      double(slow_.tex_bytes) / 1048576.0, double(slow_.tex_ns) / 1e6, double(slow_.tb_ns) / 1e6, slow_.surfaces, textures_.size(),
                      surfaces_.size(), parts);
         }

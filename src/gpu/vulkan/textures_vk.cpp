@@ -189,6 +189,90 @@ void VulkanRenderer::DecodeTexture(Texture& t, const u32* words, const shader::T
         G().Mem().TrackWrites(cpu, run, 0);
         at += run;
     }
+    // Inside memory a compute kernel wrote, with results that are not yet copied back: its bytes are copied into the
+    // image on the GPU, in the order of the frame's draws (block-linear ones through a small kernel that puts them
+    // in rows first: an image the game's kernel stores into, texel by texel). Reading them from guest
+    // memory means waiting for the GPU to finish everything recorded so far, every frame the kernel runs (an effect
+    // the game computes into a texture: frames of over 30 ms on a phone).
+    for (auto& bp : gbufs_) {
+        GpuBuf& b = *bp;
+        if (b.retired || !b.gpu_written || !(b.in_flight || b.gpu_dirty) || t.gpu_va >= b.addr + b.size || b.addr >= t.gpu_va + total)
+            continue;
+        const char* why = nullptr;
+        if (t.gpu_va < b.addr || t.gpu_va + total > b.addr + b.size)
+            why = "it lies partly outside that buffer";
+        else if (block_linear && (depth != 1 || layers != 1 || mips != 1 || bpb % 4 || one_d))
+            why = "it is stored block-linear with layers or smaller levels";
+        else if (astc_cpu || widen || first_slice || use.shadow)
+            why = "its texels are converted on the CPU";
+        else if (g_decoded_level_hook && bpb == 16 && !fi.astc && depth == 1 && (type == 1 || type == 7))
+            why = "a texture replacement looks at it";
+        else if (!texture_gpu_copy_)
+            why = "switched off";
+        const u64 base = t.gpu_va - b.addr;
+        std::vector<VkBufferImageCopy> regions;
+        if (block_linear && !why && base % 4)
+            why = "its rows do not line up with texels";
+        for (u32 layer = 0; layer < layers && !why && !block_linear; layer++)
+            for (u32 mip = 0; mip < mips && !why; mip++) {
+                const Level& l = levels[mip];
+                const u32 pitch = pitch_of(l);
+                const u64 off = base + u64(layer) * layer_size + l.offset;
+                if (off % 4 || off % bpb || !pitch || pitch % bpb || pitch / bpb < l.bw) {
+                    why = "its rows do not line up with texels";
+                    break;
+                }
+                VkBufferImageCopy r{};
+                r.bufferOffset = off;
+                r.bufferRowLength = pitch / bpb * fi.block_w;
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1};
+                r.imageExtent = {l.w, l.h, l.d};
+                regions.push_back(r);
+            }
+        if (Once(fmt::format("texgbuf{:x}{}", t.gpu_va, why ? why : "")))
+            LOG_INFO("Vulkan", "texture {:#x} ({}x{}x{}, format {:#x}, type {}, {} levels, {} KB) lies in a kernel's buffer {:#x}+{:#x} whose results are "
+                               "still on the GPU: {}{}",
+                     t.gpu_va, width, height, std::max(depth, layers), tic.Format(), type, mips, total >> 10, b.addr, b.size,
+                     why ? "read from guest memory after waiting for the GPU, because " : "copied on the GPU", why ? why : "");
+        if (why)
+            break;
+        BeginFrame();
+        if (ComputeBuffer(b.addr, b.size) != &b) // (picks up what the CPU wrote; never a new buffer, the size fits)
+            break;
+        if (!t.img.image || t.img.format != vf || t.img.width != width || t.img.height != height || t.img.depth != depth || t.img.layers != layers ||
+            t.img.levels != mips || t.view_type != vt) {
+            if (t.img.image)
+                Retire(t.img);
+            if (!MakeImage(t.img, image_type, vf, width, height, depth, layers, mips, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, flags, vt,
+                           VK_IMAGE_ASPECT_COLOR_BIT))
+                return fail("the driver refused the image");
+            t.view_type = vt;
+        }
+        EndPass("texture copied from a kernel's buffer");
+        VkCommandBuffer cmd = Cur().draw;
+        GpuMark(7, "between passes: tables copied from kernels' buffers");
+        VkBuffer from = b.buf.buffer;
+        if (block_linear) {
+            const Level& l = levels[0];
+            if (!RunDeswizzle(b, u32(base), l.bw * bpb, l.bh, l.bhl)) {
+                GpuMark(1);
+                break; // (the helper kernel did not build: from guest memory, as before)
+            }
+            VkBufferImageCopy r{};
+            r.bufferRowLength = l.bw * fi.block_w;
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageExtent = {l.w, l.h, 1};
+            regions.assign(1, r);
+            from = deswizzle_buf_.buffer;
+        }
+        Transition(cmd, t.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdCopyBufferToImage(cmd, from, t.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, u32(regions.size()), regions.data());
+        Transition(cmd, t.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        GpuMark(1);
+        slow_.tex_gpu++;
+        t.ok = true;
+        return;
+    }
     SyncGuest(t.gpu_va, total, "a texture");
     std::vector<u8> copy;
     const u8* src = G().GpuPtr(t.gpu_va, total);
