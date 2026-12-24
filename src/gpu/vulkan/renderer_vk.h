@@ -621,6 +621,25 @@ private:
         u64 part[9] = {}, bind[9] = {}; // Draw by section, BindStage by section (MUA3_VK_DRAW_PROF)
     } prof_;
     bool draw_prof_ = false;
+    // MUA3_VK_SLOW_LOG=<ms>: one line for every frame whose draws, dispatches and present took the GPU thread longer
+    // than that, saying on what (with MUA3_VK_DRAW_PROF also by section of the draws).
+    struct Slow {
+        u64 tex_ns = 0, tex_n = 0, tex_bytes = 0, tex_again = 0, tb_ns = 0, build_ns = 0, surfaces = 0;
+    } slow_;
+    Prof slow_prev_;
+    u32 slow_ms_ = 0;
+    struct OptScope { // (a ProfScope that reads the clock only when asked)
+        u64* acc;
+        std::chrono::steady_clock::time_point t0;
+        explicit OptScope(u64* a) : acc(a) {
+            if (acc)
+                t0 = std::chrono::steady_clock::now();
+        }
+        ~OptScope() {
+            if (acc)
+                *acc += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+        }
+    };
     struct ProfScope {
         u64& acc;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();

@@ -80,6 +80,9 @@ void WidenRgb32(const u8* src, u8* dst, size_t texels, bool is_float) {
 
 void VulkanRenderer::DecodeTexture(Texture& t, const u32* words, const shader::TextureUse& use) {
     const Tic tic{words};
+    const OptScope slow(slow_ms_ ? &slow_.tex_ns : nullptr);
+    slow_.tex_n++;
+    slow_.tex_again += t.img.image != VK_NULL_HANDLE;
     t.ok = false;
     t.dirty = false;
     const u32 type = tic.Type();
@@ -174,6 +177,7 @@ void VulkanRenderer::DecodeTexture(Texture& t, const u32* words, const shader::T
     // The guest memory behind it: watched for writes from now, then read.
     t.gpu_va = tic.Address();
     t.bytes = total;
+    slow_.tex_bytes += total;
     t.ranges.clear();
     for (u64 at = 0; at < total;) {
         u64 run = 0;
@@ -316,6 +320,7 @@ VulkanRenderer::Texture* VulkanRenderer::GetTexture(const u32* tic, const shader
 // reading the old one, which goes when its frame comes round again).
 VulkanRenderer::TexelBuffer* VulkanRenderer::GetTexelBuffer(const u32* words) {
     const Tic tic{words};
+    const OptScope slow(slow_ms_ ? &slow_.tb_ns : nullptr);
     const u64 key = Hash64(words, 32);
     auto& slot = texel_buffers_[key];
     if (!slot)
