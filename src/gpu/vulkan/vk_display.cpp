@@ -216,12 +216,16 @@ bool VkDisplay::Init(SDL_Window* window, std::string& error) {
         return false;
     }
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
-#ifndef __ANDROID__
+#ifdef __ANDROID__
+    // A phone presents on the renderer's own thread. MUA3_VK_ASYNC_PRESENT=1 (testing): on a thread of its own, as on
+    // a PC, so a present call the compositor holds up does not hold up the next frame's drawing.
+    async_present_ = std::getenv("MUA3_VK_ASYNC_PRESENT") != nullptr;
+#else
     // MUA3_VK_SYNC_PRESENT=1 (testing): present on the renderer's own thread, as on a phone.
     async_present_ = !std::getenv("MUA3_VK_SYNC_PRESENT");
+#endif
     if (async_present_)
         presenter_ = std::thread([this] { PresenterMain(); });
-#endif
     return CreateSwapchain(error);
 }
 
