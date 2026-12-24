@@ -22,6 +22,8 @@
 #include "loader/verify.h"
 #include "core/kernel/kernel.h"
 #include "core/system.h"
+#include "core/hle/achievements.h"
+#include "core/hle/mods.h"
 #include "core/hle/audio_output.h"
 #include "core/hle/camera_speed.h"
 #include "core/hle/hud.h"
@@ -267,15 +269,20 @@ u64 ParseButtons(const std::string& btns);
 void PollCommandFile(platform::Input* input);
 void RunInputScript(const fs::path& path, bool diagnostics);
 
-// MUA3_RENDERER=vulkan (development, until the GRAPHICS menu offers it): the game drawn by the Vulkan renderer
-// (gpu/vulkan) instead of Direct3D 11. The renderer shows its frames itself, from the GPU thread; this loop only
+// [video] renderer=1 (RENDERER in PC SETTINGS) or MUA3_RENDERER=vulkan: the game drawn by the Vulkan renderer
+// (gpu/vulkan) instead of Direct3D 11. Returns kNoVulkan, with nothing left behind, when Vulkan cannot start here:
+// the caller then goes on with Direct3D 11. The renderer shows its frames itself, from the GPU thread; this loop only
 // handles the window's events, input and the test command file. No overlay and no in-game window settings yet.
+constexpr int kNoVulkan = -2;
+// While Vulkan starts, this file exists; it goes once the game has run for a while or closed normally. Found at a
+// launch, the last one died in between: that launch uses Direct3D 11, so a driver that crashes under Vulkan locks
+// nobody out of the menu that holds the setting.
+const char* const kVulkanStarting = "vulkan_starting.txt";
+
 int RunVulkan(core::Config& cfg, core::System& sys, const fs::path& input_script, bool diagnostics, int watch_seconds) {
     if (!gpu::VkDisplay::LibraryPresent()) {
-        LOG_ERROR("Main", "MUA3_RENDERER=vulkan, but this PC has no Vulkan library (vulkan-1.dll)");
-        MessageBoxA(nullptr, "This PC has no Vulkan support (vulkan-1.dll is missing). Update the graphics driver, or use Direct3D 11.",
-                    "MUA3 Native", MB_ICONERROR);
-        return 1;
+        LOG_WARN("Main", "Vulkan asked for, but this PC has no Vulkan library (vulkan-1.dll): using Direct3D 11");
+        return kNoVulkan;
     }
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {
         LOG_ERROR("Main", "SDL_Init failed: {}", SDL_GetError());
@@ -293,10 +300,14 @@ int RunVulkan(core::Config& cfg, core::System& sys, const fs::path& input_script
     static gpu::VkDisplay display; // (static: the GPU thread uses them until the process ends)
     std::string error;
     display.SetVsync(cfg.vsync);
+    { std::ofstream mark(kVulkanStarting); }
     if (!display.Init(window, error)) {
-        LOG_ERROR("Main", "Vulkan: {}", error);
-        MessageBoxA(nullptr, ("The Vulkan renderer could not start: " + error).c_str(), "MUA3 Native", MB_ICONERROR);
-        return 1;
+        LOG_WARN("Main", "Vulkan could not start ({}): using Direct3D 11", error);
+        display.Shutdown();
+        SDL_DestroyWindow(window);
+        std::error_code ec;
+        fs::remove(kVulkanStarting, ec);
+        return kNoVulkan;
     }
     if (cfg.fullscreen && !test_instance)
         SDL_SetWindowFullscreen(window, true);
@@ -323,7 +334,14 @@ int RunVulkan(core::Config& cfg, core::System& sys, const fs::path& input_script
     auto next_dump = std::chrono::steady_clock::now() + std::chrono::seconds(watch_seconds);
     bool quit = false, focused = true;
     u32 settings_generation = sys.ConfigGeneration();
+    const auto started = std::chrono::steady_clock::now();
+    bool starting = true;
     while (!quit && !sys.ExitRequested()) {
+        if (starting && std::chrono::steady_clock::now() - started > std::chrono::seconds(45)) { // (past the title screen)
+            starting = false;
+            std::error_code ec;
+            fs::remove(kVulkanStarting, ec);
+        }
         if (const u32 g = sys.ConfigGeneration(); g != settings_generation) { // changed in the game's menus
             settings_generation = g;
             const core::Config n = sys.CfgSnapshot();
@@ -369,6 +387,10 @@ int RunVulkan(core::Config& cfg, core::System& sys, const fs::path& input_script
     if (read_pads)
         input.StopRumble();
     platform::Audio().Shutdown();
+    {
+        std::error_code ec;
+        fs::remove(kVulkanStarting, ec);
+    }
     std::fflush(stderr);
     TerminateProcess(GetCurrentProcess(), 0);
     return 0;
@@ -1134,8 +1156,39 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (const char* r = std::getenv("MUA3_RENDERER"); r && !_stricmp(r, "vulkan"))
-        return RunVulkan(cfg, sys, input_script, !diag_dir.empty(), watch_seconds);
+    {
+        // Recomp Achievements (only when RecompLauncher started the game). Test and debug starts, and sessions with
+        // mods on, cannot count as ranked.
+        std::string casual;
+        if (debug_chapter >= 0 || !diag_dir.empty() || !input_script.empty() || std::getenv("MUA3_DEBUG_STAGE"))
+            casual = "debug";
+        else if (hle::mods::Enabled())
+            for (const auto& mod : hle::mods::Scan(false))
+                if (mod.enabled && mod.HasFiles())
+                    casual = "mods";
+        hle::achievements::Start(cfg.save_dir, hle::mods::ResolveLoose(cfg.game_dir, "DATA/DataSavePoint.bin", cfg.mods_enabled),
+                                 casual);
+    }
+    {
+        // MUA3_RENDERER=vulkan / d3d11 overrides the setting (tests).
+        const char* r = std::getenv("MUA3_RENDERER");
+        bool vulkan = r ? !_stricmp(r, "vulkan") : cfg.renderer == 1;
+        std::error_code ec;
+        if (vulkan && !r && fs::exists(kVulkanStarting, ec)) {
+            fs::remove(kVulkanStarting, ec);
+            vulkan = false;
+            LOG_WARN("Main", "the last start with Vulkan did not get far: Direct3D 11 this time");
+            if (!std::getenv("MUA3_HEADLESS"))
+                MessageBoxA(nullptr, "The game did not start properly with the Vulkan renderer last time, so it uses Direct3D 11 "
+                                     "this time.\n\nTo keep Direct3D 11, set RENDERER to DIRECT3D 11 in the game: OPTIONS > "
+                                     "CONTROLS > GRAPHICS, press R for PC SETTINGS.", "MUA3 Native", MB_ICONINFORMATION);
+        }
+        if (vulkan) {
+            const int rc = RunVulkan(cfg, sys, input_script, !diag_dir.empty(), watch_seconds);
+            if (rc != kNoVulkan)
+                return rc;
+        }
+    }
 
     platform::Display display;
     const bool display_ok = display.Init(cfg, "Marvel Ultimate Alliance 3: The Black Order");

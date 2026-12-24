@@ -38,6 +38,9 @@ struct Config {
     // (every known program compiled ahead, on spare CPUs). One byte in the padding before `audio`: Config (inside
     // System) keeps its layout, so the prebuilt recomp library's inline System accessors stay valid.
     u8 shader_compile = 0;
+    // Renderer (applies at the next launch): 0 Direct3D 11, 1 Vulkan (experimental: no upscalers, anti-aliasing,
+    // overlay or F12 screenshot yet). The last padding byte before `audio`, as shader_compile above.
+    u8 renderer = 0;
 
     AudioBackend audio = AudioBackend::XAudio2;
     int volume = 100;
@@ -81,7 +84,7 @@ struct Config {
     bool Load(const fs::path& ini);
     bool Save(const fs::path& ini) const;
 };
-// shader_compile sits in padding: the members around it keep their offsets (see above)
+// shader_compile and renderer sit in padding: the members around it keep their offsets (see above)
 static_assert(offsetof(Config, audio) == offsetof(Config, show_fps) + 4, "Config layout changed (recomp library ABI)");
 
 } // namespace core

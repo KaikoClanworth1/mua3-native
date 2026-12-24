@@ -53,8 +53,8 @@ public:
     // Device lost (DXGI_ERROR_DEVICE_REMOVED / DEVICE_RESET / DRIVER_INTERNAL_ERROR): flagged by Present, by the
     // renderer (device_lost_check) or by the test hook MUA3_TEST_DEVICE_LOST=<seconds>[,<seconds>...]; the UI
     // thread then calls RecoverDevice: under context_mutex, release_device drops the renderer's objects, the device
-    // and swap chain are created again, and restore_device hands the new ones over. Returns false if no device
-    // could be created (the caller retries next frame).
+    // and swap chain are created again, and restore_device hands the new ones over. Waits with the lock held while
+    // no device can be created; after 30 s the game closes with a message (GiveUp).
     bool DeviceLost();
     bool RecoverDevice();
     u32 DeviceResets() const { return device_resets_; }
@@ -65,6 +65,8 @@ public:
 private:
     bool CreateDevice();
     void LogRemovedReason(const char* where, long hr);
+    [[noreturn]] void GiveUp(const char* what);
+    int test_no_device_ = 0; // MUA3_TEST_NO_DEVICE
     bool lost_ = false;
     u32 device_resets_ = 0;
     std::vector<double> test_lost_at_; // MUA3_TEST_DEVICE_LOST: seconds after Init

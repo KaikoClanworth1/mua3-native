@@ -82,6 +82,8 @@ bool Display::Init(const core::Config& cfg, const char* title) {
     if (!CreateDevice())
         return false;
     init_time_ = std::chrono::steady_clock::now();
+    if (const char* e = std::getenv("MUA3_TEST_NO_DEVICE")) // (this many failed tries at a new device)
+        test_no_device_ = std::atoi(e);
     if (const char* e = std::getenv("MUA3_TEST_DEVICE_LOST"))
         for (const char* p = e; *p;) {
             char* end = nullptr;
@@ -192,6 +194,16 @@ bool Display::DeviceLost() {
     return lost_;
 }
 
+void Display::GiveUp(const char* what) {
+    LOG_ERROR("Display", "{} Closing the game.", what);
+    if (!std::getenv("MUA3_HEADLESS")) { // (hidden test games show no window)
+        const std::string text = std::string(what) + "\n\nThe game has to close. Restart the PC and try again. If it "
+                                 "happens again, please send a report from the launcher.";
+        MessageBoxA(nullptr, text.c_str(), "MUA3 Native", MB_ICONERROR | MB_SETFOREGROUND);
+    }
+    std::_Exit(21); // (recomplauncher.json exit_codes names it; other threads may be inside the driver: no orderly shutdown)
+}
+
 bool Display::RecoverDevice() {
     std::unique_lock<std::recursive_mutex> lk;
     if (context_mutex)
@@ -221,9 +233,17 @@ bool Display::RecoverDevice() {
     SafeRelease(swapchain_);
     SafeRelease(ctx_);
     SafeRelease(device_);
-    if (!CreateDevice()) {
-        LOG_ERROR("Display", "graphics device lost: no new device yet, retrying");
-        return false;
+    // Right after a driver reset there may be no device for a moment. Wait for it here, with the context lock held:
+    // the GPU thread went on drawing without a device otherwise (report 20261224-003626-b01c3a, GitHub #55).
+    const auto wait_from = std::chrono::steady_clock::now();
+    for (int tries = 0; test_no_device_ > 0 || !CreateDevice(); tries++) {
+        if (test_no_device_ > 0)
+            test_no_device_--;
+        if (tries == 0)
+            LOG_ERROR("Display", "graphics device lost: no new device yet, retrying");
+        if (std::chrono::steady_clock::now() - wait_from > std::chrono::seconds(30))
+            GiveUp("The graphics driver stopped responding and did not come back.");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     ImGui_ImplDX11_Init(device_, ctx_);
     if (restore_device)
