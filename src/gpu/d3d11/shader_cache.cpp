@@ -138,6 +138,7 @@ constexpr int kTranslatorVersion = 35; // 35: IPA multipliers other than rcp(pos
 // so no kTranslatorVersion bump: their failure markers are retried instead)
 // 4: 3D-texture depth compares and cut-off programs (translator 6672dd6): the same, failed programs retried once
 constexpr u8 kFailGeneration = 4;
+static bool TestDeviceLost(); // (MUA3_TEST_SHADER_LOST)
 
 
 namespace {
@@ -1455,9 +1456,16 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
             HRESULT hr;
             {
                 std::shared_lock dl(device_mutex_);
-                hr = dev_->CreateComputeShader(blob.data(), blob.size(), nullptr, &s.cs);
+                hr = TestDeviceLost() ? DXGI_ERROR_DEVICE_REMOVED
+                                      : dev_->CreateComputeShader(blob.data(), blob.size(), nullptr, &s.cs);
                 if (SUCCEEDED(hr))
                     s.dxbc = blob; // (ResetDevice recreates it from this)
+                else if (LostNotFailed(s, hr)) {
+                    s.dxbc = std::move(blob);
+                    s.direct_dxbc = true;
+                    t_path = "cs-direct";
+                    return true;
+                }
             }
             if (SUCCEEDED(hr)) {
                 s.direct_dxbc = true;
@@ -1654,11 +1662,40 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
     return CreateObject(s, blob, err);
 }
 
+// A Create*Shader that failed because the device is gone (a driver reset) says nothing about the shader. It was taken
+// for a failed one: its draws stayed skipped on the new device, and from a worker the failure marker kept it out of
+// every later run (seen in report 20261224-003626-b01c3a).
+static thread_local bool t_device_lost = false; // CreateObject on this thread found the device lost
+bool ShaderCache::LostNotFailed(HostShader& s, long hr) {
+    if (hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_HUNG && hr != DXGI_ERROR_DEVICE_RESET &&
+        hr != DXGI_ERROR_DRIVER_INTERNAL_ERROR && dev_->GetDeviceRemovedReason() == S_OK)
+        return false;
+    s.device_lost = true;
+    s.created = false;
+    LOG_INFO("Shader", "{} {:016x}: graphics device lost, made again on the new one", StageTag(s.stage), s.hash);
+    return true;
+}
+
+// MUA3_TEST_SHADER_LOST=<from>-<to> (seconds from the first shader): no object can be made then, as after a driver
+// reset. With MUA3_TEST_DEVICE_LOST a little later than <to>.
+static bool TestDeviceLost() {
+    static const char* const e = std::getenv("MUA3_TEST_SHADER_LOST");
+    if (!e)
+        return false;
+    static const auto t0 = std::chrono::steady_clock::now();
+    double from = 0, to = 0;
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return std::sscanf(e, "%lf-%lf", &from, &to) == 2 && t >= from && t < to;
+}
+
 bool ShaderCache::CreateObject(HostShader& s, const std::vector<u8>& blob, std::string& err) {
     HRESULT hr;
+    t_device_lost = false;
     std::shared_lock dl(device_mutex_); // (ResetDevice swaps the device only between creations)
     const auto k0 = std::chrono::steady_clock::now(); // the driver builds its native code here
-    if (s.stage == shader::Stage::Vertex)
+    if (TestDeviceLost())
+        hr = DXGI_ERROR_DEVICE_REMOVED;
+    else if (s.stage == shader::Stage::Vertex)
         hr = dev_->CreateVertexShader(blob.data(), blob.size(), nullptr, &s.vs);
     else if (s.stage == shader::Stage::Compute)
         hr = dev_->CreateComputeShader(blob.data(), blob.size(), nullptr, &s.cs);
@@ -1676,6 +1713,10 @@ bool ShaderCache::CreateObject(HostShader& s, const std::vector<u8>& blob, std::
                      int(s.is_variant), blob.size(), kn / 1e6, int(SUCCEEDED(hr)));
         std::fflush(times);
     }
+    if (FAILED(hr) && LostNotFailed(s, hr)) {
+        t_device_lost = true;
+        return true;
+    }
     if (FAILED(hr)) {
         err = fmt::format("Create shader failed {:#x}", u32(hr));
         return false;
@@ -1687,8 +1728,11 @@ void ShaderCache::Realize(HostShader* s) {
     if (s->created.load(std::memory_order_acquire))
         return;
     if (s->creating.exchange(true, std::memory_order_acq_rel)) { // CreateObjectsAhead is making it right now
-        while (!s->created.load(std::memory_order_acquire))
+        while (!s->created.load(std::memory_order_acquire)) {
+            if (!s->creating.load(std::memory_order_acquire)) // (it gave up: the device was lost)
+                return Realize(s);
             std::this_thread::yield();
+        }
         return;
     }
     std::string err;
@@ -1726,6 +1770,9 @@ void ShaderCache::CreateObjectsAhead(std::vector<HostShader*> list) {
             LOG_ERROR("Shader", "{} {:016x}: {}", StageTag(s->stage), s->hash, err);
             s->ok = false;
             s->state = HostShader::Failed;
+        } else if (t_device_lost) { // (made at its first draw on the new device)
+            s->creating.store(false, std::memory_order_release);
+            continue;
         }
         live_objects++;
         created_ahead++;
@@ -1749,12 +1796,18 @@ void ShaderCache::ResetDevice(ID3D11Device* dev) {
     for (auto& [hash, sp] : shaders_) {
         HostShader& s = *sp;
         s.cs_ref.Reset();
+        const bool was_lost = s.device_lost.exchange(false);
         if (s.stage == shader::Stage::Compute) {
-            if (!s.cs)
+            if (!s.cs && !was_lost)
                 continue; // not built yet (its worker creates it on the new device) or failed
             s.cs.Reset();
-            if (!s.dxbc.empty() && SUCCEEDED(dev_->CreateComputeShader(s.dxbc.data(), s.dxbc.size(), nullptr, &s.cs))) {
+            const HRESULT hr = s.dxbc.empty() ? E_FAIL
+                                              : dev_->CreateComputeShader(s.dxbc.data(), s.dxbc.size(), nullptr, &s.cs);
+            if (SUCCEEDED(hr)) {
+                s.created = true;
                 compute++;
+            } else if (!s.dxbc.empty() && LostNotFailed(s, hr)) { // (lost again already: at the next reset)
+                lost++;
             } else {
                 LOG_ERROR("Shader", "cs {:016x}: not recreated on the new device", hash);
                 s.ok = false;
@@ -1763,7 +1816,7 @@ void ShaderCache::ResetDevice(ID3D11Device* dev) {
             }
             continue;
         }
-        if (s.vs || s.ps) { // made again from the kept bytecode at its next draw (Realize), as after Tick's release
+        if (s.vs || s.ps || was_lost) { // made again from the kept bytecode at its next draw (Realize), as after Tick's release
             s.vs.Reset();
             s.ps.Reset();
             s.created = false;

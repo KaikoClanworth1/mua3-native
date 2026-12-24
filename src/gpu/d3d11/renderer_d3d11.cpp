@@ -361,6 +361,9 @@ u64 ResourceBytes(ID3D11Resource* r) {
     }
 }
 
+// An object could not be made or mapped: the next DeviceGone asks the device whether it was removed.
+static std::atomic<bool> g_object_failed{false};
+
 class DrawContext {
 public:
     explicit DrawContext(ID3D11Device* dev) : dev_(dev) {}
@@ -600,10 +603,14 @@ public:
 
 private:
     void Write(ID3D11Buffer* b, const void* data, u32 size) {
+        // (no buffer: the device was removed under this draw. Map crashed inside d3d11.dll on the null buffer,
+        // GitHub #55.)
         D3D11_MAPPED_SUBRESOURCE m;
-        if (SUCCEEDED(ctx_->Map(b, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        if (b && SUCCEEDED(ctx_->Map(b, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
             std::memcpy(m.pData, data, size);
             ctx_->Unmap(b, 0);
+        } else {
+            g_object_failed = true;
         }
     }
 public:
@@ -1635,6 +1642,8 @@ Surface* D3D11Renderer::GetDepthSurface() {
 
 void D3D11Renderer::ClearColor(u32 rt, const float color[4]) {
     std::lock_guard ctx_lock(ContextMutex());
+    if (DeviceGone())
+        return;
     gpu_passes_.Mark(3, [] { return std::string("clears"); });
     clears++;
     if (FrameCapture* c = capture_.load(std::memory_order_relaxed); c && c->Recording())
@@ -1652,6 +1661,8 @@ void D3D11Renderer::ClearColor(u32 rt, const float color[4]) {
 
 void D3D11Renderer::ClearDepthStencil(bool depth, bool stencil, float depth_value, u8 stencil_value) {
     std::lock_guard ctx_lock(ContextMutex());
+    if (DeviceGone())
+        return;
     gpu_passes_.Mark(3, [] { return std::string("clears"); });
     clears++;
     if (FrameCapture* c = capture_.load(std::memory_order_relaxed); c && c->Recording())
@@ -2553,8 +2564,25 @@ static std::vector<u8> ReadBufferNow(ID3D11Device* dev, ID3D11DeviceContext* ctx
 // (counter address at GS c0[0x410], list base at c0[0x420]) and stores the vertex ids as v1, v0, v2. Later draws
 // index that list. We keep every triangle (culling is only an optimisation).
 
+// The device was removed (a driver reset, the card taken away): until the UI thread has made a new one
+// (platform::Display::RecoverDevice), nothing draws. Creations fail on a removed device, and the calls that followed
+// with the missing objects crashed (GitHub #55, report 20261224-003626-b01c3a).
+bool D3D11Renderer::DeviceGone() {
+    if (device_removed_.load(std::memory_order_relaxed))
+        return true;
+    if ((++gone_tick_ & 31) && !g_object_failed.load(std::memory_order_relaxed))
+        return false;
+    g_object_failed = false;
+    if (dev_->GetDeviceRemovedReason() == S_OK)
+        return false;
+    device_removed_ = true;
+    return true;
+}
+
 void D3D11Renderer::Dispatch(const ComputeLaunch& l) {
     std::lock_guard ctx_lock(ContextMutex());
+    if (DeviceGone())
+        return;
     const CpuSpan cpu_span(1);
     // (MUA3_GPU_PASSES=2: one pass per compute program and grid instead of one for all dispatches)
     if (gpu_passes_.PerProgram())
@@ -2900,6 +2928,10 @@ void D3D11Renderer::Dispatch(const ComputeLaunch& l) {
         common::WriteFile(out, std::span(reinterpret_cast<const u8*>(f.data()), f.size() * 4));
         LOG_INFO("Renderer", "captured dispatch {:#x} to {}", prog, out.string());
     }
+    if (!cs->cs) { // (as in Draw: no object while the device is lost)
+        g_object_failed = true;
+        return;
+    }
     ID3D11Buffer* drv_cb = dc.Constant(1001, &drv, sizeof(drv));
     // Render targets may be sampled by the kernel: unbind them from the output stage.
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
@@ -3100,6 +3132,8 @@ ID3D11ShaderResourceView* D3D11Renderer::DecalsWithoutRings(u64 addr, ID3D11Shad
 
 void D3D11Renderer::Draw() {
     std::lock_guard ctx_lock(ContextMutex());
+    if (DeviceGone())
+        return;
     const CpuSpan cpu_span(0);
     auto& g = G();
     const auto& m = g.State();
@@ -3363,6 +3397,12 @@ void D3D11Renderer::Draw() {
             if (sh->state == HostShader::Ready && !sh->created.load(std::memory_order_acquire))
                 shaders_->Realize(sh);
         }
+    // (ready, but no object: the device was lost while it was made; it is made again on the new one)
+    if (vs && vs->state == HostShader::Ready && (!ps || ps->state == HostShader::Ready) && (!vs->vs || (ps && !ps->ps))) {
+        g_object_failed = true;
+        draws_skipped++, skip_reason_[0]++;
+        return;
+    }
     if (!vs || vs->state != HostShader::Ready || (ps && ps->state != HostShader::Ready)) {
         draws_skipped++, skip_reason_[0]++;
         static std::set<u64> pending_logged;
@@ -4475,6 +4515,7 @@ void D3D11Renderer::Present(const PresentInfo& p) {
     G().Mem().FrameTick();
     if (!device_removed_.load(std::memory_order_relaxed) && dev_->GetDeviceRemovedReason() != S_OK)
         device_removed_ = true; // (the UI thread recreates the device: platform::Display::RecoverDevice)
+    g_object_failed = false;
     shaders_->Tick();
     ReportHitch();
     // D3D11 allows 4,096 live state objects of each kind and gets very slow near that limit: draws whose depth bias

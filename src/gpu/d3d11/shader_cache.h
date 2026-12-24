@@ -61,6 +61,8 @@ struct HostShader {
     // By stage: false while the shader is outside boot / common / the current stage. Its bytecode then stays in the
     // pack (dxbc empty) and its driver objects are released; first use reads it back (Realize).
     std::atomic<bool> resident{true};
+    // Its object could not be made because the device was lost: not a failure, ResetDevice has it made again.
+    std::atomic<bool> device_lost{false};
     shader::TranslateOptions opt; // compute: workgroup shape and shared memory from the launch
     std::vector<u8> cbuf1;        // compute: constant buffer 1 at first launch (opt.cbuf1 points here)
     std::vector<u8> code; // guest program (kept until compiled)
@@ -201,6 +203,7 @@ private:
     std::mutex hlsl_mutex_; // a base's HLSL (EnsureHlsl writes it; variants built on several workers copy it)
 
     ID3D11Device* dev_;
+    bool LostNotFailed(HostShader& s, long hr); // (device_mutex_ held)
     std::shared_mutex device_mutex_; // shared: any Create*Shader on dev_; exclusive: ResetDevice
     bool setup_ = false; // the setup's shader step (build_workers > 0)
     common::U64Map<std::unique_ptr<HostShader>> shaders_;

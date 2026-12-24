@@ -515,6 +515,8 @@ private:
     fs::path passes_report_dir_; // F4 capture written: gpu_passes.txt goes there when the report is ready
     u32 frame_w_ = 0, frame_h_ = 0;
     std::atomic<bool> device_removed_{false};
+    bool DeviceGone(); // (context lock held)
+    u32 gone_tick_ = 0;
     u64 kept_tex_stats_[4]{}; // the texture cache's counters across a device reset (uploads, reuploads, unchanged, tracked)
 
     friend class DrawContext;
