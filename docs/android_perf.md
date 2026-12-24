@@ -338,3 +338,18 @@ All on 0500161, cover screen, on the charger at 99-100 %, start at skin 36 C, on
 
 So a 60 fps lock that survives a long session needs clearly less power per second in a fight, and neither the frame
 rate nor the scene size is the lever that gives it. What the power goes to at 40 and 30 fps is the next measurement.
+
+**What the load does when the rate is capped** (ST040, 150 s + 90 s, one run each, 0500161):
+
+| Cap | fps | Skin after 4 min, status | GPU busy, clock | Game thread | GPU thread | Main thread |
+|---|---|---|---|---|---|---|
+| none | 58.5 | 43.8 C, 2 | 72 %, 416 MHz | 85 % of a core | 80 % | 35 % |
+| 40 | 39.9 | 42.0 C, 2 | 71 %, 334 MHz | 64 % | 62 % | 31 % |
+| 30 | 29.9 | 40.3 C, 1 | 67 %, 306 MHz | 51 % | 57 % | 29 % |
+
+At half the rate the GPU still does about two thirds of the work a second (busy x clock: 300, 237, 204) and the three
+busy threads together still 1.4 cores against 2.0. Part of that is the lower clocks the phone picks for a lighter
+load; the main thread's share hardly moves at all. A cap slows the heating (1.8 C less after 4 minutes at 40, 3.5 C at
+30) but at 40 fps not enough to stay under status 3 in a 10-minute fight.
+
+The build left installed on the phone on the evening of 2026-12-24 is the normal, non-debuggable 0.4.14-95-g1c329f2.
