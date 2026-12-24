@@ -20,6 +20,7 @@
 #include <vector>
 
 #include <pthread.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
@@ -296,6 +297,19 @@ static inline void CountHere(int kind) {
     g_thread_counts[kind][unsigned(gettid()) & 511].fetch_add(1, std::memory_order_relaxed);
 }
 static std::atomic<unsigned> g_call_counts[256];
+static std::atomic<unsigned long long> g_call_ns[256];
+static std::atomic<bool> g_time_calls{false};
+unsigned long long CallNs(unsigned number) {
+    return g_call_ns[number & 255].load(std::memory_order_relaxed);
+}
+void TimeCalls(bool on) {
+    g_time_calls = on;
+}
+static inline unsigned long long NowNs() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+}
 unsigned CallCount(unsigned number) {
     return g_call_counts[number & 255].load(std::memory_order_relaxed);
 }
@@ -608,7 +622,13 @@ extern "C" int mua3_svc_entry(cpu::direct::Ctx* c) {
         CountHere(1);
         g_call_counts[r->arg & 255].fetch_add(1, std::memory_order_relaxed);
         core.ServiceRequests();
-        core.cb_.svc(r->arg);
+        if (g_time_calls.load(std::memory_order_relaxed)) {
+            const unsigned long long t0 = NowNs();
+            core.cb_.svc(r->arg);
+            g_call_ns[r->arg & 255].fetch_add(NowNs() - t0, std::memory_order_relaxed);
+        } else {
+            core.cb_.svc(r->arg);
+        }
         break;
     case Kind::Counter:
         if (r->arg != 31)

@@ -82,6 +82,15 @@ std::string Describe(const std::vector<hle::mods::Mod>& all, const hle::mods::Mo
 
 extern "C" {
 
+// Whether a custom graphics driver can be loaded: the loader library is not part of this build yet.
+JNIEXPORT jboolean JNICALL Java_io_github_kaikoclanworth1_mua3_Native_driverLoader(JNIEnv*, jclass) {
+#ifdef MUA3_DRIVER_LOADER
+    return JNI_TRUE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
 // One line per mod in load order: "name<TAB>1 or 0 (on)<TAB>1 or 0 (has something to load)<TAB>what it is".
 JNIEXPORT jstring JNICALL Java_io_github_kaikoclanworth1_mua3_Native_modList(JNIEnv* env, jclass, jstring files) {
     std::string out;

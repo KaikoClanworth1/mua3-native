@@ -20,6 +20,9 @@ final class Native {
     static native String checkFiles(String folder);
 
     // Mods (src/android/mods_jni.cpp). `files` is the app's own folder; mods are in files/mods.
+    // Whether this build can load a custom graphics driver (the loader library is part of it).
+    static native boolean driverLoader();
+
     static native String modList(String files);
     static native boolean modSet(String files, String name, boolean on, int move);
     static native boolean modRemove(String files, String name);

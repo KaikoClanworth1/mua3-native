@@ -142,6 +142,13 @@ int main(int, char**) {
     if (!window) {
         return StartProblem("The app could not open its window.", fmt::format("The system reported: {}. Restarting the phone can help.", SDL_GetError()));
     }
+    // A custom graphics driver the player chose in the launcher (MUA3_DRIVER_DIR, MUA3_DRIVER_LIB). The loader for
+    // it is not part of this build yet: said in the log, and the phone's own driver is used.
+    if (const char* lib = std::getenv("MUA3_DRIVER_LIB")) {
+        const char* name = std::getenv("MUA3_DRIVER_NAME");
+        LOG_WARN("Main", "graphics driver \"{}\" ({}) was chosen, but this build cannot load custom drivers: the phone's own driver is used",
+                 name ? name : "", lib);
+    }
     android::VkDisplay display;
     std::string error;
     if (!display.Init(window, error)) {

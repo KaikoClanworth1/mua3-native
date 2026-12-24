@@ -28,6 +28,8 @@ void SetFaultHandler(FaultHandler handler);
 // kind 0 = memory faults taken, 1 = system calls.
 unsigned ThreadCount(int kind, int tid);
 unsigned CallCount(unsigned number); // system calls with this number, all threads
+unsigned long long CallNs(unsigned number); // and the time spent inside them (waits included)
+void TimeCalls(bool on);
 
 // The calling thread's guest context, or null on a thread that runs no guest code.
 Ctx* CurrentCtx();

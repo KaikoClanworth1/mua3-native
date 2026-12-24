@@ -18,6 +18,14 @@ public class GameActivity extends SDLActivity {
     protected void onCreate(Bundle state) {
         try {
             Os.setenv("MUA3_FOLDER", getExternalFilesDir(null).getAbsolutePath(), true);
+            // A custom graphics driver the player chose (Drivers.java). After a start that failed on one, none.
+            Drivers.Driver driver = Drivers.forStart(this);
+            if (driver != null) {
+                Os.setenv("MUA3_DRIVER_DIR", new java.io.File(Drivers.root(this), driver.folder).getAbsolutePath() + "/", true);
+                Os.setenv("MUA3_DRIVER_LIB", driver.library, true);
+                Os.setenv("MUA3_DRIVER_NAME", driver.name, true);
+                Os.setenv("MUA3_NATIVE_LIB_DIR", getApplicationInfo().nativeLibraryDir + "/", true);
+            }
             // Test builds: MUA3_* extras (adb shell am start ... --es MUA3_X value) become environment variables of the
             // game. A released app takes none.
             boolean test = (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
@@ -33,18 +41,23 @@ public class GameActivity extends SDLActivity {
         tellFrameRate();
     }
 
-    // Test option MUA3_SURFACE_FPS=<rate>: tells the system the rate the game shows frames at, on every new surface.
-    // Without it the system guesses the rate from the frames that arrive and may change the screen's mode in play.
+    // Tells the system the rate the game shows frames at (60), on every new surface. Without it the system guesses the
+    // rate from the frames that arrive. Measured on the Fold 7 (docs/android_perf.md): fewer late frames with it.
+    // Test option MUA3_SURFACE_FPS=<rate>, 0 = say nothing.
     private void tellFrameRate() {
         String v = Os.getenv("MUA3_SURFACE_FPS");
-        if (v == null || android.os.Build.VERSION.SDK_INT < 30 || mSurface == null)
+        if (android.os.Build.VERSION.SDK_INT < 30 || mSurface == null)
             return;
-        final float fps;
+        float rate = 60;
         try {
-            fps = Float.parseFloat(v);
+            if (v != null)
+                rate = Float.parseFloat(v);
         } catch (NumberFormatException e) {
-            return;
+            // (the default)
         }
+        if (rate <= 0)
+            return;
+        final float fps = rate;
         mSurface.getHolder().addCallback(new android.view.SurfaceHolder.Callback() {
             @Override
             public void surfaceCreated(android.view.SurfaceHolder h) {

@@ -51,7 +51,7 @@ import java.util.zip.ZipInputStream;
 public class BootActivity extends Activity {
     private static final int BACK = Color.rgb(0x0B, 0x0D, 0x14), PANEL = Color.rgb(0x15, 0x19, 0x24), GOLD = Color.rgb(0xF2, 0xC2, 0x30),
                              TEXT = Color.rgb(0xE6, 0xE6, 0xE6), DIM = Color.rgb(0x8A, 0x90, 0xA0), RED = Color.rgb(0xE8, 0x60, 0x50);
-    private static final int PICK_KEYS = 1, PICK_DUMPS = 2, PICK_MOD = 3, PICK_MOD_FOLDER = 4;
+    private static final int PICK_KEYS = 1, PICK_DUMPS = 2, PICK_MOD = 3, PICK_MOD_FOLDER = 4, PICK_DRIVER = 5;
     // Base game, update and DLC unpacked, with room to spare.
     private static final long NEEDED_BYTES = 19L << 30;
 
@@ -80,6 +80,7 @@ public class BootActivity extends Activity {
     private String updateError = "";
     private File updateTestApi;     // test builds: a saved answer in place of GitHub's
     private String updateTestCurrent; // test builds: in place of this build's version
+    private Uri testDriver;           // test builds: a package to add at the start (extra driver_file)
     private int testVulkan;           // test builds: in place of the phone's Vulkan version (extra vulkan_version)
     private boolean updateTestDry;    // test builds: download and check, then stop before Android's installer
 
@@ -112,6 +113,9 @@ public class BootActivity extends Activity {
             updateTestCurrent = extras.getString("update_current");
             updateTestDry = extras.getBoolean("update_dry", false);
             testVulkan = extras.getInt("vulkan_version", 0);
+            // (test builds: a driver package in the app's own folder, added as if picked in the file chooser)
+            if (extras.getString("driver_file") != null)
+                testDriver = Uri.fromFile(new File(extras.getString("driver_file")));
         }
         buildFrame();
         if (android.os.Build.VERSION.SDK_INT >= 33)
@@ -143,6 +147,12 @@ public class BootActivity extends Activity {
                 });
             }
             addMods(names, zips, null);
+        } else if (testDriver != null) {
+            clearPicks();
+            takeDriver(testDriver);
+        } else if (extras != null && extras.getBoolean("drivers", false)) {
+            clearPicks();
+            showDrivers(null, false);
         } else if (extras != null && extras.getBoolean("mods", false)) {
             clearPicks();
             showMods(null, false);
@@ -275,6 +285,7 @@ public class BootActivity extends Activity {
         Intent game = new Intent(this, GameActivity.class);
         if (testBuild() && getIntent().getExtras() != null)
             game.putExtras(getIntent().getExtras());
+        Drivers.forgetFellBack(this);
         new File(filesDir(), "start_problem.txt").delete();
         new File(filesDir(), "starting.txt").delete();
         startActivity(game);
@@ -415,6 +426,15 @@ public class BootActivity extends Activity {
             @Override
             public void onClick(View v) { showMods(null, false); }
         }));
+        // (Custom drivers need the loader, which this version does not carry yet: the page is for test builds.)
+        if (driversUsable())
+            side.addView(button("GRAPHICS DRIVER", false, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { showDrivers(null, false); }
+            }));
+        String failedDriver = Drivers.fellBack(this);
+        if (failedDriver != null)
+            side.addView(text("The graphics driver \"" + failedDriver + "\" did not start. The phone's own driver is used again.", 13, RED, body), 0);
         if (have)
             side.addView(button("CHECK THE GAME FILES", false, new View.OnClickListener() {
                 @Override
@@ -814,6 +834,145 @@ public class BootActivity extends Activity {
             .show();
     }
 
+    // ---------------------------------------------------------------- graphics drivers
+
+    private boolean driversUsable() { return Native.driverLoader() || testBuild(); }
+
+    private void showDrivers(String message, boolean bad) {
+        installing = false;
+        home = false;
+        side.removeAllViews();
+        status.setText(message != null ? message : "The game can use another graphics driver than the phone's own, for this app only. Nothing on the phone is changed.");
+        status.setTextColor(bad ? RED : TEXT);
+        final Drivers.Driver chosen = Drivers.selected(this);
+        side.addView(text("A custom driver is code from someone else that you chose to add. It runs inside this app. We did not make it and "
+                + "cannot check it: only add drivers from a source you trust.", 12, DIM, body));
+        if (!Native.driverLoader())
+            side.addView(text("This version cannot load custom drivers yet: a driver chosen here is not used.", 12, RED, body));
+        else if (android.os.Build.VERSION.SDK_INT >= 37)
+            side.addView(text("On this Android version custom drivers may not work yet. If one does not start, the phone's own driver is used again.", 12, DIM, body));
+        side.addView(driverRow("PHONE'S OWN DRIVER", "The driver that came with the phone. Recommended.", "", chosen == null, null));
+        for (Drivers.Driver d : Drivers.list(this))
+            side.addView(driverRow(d.name.isEmpty() ? d.folder : d.name, d.detail, d.description, chosen != null && chosen.folder.equals(d.folder), d.folder));
+        TextView add = button("ADD A DRIVER (.ZIP)", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { pickDriver(); }
+        });
+        enable(add, !busy);
+        side.addView(add);
+        TextView back = button("BACK", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { showHome(); }
+        });
+        side.addView(back);
+        back.requestFocus();
+    }
+
+    // One driver: its name, what it is, USE (lit on the chosen one) and, for an added one, REMOVE.
+    private View driverRow(final String name, String detail, String description, final boolean chosen, final String folder) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable box = new GradientDrawable();
+        box.setColor(Color.rgb(0x10, 0x13, 0x1C));
+        box.setCornerRadius(dp(14));
+        row.setBackground(box);
+        row.setPadding(dp(14), dp(10), dp(14), dp(8));
+        row.addView(text(name, 17, chosen ? GOLD : TEXT, heading));
+        if (!detail.isEmpty())
+            row.addView(text(detail, 12, DIM, body));
+        if (!description.isEmpty())
+            row.addView(text(description, 12, DIM, body));
+        LinearLayout strip = new LinearLayout(this);
+        strip.setOrientation(LinearLayout.HORIZONTAL);
+        strip.addView(small(chosen ? "IN USE" : "USE", chosen, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Drivers.select(BootActivity.this, folder);
+                showDrivers(folder == null ? "The game uses the phone's own driver." : "The game uses " + name + " from its next start.", false);
+            }
+        }));
+        if (folder != null)
+            strip.addView(small("REMOVE", false, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    new AlertDialog.Builder(BootActivity.this)
+                        .setTitle("Remove " + name + "?")
+                        .setMessage("This deletes the driver from this app. To use it again you add it again.")
+                        .setPositiveButton("Remove", (d, w) -> {
+                            boolean ok = Drivers.remove(BootActivity.this, folder);
+                            showDrivers(ok ? "Removed " + name + "." : "Could not remove " + name + ".", !ok);
+                        })
+                        .setNegativeButton("Keep", null)
+                        .show();
+                }
+            }));
+        row.addView(strip);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(6), 0, dp(6));
+        row.setLayoutParams(lp);
+        return row;
+    }
+
+    private void pickDriver() {
+        if (busy)
+            return;
+        try {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.setType("*/*"); // (file managers name zips in several ways; the content is checked afterwards)
+            startActivityForResult(pick, PICK_DRIVER);
+        } catch (Exception e) {
+            showDrivers("This phone has no file chooser to pick files with.", true);
+        }
+    }
+
+    // Copies the picked package into the app's cache (it is read more than once), checks it and stores the driver.
+    private void takeDriver(final Uri uri) {
+        if (busy)
+            return;
+        busy = true;
+        side.removeAllViews();
+        status.setText("Checking the driver package...");
+        status.setTextColor(TEXT);
+        final String picked = nameOf(uri);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                File copy = new File(getCacheDir(), "driver_package.zip");
+                String done = null, problem = null;
+                try {
+                    try (InputStream in = "file".equals(uri.getScheme()) ? new FileInputStream(uri.getPath()) : getContentResolver().openInputStream(uri);
+                         OutputStream out = new FileOutputStream(copy)) {
+                        byte[] buf = new byte[1 << 16];
+                        long total = 0;
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            total += n;
+                            if (total > Drivers.MAX_ZIP)
+                                throw new Drivers.Problem("The file is larger than 300 MB: that is not a driver package.");
+                            out.write(buf, 0, n);
+                        }
+                    }
+                    done = Drivers.add(BootActivity.this, copy, modStem(picked, true));
+                } catch (Drivers.Problem p) {
+                    problem = p.getMessage();
+                } catch (Exception e) {
+                    android.util.Log.e("MUA3", "driver package: " + e);
+                    problem = "Could not read " + picked + ".";
+                }
+                copy.delete();
+                final String ok = done, bad = problem;
+                handler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        busy = false;
+                        showDrivers(bad != null ? bad : "Added " + ok + ". Press USE on it to play with it.", bad != null);
+                    }
+                });
+            }
+        }).start();
+    }
+
     private void pickMod(boolean folder) {
         if (busy)
             return;
@@ -1091,6 +1250,11 @@ public class BootActivity extends Activity {
         if (request == PICK_MOD || request == PICK_MOD_FOLDER) {
             if (!uris.isEmpty())
                 takeMods(request, uris);
+            return;
+        }
+        if (request == PICK_DRIVER) {
+            if (!uris.isEmpty())
+                takeDriver(uris.get(0));
             return;
         }
         String problem = null;

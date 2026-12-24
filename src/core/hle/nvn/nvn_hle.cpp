@@ -1690,6 +1690,16 @@ static void LateFrameLog(double wall) {
         ++it;
     }
     static unsigned c_last[256], c_cur[256], c_prev[256];
+    static unsigned long long n_last[256];
+    static double n_cur[256], n_prev[256]; // ms inside each call number, all threads together
+    static const bool timed = (::cpu::direct::TimeCalls(true), true);
+    (void)timed;
+    for (unsigned i = 0; i < 256; i++) {
+        const unsigned long long n = ::cpu::direct::CallNs(i);
+        n_prev[i] = n_cur[i];
+        n_cur[i] = double(n - n_last[i]) / 1e6;
+        n_last[i] = n;
+    }
     for (unsigned i = 0; i < 256; i++) {
         const unsigned n = ::cpu::direct::CallCount(i);
         c_prev[i] = c_cur[i];
@@ -1712,7 +1722,7 @@ static void LateFrameLog(double wall) {
         s += "; system calls by number:";
         for (unsigned i = 0; i < 256; i++)
             if (c_cur[i] >= 20 || c_cur[i] >= c_prev[i] + 10)
-                s += fmt::format(" {:#x}: {} ({})", i, c_cur[i], c_prev[i]);
+                s += fmt::format(" {:#x}: {} ({}) {:.1f} ms ({:.1f})", i, c_cur[i], c_prev[i], n_cur[i], n_prev[i]);
         LOG_INFO("NVN", "late frame: {:.1f} ms after one of {:.1f}; CPU ms of all threads {:.1f}; most (and in the frame before):{}", wall, wall_prev, all, s);
     }
     wall_prev = wall;
