@@ -105,7 +105,7 @@ bool Display::Init(const core::Config& cfg, const char* title) {
 }
 
 // The device, its immediate context and the swap chain (at Init, and again after the device was lost).
-bool Display::CreateDevice() {
+bool Display::CreateDevice(bool same_card) {
     HWND hwnd = (HWND)SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_WIN32_HWND_POINTER,
                                              nullptr);
     DXGI_SWAP_CHAIN_DESC sd{};
@@ -127,6 +127,8 @@ bool Display::CreateDevice() {
     const auto card = PickAdapter();
     HRESULT hr = D3D11CreateDeviceAndSwapChain(card.Get(), DriverTypeFor(card.Get()), nullptr, dflags, levels, 2,
                                                D3D11_SDK_VERSION, &sd, &swapchain_, &device_, nullptr, &ctx_);
+    if (FAILED(hr) && card && same_card)
+        return false; // (after a driver reset: wait for the card the game ran on, see RecreateDevice)
     if (FAILED(hr) && card) {
         LOG_WARN("Display", "no device on the high-performance graphics card ({:#x}): using the default one", u32(hr));
         hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, dflags, levels, 2,
@@ -145,6 +147,20 @@ bool Display::CreateDevice() {
         DXGI_ADAPTER_DESC desc{};
         if (SUCCEEDED(device_->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi)) &&
             SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&desc))) {
+            // After a driver reset the card can be missing for a moment, and Windows then hands out the PC's other
+            // one (an RX 580's game went on on the Intel HD 4600 and crashed in its driver, RecompLauncher report
+            // 231496): not taken while the caller still waits for the first card.
+            const u64 luid = (u64(u32(desc.AdapterLuid.HighPart)) << 32) | desc.AdapterLuid.LowPart;
+            if (same_card && have_card_ && luid != card_luid_) {
+                SafeRelease(adapter);
+                SafeRelease(dxgi);
+                SafeRelease(swapchain_);
+                SafeRelease(ctx_);
+                SafeRelease(device_);
+                return false;
+            }
+            card_luid_ = luid;
+            have_card_ = true;
             char name[128]{};
             WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name), nullptr, nullptr);
             LOG_INFO("Display", "D3D11 on {}", name);
@@ -236,7 +252,9 @@ bool Display::RecoverDevice() {
     // Right after a driver reset there may be no device for a moment. Wait for it here, with the context lock held:
     // the GPU thread went on drawing without a device otherwise (report 20261224-003626-b01c3a, GitHub #55).
     const auto wait_from = std::chrono::steady_clock::now();
-    for (int tries = 0; test_no_device_ > 0 || !CreateDevice(); tries++) {
+    // For the first 15 s only the card the game ran on is taken (CreateDevice), then any.
+    const auto same_card = [&] { return std::chrono::steady_clock::now() - wait_from < std::chrono::seconds(15); };
+    for (int tries = 0; test_no_device_ > 0 || !CreateDevice(same_card()); tries++) {
         if (test_no_device_ > 0)
             test_no_device_--;
         if (tries == 0)

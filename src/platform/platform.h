@@ -63,12 +63,14 @@ public:
     std::function<void(ID3D11Device*, ID3D11DeviceContext*)> restore_device;
 
 private:
-    bool CreateDevice();
+    bool CreateDevice(bool same_card = false); // same_card: only the card of the device before (after a reset)
     void LogRemovedReason(const char* where, long hr);
     [[noreturn]] void GiveUp(const char* what);
     int test_no_device_ = 0; // MUA3_TEST_NO_DEVICE
     bool lost_ = false;
     u32 device_resets_ = 0;
+    u64 card_luid_ = 0; // the graphics card of the last device (its LUID)
+    bool have_card_ = false;
     std::vector<double> test_lost_at_; // MUA3_TEST_DEVICE_LOST: seconds after Init
     std::chrono::steady_clock::time_point init_time_{};
     void CreateBackbuffer();
