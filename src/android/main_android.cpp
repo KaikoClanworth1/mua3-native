@@ -202,10 +202,19 @@ int main(int, char**) {
     }
     // A custom graphics driver the player chose in the launcher (CustomVulkan above). Null: the phone's own.
     void* custom_vulkan = CustomVulkan();
-    (void)custom_vulkan; // (handed to the renderer once its Init takes an entry point: with the Vulkan chat)
     android::VkDisplay display;
     std::string error;
-    if (!display.Init(window, error)) {
+    if (custom_vulkan && !display.Init(window, error, reinterpret_cast<PFN_vkGetInstanceProcAddr>(custom_vulkan))) {
+        // The chosen driver loads but cannot run the game: say so in the log, forget it for this start and go on
+        // with the phone's own. (The launcher's choice stays; its page shows the driver's name.)
+        LOG_WARN("Main", "the chosen graphics driver could not start the renderer ({}); the phone's own driver is used", error);
+        display.Shutdown();
+        std::remove(kDriverStarting);
+        custom_vulkan = nullptr;
+        error.clear();
+        if (!display.Init(window, error))
+            return VulkanProblem(error);
+    } else if (!custom_vulkan && !display.Init(window, error)) {
         return VulkanProblem(error);
     }
     // Test builds: the two failed starts a player can meet, to see the launcher's screen for each.
