@@ -63,6 +63,7 @@ struct Stats {
 
 // Overlay scale on high-DPI monitors (4K at 150-225%): set from the window's display at startup.
 float g_ui = 1.0f;
+ImFont* g_credit_font = nullptr; // the title menu's "By Kaiko Clanworth" line (a Windows font; else the overlay font)
 ImVec2 UiVec(float x, float y) { return ImVec2(x * g_ui, y * g_ui); }
 
 // Settings changed in the game's GRAPHICS page (core::System::UpdateConfig): the window mode and size, and the
@@ -142,6 +143,19 @@ void DrawOverlay(const core::Config& cfg, platform::Input& input, bool& show) {
                          ImGuiWindowFlags_NoNav);
         ImGui::Text("%.1f FPS", g_stats.fps);
         ImGui::End();
+    }
+    if (g_stats.presents > 0 && hle::menu::TitleMenuShowing()) {
+        // The port's credit, bottom right of the title menu, above the game's button guide.
+        static const char kCredit[] = "By Kaiko Clanworth";
+        const ImVec2 ds = ImGui::GetIO().DisplaySize;
+        ImFont* font = g_credit_font ? g_credit_font : ImGui::GetFont();
+        const float px = std::max(14.0f, ds.y * 0.026f);
+        const ImVec2 size = font->CalcTextSizeA(px, FLT_MAX, 0.0f, kCredit);
+        const ImVec2 at(ds.x - size.x - ds.y * 0.03f, ds.y * 0.90f - size.y);
+        const float sh = std::max(1.0f, px * 0.07f);
+        ImDrawList* dl = ImGui::GetBackgroundDrawList();
+        dl->AddText(font, px, ImVec2(at.x + sh, at.y + sh), IM_COL32(0, 0, 0, 190), kCredit);
+        dl->AddText(font, px, at, IM_COL32(255, 255, 255, 215), kCredit);
     }
     if (g_renderer && g_renderer->Shaders()) {
         // Like a PC game's first-launch shader compilation: everything the game ships is compiled up front.
@@ -1201,13 +1215,25 @@ int main(int argc, char** argv) {
     // High-DPI monitors: rasterise the overlay font and size its widgets at the display's scale (sharp, readable
     // text on 4K instead of tiny 13 px text).
     g_ui = std::clamp(SDL_GetDisplayContentScale(SDL_GetDisplayForWindow(display.Window())), 1.0f, 3.0f);
-    if (g_ui > 1.0f) {
-        ImGui::GetStyle().ScaleAllSizes(g_ui);
+    {
         ImGuiIO& io = ImGui::GetIO();
-        io.Fonts->Clear();
-        ImFontConfig fc;
-        fc.SizePixels = 13.0f * g_ui;
-        io.Fonts->AddFontDefault(&fc);
+        if (g_ui > 1.0f) {
+            ImGui::GetStyle().ScaleAllSizes(g_ui);
+            io.Fonts->Clear();
+            ImFontConfig fc;
+            fc.SizePixels = 13.0f * g_ui;
+            io.Fonts->AddFontDefault(&fc);
+        } else if (io.Fonts->Fonts.empty()) {
+            io.Fonts->AddFontDefault();
+        }
+        // the credit line's font (bold italic, like the menu's own labels); without it the overlay font is used
+        wchar_t windir[MAX_PATH];
+        if (const UINT n = GetWindowsDirectoryW(windir, MAX_PATH); n > 0 && n < MAX_PATH) {
+            const std::filesystem::path ttf = std::filesystem::path(windir) / "Fonts" / "segoeuiz.ttf";
+            std::error_code ec;
+            if (std::filesystem::exists(ttf, ec))
+                g_credit_font = io.Fonts->AddFontFromFileTTF(ttf.string().c_str(), 40.0f);
+        }
     }
     platform::Input input;
     input.Init(cfg.input, cfg.camera_speed, cfg.button_layout);
