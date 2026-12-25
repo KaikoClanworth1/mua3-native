@@ -6,6 +6,7 @@
 #include <functional>
 #include <fstream>
 #include <optional>
+#include <string_view>
 #include <system_error>
 #include <thread>
 
@@ -121,6 +122,36 @@ int Run(const std::wstring& cmdline, const std::vector<wchar_t>* env, const fs::
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return int(code);
+}
+
+// Whether this clang-cl compiles the SSE / FMA intrinsics inline, as recomp_rt.h needs. A clang-cl that does not find
+// its own headers (an incomplete install) uses Microsoft's instead, where they are plain function declarations: every
+// part compiles without a word and the link then fails on a hundred "_mm_..." symbols, hours later (GitHub #60).
+// `extra`: more flags to try it with. The object it writes must not name an intrinsic.
+bool ClangInlinesIntrinsics(const fs::path& clang, const std::string& extra, const std::vector<wchar_t>& env,
+                            const fs::path& dir) {
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path src = dir / "clang_probe.cpp", o = dir / "clang_probe.obj";
+    fs::remove(o, ec);
+    {
+        std::ofstream out(src);
+        out << "#include <intrin.h>\n#include <immintrin.h>\n#include <nmmintrin.h>\n"
+               "long long mua3_probe(long long x, double d) {\n"
+               "    __m128i a = _mm_set1_epi64x(x);\n"
+               "    a = _mm_shuffle_epi8(a, a);\n"
+               "    a = _mm_clmulepi64_si128(a, a, 0);\n"
+               "    __m128d f = _mm_fmadd_sd(_mm_set_sd(d), _mm_set_sd(d), _mm_set_sd(d));\n"
+               "    return _mm_cvtsi128_si64(a) + (long long)_mm_crc32_u64(x, x) + (long long)_mm_cvtsd_f64(f);\n"
+               "}\n";
+    }
+    const int rc = Run(W(Q(clang) + " " + kClangFlags + extra + " /Fo" + Q(o) + " " + Q(src)), &env,
+                       dir / "clang_probe.log", BELOW_NORMAL_PRIORITY_CLASS);
+    if (rc != 0 || !fs::exists(o, ec))
+        return false;
+    const auto bytes = common::ReadFile(o);
+    const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    return text.find("_mm_set1_epi64x") == std::string_view::npos && text.find("_mm_crc32_u64") == std::string_view::npos;
 }
 
 // Our environment with only Windows' own folders in PATH. vcvars64.bat adds to PATH and stops ("The input line is too
@@ -504,6 +535,15 @@ bool CheckTools(std::string& text) {
     }
     const fs::path cl = fs::path(tools_dir) / "bin" / "Hostx64" / "x64" / "cl.exe";
     text = fmt::format("MSVC {} at {}", tc.version, cl.string());
+    if (const fs::path clang = FindClang(tc.vcvars); !clang.empty()) {
+        std::error_code ec;
+        const fs::path dir = fs::temp_directory_path(ec) / "mua3_clang_probe";
+        text += fmt::format("\nclang-cl at {}: {}", clang.string(),
+                            ClangInlinesIntrinsics(clang, "", env, dir) ? "works"
+                                                                        : "does not compile the processor intrinsics "
+                                                                          "(an incomplete install?)");
+        fs::remove_all(dir, ec);
+    }
     return fs::exists(cl);
 }
 
@@ -554,8 +594,44 @@ bool BuildGame(const Paths& p, int jobs, Progress& prog) {
     if (!fs::exists(cl) || !fs::exists(link))
         return fail("cl.exe / link.exe not found in " + bin.string());
     note(fmt::format("MSVC {} at {}", tc.version, bin.string()));
-    const fs::path clang = FindClang(tc.vcvars);
+    fs::path clang = FindClang(tc.vcvars);
     note(clang.empty() ? std::string("clang-cl not found: compiling with cl (slower)") : "clang-cl at " + clang.string());
+    // clang-cl is tried on a few lines first (ClangInlinesIntrinsics): one that fails is tried with its own header
+    // folder named, and left out if that fails too. Parts an unusable clang-cl compiled before are compiled again.
+    std::string clang_extra;
+    if (!clang.empty() && !ClangInlinesIntrinsics(clang, "", env, p.work_dir / "probe")) {
+        bool found = false;
+        const fs::path up = clang.parent_path().parent_path(); // (.../Llvm/x64 or .../LLVM)
+        for (const fs::path& lib : {up / "lib" / "clang", up.parent_path() / "lib" / "clang"}) {
+            for (auto& e : fs::directory_iterator(lib, ec)) {
+                if (found || !fs::exists(e.path() / "include" / "immintrin.h", ec))
+                    continue;
+                const std::string flag = " /clang:-resource-dir=" + Q(e.path());
+                if (ClangInlinesIntrinsics(clang, flag, env, p.work_dir / "probe")) {
+                    clang_extra = flag, found = true;
+                    note("clang-cl did not find its own headers: using " + e.path().string());
+                }
+            }
+        }
+        if (!found) {
+            note("clang-cl at " + clang.string() + " is unusable (it does not compile the processor intrinsics; an "
+                 "incomplete install?): compiling with cl (much slower). Repairing \"C++ Clang Compiler for Windows\" "
+                 "in the Visual Studio Installer, or installing LLVM, brings the fast build back.");
+            clang.clear();
+        }
+        // what it compiled before this check existed cannot be linked (once: a marker says it was done)
+        const fs::path stale = p.work_dir / "obj", marker = stale / "clang_checked.txt";
+        if (!fs::exists(marker, ec)) {
+            int removed = 0;
+            for (auto& e : fs::directory_iterator(stale, ec))
+                if (e.path().extension() == ".obj")
+                    removed += fs::remove(e.path(), ec) ? 1 : 0;
+            if (removed)
+                note(fmt::format("{} parts compiled by the unusable clang-cl are compiled again", removed));
+            fs::create_directories(stale, ec);
+            std::ofstream(marker) << "parts here were compiled after the clang-cl check\n";
+        }
+    }
     for (const char* need : {"include/core/cpu/recomp/recomp_rt.h", "lib/nxcore.lib", "obj/main.obj", "tools/recomp.exe"})
         if (!fs::exists(p.sdk_dir / need))
             return fail("The release is incomplete: " + (p.sdk_dir / need).string() + " is missing.");
@@ -722,7 +798,7 @@ bool BuildGame(const Paths& p, int jobs, Progress& prog) {
                     std::getline(in, first);
                 }
                 const bool cold = first.rfind("// mua3: cold", 0) == 0;
-                rc = Run(W(Q(clang) + " " + kClangFlags + (cold ? " /clang:-fno-slp-vectorize" : "") + " /I " + Q(p.sdk_dir / "include") + " /I " + Q(gen) + " /Fo" +
+                rc = Run(W(Q(clang) + " " + kClangFlags + (cold ? " /clang:-fno-slp-vectorize" : "") + clang_extra + " /I " + Q(p.sdk_dir / "include") + " /I " + Q(gen) + " /Fo" +
                            Q(o) + " " + Q(src)),
                          &env, shard_log, BELOW_NORMAL_PRIORITY_CLASS, &prog.cancel);
                 if (rc != 0 && !prog.cancel)
@@ -839,8 +915,20 @@ bool BuildGame(const Paths& p, int jobs, Progress& prog) {
         for (const char* l : kLibs)
             r << l << "\n";
     }
-    if (const int rc = Run(W(Q(link) + " @" + Q(rsp)), &env, log, BELOW_NORMAL_PRIORITY_CLASS, &prog.cancel); rc != 0)
+    if (const int rc = Run(W(Q(link) + " @" + Q(rsp)), &env, log, BELOW_NORMAL_PRIORITY_CLASS, &prog.cancel); rc != 0) {
+        // Parts a clang-cl without its own headers compiled (see ClangInlinesIntrinsics; from a build before that
+        // check, or before clang-cl was repaired): they are removed, so the next build compiles them again.
+        const auto text = common::ReadFile(log);
+        const std::string_view all(reinterpret_cast<const char*>(text.data()), text.size());
+        if (all.find("unresolved external symbol _mm_") != std::string_view::npos) {
+            for (auto& e : fs::directory_iterator(obj, ec))
+                if (e.path().extension() == ".obj")
+                    fs::remove(e.path(), ec);
+            return fail("Linking failed: the game's parts were compiled by a clang-cl that is not installed completely. "
+                        "They were removed. Press Build again: the parts are compiled again, with a working compiler.");
+        }
         return fail(fmt::format("Linking failed (code {}); see {}", rc, log.string()));
+    }
     if (std::string why; !ReplaceExe(p.work_dir / "mua3.exe", p.out_exe, why))
         return fail(why);
     // 6. the game's shaders, translated and compiled now so none is built while playing (shader_cache/, made from
