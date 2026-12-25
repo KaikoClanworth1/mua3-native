@@ -595,7 +595,8 @@ private:
     // the frame's buffer (most of a scene's draws) share one descriptor set instead of each having a set made and
     // written. A pipeline may have only so many of them (the device's limit, 8 at least): this many per graphics
     // stage and per kernel, the driver's own block first; the rest are bound the plain way.
-    // MUA3_VK_NO_DYNAMIC_OFFSETS=1: none.
+    // MUA3_VK_NO_DYNAMIC_OFFSETS=1: none. Off by default on Adreno (slower there); MUA3_VK_DYNAMIC_OFFSETS=1/0 says
+    // otherwise.
     u32 dyn_budget_gfx_ = 0, dyn_budget_cs_ = 0;
     bool narrow_gmem_ = false; // compute kernels cut down to the memory windows a dispatch binds
     void LoadPipelineCache();

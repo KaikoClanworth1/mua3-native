@@ -200,7 +200,15 @@ void VulkanRenderer::StartBuilders() {
     // The compute kernels' memory helpers cover 8 windows; cut down to the windows a dispatch binds they are a
     // fraction of the size. On by default where the driver's compiler is slow on the full ones (phones, AMD);
     // MUA3_GMEM_NARROW=0/1 says otherwise.
-    if (!std::getenv("MUA3_VK_NO_DYNAMIC_OFFSETS")) {
+    // Off by default on Adreno: measured on the 830 (chapter 4 fight, runs in turn at the same CPU clocks) the GPU
+    // thread took 15.4 ms with them against 11.3 without; the bind with offsets costs more there than the sets it
+    // saves. MUA3_VK_DYNAMIC_OFFSETS=1 turns them on anyway.
+    bool dyn = !display_.IsAdreno();
+    if (const char* e = std::getenv("MUA3_VK_DYNAMIC_OFFSETS"))
+        dyn = std::atoi(e) != 0;
+    if (std::getenv("MUA3_VK_NO_DYNAMIC_OFFSETS"))
+        dyn = false;
+    if (dyn) {
         const u32 most = limits_.maxDescriptorSetUniformBuffersDynamic;
         dyn_budget_gfx_ = std::min<u32>(most / 2, 16);
         dyn_budget_cs_ = std::min<u32>(most, 16);
