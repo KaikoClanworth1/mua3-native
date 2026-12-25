@@ -298,8 +298,90 @@ private:
     // The variant of `base` for these vertex attribute kinds and integer texture slots (`base` itself for none).
     Shader* GetVariant(Shader* base, u64 attr_kinds, u32 tex_uint, u32 tex_sint, u32 gmem_windows = 0, u32 fixed_swizzle = 0,
                        const u32* swizzles = nullptr, bool no_alpha_test = false);
+    static u64 VariantHash(u64 base_hash, u64 attr_kinds, u32 tex_uint, u32 tex_sint, u32 gmem_windows, u32 fixed_swizzle, const u32* swizzles,
+                           bool no_alpha_test, u32 split);
+    void VariantText(std::string& hlsl, shader::Stage stage, u32 attrib_in_mask, u64 vh, u64 attr_kinds, u32 tex_uint, u32 tex_sint, u32 gmem_windows,
+                     u32 fixed_swizzle, const u32* swizzles, bool no_alpha_test, u32 split, bool quiet);
     bool strip_alpha_test_ = true;
     Shader* BuildShader(shader::Stage stage, const u8* code, size_t size, const shader::TranslateOptions* opt);
+    static shader::TranslateResult TranslateProgram(shader::Stage stage, const u8* code, size_t size, shader::TranslateOptions o);
+    // What is baked into a pipeline: shaders, vertex layout, topology class, blending and the target formats.
+    struct PipelineKey {
+        u64 vs, ps, vertex;
+        u32 topology, color_count;
+        VkFormat formats[9];
+        struct {
+            u32 enable, mask, eq_rgb, src_rgb, dst_rgb, eq_a, src_a, dst_a;
+        } blend[8];
+    };
+    void StartPipeline(Pipeline& p, Shader* vs, Shader* ps, const PipelineKey& key, const std::vector<VkVertexInputBindingDescription>& vb,
+                       const std::vector<VkVertexInputAttributeDescription>& va, VkPrimitiveTopology topology, bool restart, u32 color_count,
+                       VkFormat depth_format);
+
+    // ---- programs prepared ahead of use (ahead_vk.cpp)
+    // The first time a level's programs are needed, each costs the renderer's thread a translation, a module and a
+    // pipeline: in the middle of play after a game update (the kept modules are another build's) or a driver update
+    // (its pipeline cache is gone). So every program, variant and pipeline a run needs is written down
+    // (shader_cache/vulkan_ahead.bin, on this machine only: it holds the game's own shader code), and the next start
+    // prepares them again while the title and loading screens show: threads of their own translate and generate, the
+    // renderer's thread then makes the modules and queues the pipelines, a little every frame.
+    // MUA3_VK_NO_AHEAD=1: off.
+    struct AheadVariant {
+        u64 base, attr_kinds;
+        u32 tex_uint, tex_sint, gmem_windows, fixed_swizzle, no_alpha_test, prepared;
+        u32 swizzles[32];
+    };
+    struct AheadBase {
+        u64 hash = 0;
+        shader::Stage stage = shader::Stage::Vertex;
+        bool has_opt = false;
+        u32 block[3] = {1, 1, 1}, shared_bytes = 0;
+        std::vector<u8> code, cb1;
+        std::vector<u32> variants; // (indices into ahead_variants_)
+    };
+    struct AheadPipeline {
+        u64 vs = 0, ps = 0;
+        PipelineKey key{};
+        u32 topology = 0, restart = 0, color_count = 0, depth_format = 0;
+        std::vector<VkVertexInputBindingDescription> vb;
+        std::vector<VkVertexInputAttributeDescription> va;
+    };
+    struct AheadModule {
+        std::vector<u32> words;
+        std::vector<dxbc::SpirvBinding> bindings;
+    };
+    bool ahead_on_ = false, ahead_now_ = false, ahead_idle_ = true;
+    fs::path ahead_path_;
+    std::vector<AheadBase> ahead_bases_;       // (fixed once the threads start)
+    std::vector<AheadVariant> ahead_variants_; // (`prepared` is written by the threads before the base is handed over)
+    std::vector<AheadPipeline> ahead_pipelines_;
+    std::unordered_set<u64> ahead_known_; // what the file has already: nothing is written twice
+    std::vector<std::thread> ahead_threads_;
+    std::atomic<u32> ahead_next_{0}, ahead_left_{0};
+    std::atomic<bool> ahead_quit_{false};
+    std::mutex ahead_mutex_; // the four below, and spirv_stored_
+    std::unordered_map<u64, shader::TranslateResult> ahead_infos_; // translated, not yet taken
+    std::unordered_map<u64, AheadModule> ahead_modules_;           // generated, not yet taken (by SpirvKey)
+    std::unordered_set<u64> ahead_built_;                          // bases the renderer's thread has built
+    std::deque<u32> ahead_ready_;                                  // bases whose variants are all prepared
+    u32 ahead_base_ = ~0u, ahead_variant_ = 0, ahead_pipeline_ = 0;
+    u32 ahead_made_shaders_ = 0, ahead_made_pipelines_ = 0;
+    std::chrono::steady_clock::time_point ahead_t0_;
+    void AheadStart();
+    void AheadStop();
+    void AheadStep(); // once a frame
+    void AheadThread();
+    void AheadWrite(u32 type, const std::vector<u8>& payload);
+    void AheadNoteBase(shader::Stage stage, const u8* code, size_t size, const shader::TranslateOptions* opt, u64 hash);
+    void AheadNoteVariant(u64 base, u64 attr_kinds, u32 tex_uint, u32 tex_sint, u32 gmem_windows, u32 fixed_swizzle, const u32* swizzles,
+                          bool no_alpha_test);
+    void AheadNotePipeline(u64 h, Shader* vs, Shader* ps, const PipelineKey& key, const std::vector<VkVertexInputBindingDescription>& vb,
+                           const std::vector<VkVertexInputAttributeDescription>& va, VkPrimitiveTopology topology, bool restart, u32 color_count,
+                           VkFormat depth_format);
+    bool AheadTakeBase(u64 hash, shader::TranslateResult& info);
+    bool AheadTakeSpirv(u64 key, std::vector<u32>& words, std::vector<dxbc::SpirvBinding>& bindings);
+    static u64 SpirvKey(const std::string& hlsl, u32 stage, bool float64);
+    bool SpirvStored(u64 key);
     bool Compile(Shader& s, std::string hlsl);
     bool GeometryEmits(u64 addr);
     size_t WatchCode(u64 gpu_va, size_t size);

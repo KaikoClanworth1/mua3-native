@@ -145,6 +145,7 @@ VulkanRenderer::VulkanRenderer(VkDisplay& display) : display_(display), dev_(dis
     vkCreateDescriptorSetLayout(dev_, &li, nullptr, &empty_layout_);
     LoadPipelineCache();
     StartBuilders();
+    AheadStart();
     LOG_INFO("Vulkan", "renderer ready: rings {} / {} / {} MB a frame, two frames", kUniformRing >> 20, kVertexRing >> 20, kStagingRing >> 20);
 }
 
@@ -156,6 +157,7 @@ VulkanRenderer::~VulkanRenderer() {
     build_cv_.notify_all();
     for (auto& t : builders_)
         t.join();
+    AheadStop();
     if (dev_)
         vkDeviceWaitIdle(dev_); // (the process ends with the renderer: the driver frees the rest)
 }
@@ -376,14 +378,25 @@ void VulkanRenderer::SaveSpirv(u64 key, u64 text_size, const std::vector<u32>& w
     // (written under another name first: a file with the real name is always whole)
     const fs::path file = spirv_dir_ / fmt::format("{:016x}_{:016x}.spv", dxbc::SpirvGeneratorStamp(), key);
     fs::path part = file;
-    part += ".part";
+    part += fmt::format(".{:x}.part", std::hash<std::thread::id>()(std::this_thread::get_id()) & 0xFFFF);
     if (!common::WriteFile(part, data))
         return;
     fs::rename(part, file, ec);
     if (ec)
         fs::remove(part, ec);
-    else
+    else {
+        std::lock_guard lk(ahead_mutex_);
         spirv_stored_.insert(key);
+    }
+}
+
+bool VulkanRenderer::SpirvStored(u64 key) {
+    std::lock_guard lk(ahead_mutex_);
+    return spirv_stored_.count(key) != 0;
+}
+
+u64 VulkanRenderer::SpirvKey(const std::string& hlsl, u32 stage, bool float64) {
+    return (ContentHash(hlsl.data(), hlsl.size()) ^ (u64(stage) + 1) * 0x9E3779B97F4A7C15ull) + (float64 ? 1 : 0);
 }
 
 // ---- the driver's pipeline cache on disk
@@ -1391,10 +1404,11 @@ bool VulkanRenderer::Compile(Shader& s, std::string hlsl) {
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
     const bool float64 = display_.Features().shaderFloat64;
-    const u64 store_key = spirv_store_ ? (ContentHash(hlsl.data(), hlsl.size()) ^ (u64(ds) + 1) * 0x9E3779B97F4A7C15ull) + (float64 ? 1 : 0) : 0;
-    const bool stored = spirv_store_ && spirv_stored_.count(store_key) && LoadSpirv(store_key, hlsl.size(), words, s.bindings);
-    const bool ok = stored || dxbc::CompileHlslToSpirv(hlsl, ds, words, err, &s.bindings, nullptr, float64);
-    if (ok && !stored && spirv_store_ && std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(20))
+    const u64 store_key = SpirvKey(hlsl, u32(ds), float64);
+    const bool ahead = AheadTakeSpirv(store_key, words, s.bindings);
+    const bool stored = !ahead && spirv_store_ && SpirvStored(store_key) && LoadSpirv(store_key, hlsl.size(), words, s.bindings);
+    const bool ok = ahead || stored || dxbc::CompileHlslToSpirv(hlsl, ds, words, err, &s.bindings, nullptr, float64);
+    if (ok && !ahead && !stored && spirv_store_ && std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(20))
         SaveSpirv(store_key, hlsl.size(), words, s.bindings);
     if (std::getenv("MUA3_VK_DUMP")) { // test aid: every shader's HLSL and SPIR-V into vk_dump/ (for spirv-val on a PC)
         std::error_code ec;
@@ -1472,12 +1486,13 @@ bool VulkanRenderer::Compile(Shader& s, std::string hlsl) {
         pli.setLayoutCount = 1;
         pli.pSetLayouts = &s.layout;
         vkCreatePipelineLayout(dev_, &pli, nullptr, &s.pipeline_layout);
-        QueueComputePipeline(s, words.size() * 4);
+        // (prepared ahead of use: behind everything a draw or dispatch is waiting for)
+        QueueComputePipeline(s, ahead_now_ ? std::max<u64>(words.size() * 4, kHeavyBuild) : words.size() * 4);
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (shaders_.size() <= 20 || shaders_.size() % 100 == 0 || ms > 200 || (s.stage == shader::Stage::Compute && words.size() * 4 >= kHeavyBuild))
         LOG_INFO("Vulkan", "shader {:016x} ({}): {} KB of HLSL -> {} KB of SPIR-V in {:.1f} ms{} ({} shaders so far)", s.hash, stage_name,
-                 hlsl.size() >> 10, (words.size() * 4) >> 10, ms, stored ? " (kept from an earlier run)" : "", shaders_.size());
+                 hlsl.size() >> 10, (words.size() * 4) >> 10, ms, stored ? " (kept from an earlier run)" : ahead ? " (generated ahead of use)" : "", shaders_.size());
     return true;
 }
 
@@ -1526,10 +1541,21 @@ void VulkanRenderer::EnsureCompiled(Shader& s) {
     if (s.compiled)
         return;
     s.compiled = true;
+    if (s.stage == shader::Stage::Compute)
+        AheadNoteVariant(s.hash, 0, 0, 0, 0, 0, nullptr, false);
     if (auto it = shader_hlsl_.find(s.hash); it != shader_hlsl_.end())
         s.ok = Compile(s, it->second);
     else
         s.ok = false;
+}
+
+shader::TranslateResult VulkanRenderer::TranslateProgram(shader::Stage stage, const u8* code, size_t size, shader::TranslateOptions o) {
+    shader::TranslateResult info = shader::Translate(stage, code, size, o);
+    if (info.ok && info.uses_loop && stage != shader::Stage::Compute) { // (no implicit derivatives inside loops)
+        o.force_lod0 = true;
+        info = shader::Translate(stage, code, size, o);
+    }
+    return info;
 }
 
 VulkanRenderer::Shader* VulkanRenderer::BuildShader(shader::Stage stage, const u8* code, size_t size, const shader::TranslateOptions* opt) {
@@ -1548,11 +1574,9 @@ VulkanRenderer::Shader* VulkanRenderer::BuildShader(shader::Stage stage, const u
     s.hash = hash;
     s.stage = stage;
     shader::TranslateOptions o = opt ? *opt : shader::TranslateOptions{};
-    s.info = shader::Translate(stage, code, size, o);
-    if (s.info.ok && s.info.uses_loop && stage != shader::Stage::Compute) { // (no implicit derivatives inside loops)
-        o.force_lod0 = true;
-        s.info = shader::Translate(stage, code, size, o);
-    }
+    AheadNoteBase(stage, code, size, opt, hash);
+    if (!AheadTakeBase(hash, s.info))
+        s.info = TranslateProgram(stage, code, size, o);
     if (!s.info.ok) {
         LOG_ERROR("Vulkan", "shader {:016x}: translation failed: {}", hash, s.info.error);
         return &s;
@@ -1693,24 +1717,10 @@ void VulkanRenderer::SplitKernel(std::string& hlsl, u32 min_lines, u64 hash) {
     hlsl.insert(run + 1, pieces);
 }
 
-// Integer vertex attributes and integer textures need integer-typed declarations in the shader (a float4
-// declaration would receive converted values): the same text with those declarations changed, as the Direct3D
-// renderer's ShaderCache::GetVariant makes it.
-VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds, u32 tex_uint, u32 tex_sint, u32 gmem_windows, u32 fixed_swizzle,
-                                                   const u32* swizzles, bool no_alpha_test) {
-    if (!base || !base->ok)
-        return base;
-    if (base->stage != shader::Stage::Compute || gmem_windows >= shader::kGmemWindows)
-        gmem_windows = 0;
-    if (base->stage != shader::Stage::Compute || !base->big_text || !swizzles)
-        fixed_swizzle = 0;
-    if (base->stage != shader::Stage::Fragment || !strip_alpha_test_)
-        no_alpha_test = false;
-    if (!attr_kinds && !tex_uint && !tex_sint && !gmem_windows && !fixed_swizzle && !no_alpha_test) {
-        EnsureCompiled(*base);
-        return base;
-    }
-    u64 vh = base->hash ^ ((attr_kinds + 1) * 0xC2B2AE3D27D4EB4Full);
+// A variant's name: the base program's hash and everything that changes its text.
+u64 VulkanRenderer::VariantHash(u64 base_hash, u64 attr_kinds, u32 tex_uint, u32 tex_sint, u32 gmem_windows, u32 fixed_swizzle, const u32* swizzles,
+                                bool no_alpha_test, u32 split) {
+    u64 vh = base_hash ^ ((attr_kinds + 1) * 0xC2B2AE3D27D4EB4Full);
     vh = (vh ^ tex_uint) * 0x9E3779B97F4A7C15ull;
     vh = (vh ^ tex_sint) * 0xBF58476D1CE4E5B9ull;
     if (gmem_windows)
@@ -1720,24 +1730,17 @@ VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds,
             vh = (vh ^ (0x5357000000000000ull | (u64(t) << 32) | swizzles[t])) * 0x9E3779B97F4A7C15ull;
     if (no_alpha_test)
         vh = (vh ^ 0x4E4F415400000001ull) * 0xC2B2AE3D27D4EB4Full;
-    const u32 split = base->big_text ? split_lines_ : 0;
     if (split)
         vh = (vh ^ (0x53504C0000000000ull | split)) * 0xC2B2AE3D27D4EB4Full;
-    auto& slot = shaders_[vh];
-    if (slot)
-        return slot.get();
-    slot = std::make_unique<Shader>();
-    Shader& s = *slot;
-    s.hash = vh;
-    s.stage = base->stage;
-    s.info = base->info;
-    s.tex_uint = tex_uint, s.tex_sint = tex_sint;
-    auto it = shader_hlsl_.find(base->hash);
-    if (it == shader_hlsl_.end())
-        return &s;
-    std::string hlsl = it->second;
+    return vh;
+}
+
+// A variant's text, made from its base program's (GetVariant says what each change is for). Also run by the
+// threads that prepare programs ahead of use (`quiet`: nothing that only the renderer's thread may touch).
+void VulkanRenderer::VariantText(std::string& hlsl, shader::Stage stage, u32 attrib_in_mask, u64 vh, u64 attr_kinds, u32 tex_uint, u32 tex_sint,
+                                 u32 gmem_windows, u32 fixed_swizzle, const u32* swizzles, bool no_alpha_test, u32 split, bool quiet) {
     // (only inside the input struct and what follows it: the output struct before it has members of the same names)
-    const size_t vsin = base->stage == shader::Stage::Vertex ? hlsl.find("struct VSIn {") : std::string::npos;
+    const size_t vsin = stage == shader::Stage::Vertex ? hlsl.find("struct VSIn {") : std::string::npos;
     auto replace_in = [&](const std::string& from, const std::string& to) {
         const size_t at = hlsl.find(from, vsin);
         if (at != std::string::npos)
@@ -1746,7 +1749,7 @@ VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds,
     bool snorm10 = false;
     for (u32 i = 0; i < 21 && vsin != std::string::npos; i++) {
         const u32 kind = (attr_kinds >> (i * 3)) & 7;
-        if (!kind || !(s.info.attrib_in_mask & (1u << i)))
+        if (!kind || !(attrib_in_mask & (1u << i)))
             continue;
         const bool is_signed = kind == 2 || kind == 4;
         replace_in(fmt::format("    float4 a{} : ATTR{};", i, i), fmt::format("    {} a{} : ATTR{};", is_signed ? "int4" : "uint4", i, i));
@@ -1855,12 +1858,49 @@ VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds,
                 at = nl;
             }
             hlsl.replace(first, last + 3 - first, out);
-        } else if (Once("gmemhelpers")) {
+        } else if (!quiet && Once("gmemhelpers")) {
             LOG_WARN("Vulkan", "variant {:016x}: global memory helpers not found, all windows kept", vh);
         }
     }
     if (split)
         SplitKernel(hlsl, split, vh);
+}
+
+// Integer vertex attributes and integer textures need integer-typed declarations in the shader (a float4
+// declaration would receive converted values): the same text with those declarations changed, as the Direct3D
+// renderer's ShaderCache::GetVariant makes it.
+VulkanRenderer::Shader* VulkanRenderer::GetVariant(Shader* base, u64 attr_kinds, u32 tex_uint, u32 tex_sint, u32 gmem_windows, u32 fixed_swizzle,
+                                                   const u32* swizzles, bool no_alpha_test) {
+    if (!base || !base->ok)
+        return base;
+    if (base->stage != shader::Stage::Compute || gmem_windows >= shader::kGmemWindows)
+        gmem_windows = 0;
+    if (base->stage != shader::Stage::Compute || !base->big_text || !swizzles)
+        fixed_swizzle = 0;
+    if (base->stage != shader::Stage::Fragment || !strip_alpha_test_)
+        no_alpha_test = false;
+    if (!attr_kinds && !tex_uint && !tex_sint && !gmem_windows && !fixed_swizzle && !no_alpha_test) {
+        EnsureCompiled(*base);
+        return base;
+    }
+    const u32 split = base->big_text ? split_lines_ : 0;
+    const u64 vh = VariantHash(base->hash, attr_kinds, tex_uint, tex_sint, gmem_windows, fixed_swizzle, swizzles, no_alpha_test, split);
+    auto& slot = shaders_[vh];
+    if (slot)
+        return slot.get();
+    slot = std::make_unique<Shader>();
+    Shader& s = *slot;
+    s.hash = vh;
+    s.stage = base->stage;
+    s.info = base->info;
+    s.tex_uint = tex_uint, s.tex_sint = tex_sint;
+    AheadNoteVariant(base->hash, attr_kinds, tex_uint, tex_sint, gmem_windows, fixed_swizzle, swizzles, no_alpha_test);
+    auto it = shader_hlsl_.find(base->hash);
+    if (it == shader_hlsl_.end())
+        return &s;
+    std::string hlsl = it->second;
+    VariantText(hlsl, base->stage, s.info.attrib_in_mask, vh, attr_kinds, tex_uint, tex_sint, gmem_windows, fixed_swizzle, swizzles, no_alpha_test, split,
+                false);
     s.ok = Compile(s, std::move(hlsl));
     if (shaders_.size() % 50 == 0 || !s.ok || fixed_swizzle)
         LOG_INFO("Vulkan", "variant {:016x} of {:016x} (attribute kinds {:#x}, textures uint {:#x} sint {:#x}){}", vh, base->hash, attr_kinds, tex_uint,
@@ -2227,42 +2267,10 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
 }
 
 // ================================================================ pipelines
-VulkanRenderer::Pipeline* VulkanRenderer::GetPipeline(Shader* vs, Shader* ps, const DrawState& m, VkPrimitiveTopology topology, bool restart,
-                                                      u64 vertex_key, const std::vector<VkVertexInputBindingDescription>& vb,
-                                                      const std::vector<VkVertexInputAttributeDescription>& va, u32 color_count,
-                                                      const VkFormat* color_formats, VkFormat depth_format) {
-    // What is baked into a pipeline: shaders, vertex layout, topology class, blending and the target formats.
-    // The rest (depth, stencil, culling, bias, viewport) is dynamic state.
-    struct Key {
-        u64 vs, ps, vertex;
-        u32 topology, color_count;
-        VkFormat formats[9];
-        struct {
-            u32 enable, mask, eq_rgb, src_rgb, dst_rgb, eq_a, src_a, dst_a;
-        } blend[8];
-    } key{};
-    key.vs = vs->hash, key.ps = ps ? ps->hash : 0, key.vertex = vertex_key;
-    key.topology = u32(topology) | (restart ? 0x100 : 0);
-    key.color_count = color_count;
-    for (u32 i = 0; i < color_count; i++) {
-        const u32 k = display_.Features().independentBlend ? i : 0;
-        key.formats[i] = color_formats[i];
-        key.blend[i] = {m.blend_enable[k], m.color_mask[k], m.blend[k].eq_rgb, m.blend[k].src_rgb, m.blend[k].dst_rgb,
-                        m.blend[k].eq_a,   m.blend[k].src_a, m.blend[k].dst_a};
-        if (!m.blend_enable[k])
-            key.blend[i] = {0, m.color_mask[k]};
-    }
-    key.formats[8] = depth_format;
-    const u64 h = ContentHash(&key, sizeof(key));
-    auto [it, fresh] = pipelines_.try_emplace(h);
-    Pipeline& p = it->second;
-    if (!fresh) {
-        if (AwaitBuild(p.state))
-            return &p;
-        if (p.state.load(std::memory_order_acquire) == kBuilding)
-            waiting_draws_++;
-        return nullptr;
-    }
+// Starts a pipeline's build on a worker thread (`p`: its fresh entry in pipelines_).
+void VulkanRenderer::StartPipeline(Pipeline& p, Shader* vs, Shader* ps, const PipelineKey& key, const std::vector<VkVertexInputBindingDescription>& vb,
+                                   const std::vector<VkVertexInputAttributeDescription>& va, VkPrimitiveTopology topology, bool restart, u32 color_count,
+                                   VkFormat depth_format) {
     const VkDescriptorSetLayout sets[2] = {vs->layout ? vs->layout : empty_layout_, ps && ps->layout ? ps->layout : empty_layout_};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 2;
@@ -2354,6 +2362,39 @@ VulkanRenderer::Pipeline* VulkanRenderer::GetPipeline(Shader* vs, Shader* ps, co
             LOG_INFO("Vulkan", "pipeline {} built in {:.1f} ms (shaders {:016x} / {:016x})", number, msec, key.vs, key.ps);
         p.state.store(kReady, std::memory_order_release);
     });
+}
+
+VulkanRenderer::Pipeline* VulkanRenderer::GetPipeline(Shader* vs, Shader* ps, const DrawState& m, VkPrimitiveTopology topology, bool restart,
+                                                      u64 vertex_key, const std::vector<VkVertexInputBindingDescription>& vb,
+                                                      const std::vector<VkVertexInputAttributeDescription>& va, u32 color_count,
+                                                      const VkFormat* color_formats, VkFormat depth_format) {
+    // What is baked into a pipeline: shaders, vertex layout, topology class, blending and the target formats.
+    // The rest (depth, stencil, culling, bias, viewport) is dynamic state.
+    PipelineKey key{};
+    key.vs = vs->hash, key.ps = ps ? ps->hash : 0, key.vertex = vertex_key;
+    key.topology = u32(topology) | (restart ? 0x100 : 0);
+    key.color_count = color_count;
+    for (u32 i = 0; i < color_count; i++) {
+        const u32 k = display_.Features().independentBlend ? i : 0;
+        key.formats[i] = color_formats[i];
+        key.blend[i] = {m.blend_enable[k], m.color_mask[k], m.blend[k].eq_rgb, m.blend[k].src_rgb, m.blend[k].dst_rgb,
+                        m.blend[k].eq_a,   m.blend[k].src_a, m.blend[k].dst_a};
+        if (!m.blend_enable[k])
+            key.blend[i] = {0, m.color_mask[k]};
+    }
+    key.formats[8] = depth_format;
+    const u64 h = ContentHash(&key, sizeof(key));
+    auto [it, fresh] = pipelines_.try_emplace(h);
+    Pipeline& p = it->second;
+    if (!fresh) {
+        if (AwaitBuild(p.state))
+            return &p;
+        if (p.state.load(std::memory_order_acquire) == kBuilding)
+            waiting_draws_++;
+        return nullptr;
+    }
+    AheadNotePipeline(h, vs, ps, key, vb, va, topology, restart, color_count, depth_format);
+    StartPipeline(p, vs, ps, key, vb, va, topology, restart, color_count, depth_format);
     if (AwaitBuild(p.state))
         return &p;
     if (p.state.load(std::memory_order_acquire) == kBuilding)
@@ -3173,6 +3214,7 @@ void VulkanRenderer::Present(const PresentInfo& p) {
         st0 = now;
     };
     EvictCullLists();
+    AheadStep();
     frame_counter_++;
     if (trace_passes_ > 0) {
         LOG_INFO("Vulkan", "---- passes: frame {} ended after {} passes", frame_counter_, pass_trace_index_);
