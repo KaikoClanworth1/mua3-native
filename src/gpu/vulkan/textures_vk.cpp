@@ -359,7 +359,13 @@ VulkanRenderer::Texture* VulkanRenderer::GetTexture(const u32* tic, const shader
         slot = std::make_unique<Texture>();
         DecodeTexture(*slot, tic, use);
         slot->edge_key = EdgeKey(slot->gpu_va, slot->bytes);
+    } else if (slot->checked_epoch == G().MemEpoch() && slot->last_use == frame_counter_ && !slot->dirty && !slot->edge_check) {
+        // Looked at already for this frame, and no submit or kernel has come since (the memory epoch): what a draw
+        // may read of guest memory is what the last look saw. A scene's draws sample the same textures hundreds of
+        // times a frame, and each look walks the texture's pages.
+        return slot.get();
     } else {
+        slot->checked_epoch = G().MemEpoch();
         // The write flag is per page. A write to a page that lies wholly inside the texture is the texture's; one to
         // its first or last page may have been to a neighbour (a table the game rewrites every frame), so there the
         // texture's own bytes on those pages decide. Whatever else is cached from the written pages is told, since
@@ -411,6 +417,12 @@ VulkanRenderer::TexelBuffer* VulkanRenderer::GetTexelBuffer(const u32* words) {
         slot = std::make_unique<TexelBuffer>(), slot->dirty = true;
     TexelBuffer& t = *slot;
     t.last_use = frame_counter_;
+    if (const u64 epoch = G().MemEpoch(); t.checked_epoch == epoch && t.compared_frame == frame_counter_ && t.ok && !t.dirty) {
+        t.used_batch = batch_; // (looked at already for this frame and memory epoch: see GetTexture)
+        return &t;
+    } else {
+        t.checked_epoch = epoch;
+    }
     bool written = false;
     for (auto& [cpu, n] : t.ranges)
         written |= G().Mem().ConsumeDirty(cpu, n, 0);
@@ -673,7 +685,7 @@ VkSampler VulkanRenderer::GetSampler(const u32* tsc, bool shadow) {
         case 3:
         case 6: border_used = true; return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
         case 5:
-        case 7: return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+        case 7: return display_.MirrorClamp() ? VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
         default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         }
     };

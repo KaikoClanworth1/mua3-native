@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#include <vulkan/vulkan.h>
+#include "gpu/vulkan/vk_api.h"
 
 #include "common/common.h"
 
@@ -26,7 +26,10 @@ public:
     static bool LibraryPresent();
 
     // Creates the instance, the surface of `window`, the device and the swapchain. False: `error` says why.
-    bool Init(SDL_Window* window, std::string& error);
+    // `entry`: another Vulkan library's vkGetInstanceProcAddr to use in place of the system's (a phone's replacement
+    // graphics driver); every Vulkan call then goes through it, and on Android the surface is made from the native
+    // window directly. After a failure Shutdown() leaves nothing behind and Init may be called again without it.
+    bool Init(SDL_Window* window, std::string& error, PFN_vkGetInstanceProcAddr entry = nullptr);
     void Shutdown();
 
     // The window's surface goes away with the screen (home, lock, folding) and comes back later. The main thread
@@ -76,9 +79,19 @@ public:
     bool Validating() const { return validating_; }
     // Samplers may name any border colour (VK_EXT_custom_border_color, without a format).
     bool CustomBorderColors() const { return custom_border_; }
+    // The device's Vulkan version as the renderer uses it. Below 1.3 the same functions come from extensions
+    // (dynamic rendering, extended dynamic state), and these two may be missing:
+    u32 Api() const { return api_; }
+    bool DepthBiasSwitch() const { return depth_bias_switch_; } // the depth bias can be switched per draw
+    bool MirrorClamp() const { return mirror_clamp_; }          // the mirror-clamp-to-edge address mode
+    // VkDriverId (0: the driver does not say), and its name: a workaround is for one driver, not for a chip maker
+    // (a phone's replacement driver is not the maker's).
+    u32 DriverId() const { return driver_id_; }
+    const std::string& DriverName() const { return driver_name_; }
 
 private:
     bool PickGpu(std::string& error);
+    bool MakeSurface();
     bool CreateSwapchain(std::string& error);
     void DestroySwapchain();
     void DropSurface();
@@ -117,6 +130,11 @@ private:
     VkSemaphore job_rendered_ = VK_NULL_HANDLE;
     std::atomic<int> present_result_{0}; // 1: surface lost, 2: out of date (acted on by ServiceSurface)
     bool custom_border_ = false;
+    bool custom_entry_ = false; // Init was given another library's entry point
+    u32 api_ = VK_API_VERSION_1_3;
+    bool depth_bias_switch_ = true, mirror_clamp_ = true;
+    u32 driver_id_ = 0;
+    std::string driver_name_;
     u64 swapchain_failures_ = 0;
     // Frames shown since the swapchain was made, and whether one of them was "suboptimal": the surface can still
     // report its old size when a resize is acted on, so its size is asked again a few times afterwards.

@@ -1692,6 +1692,16 @@ private:
 
 } // namespace
 
+u64 SpirvGeneratorStamp() {
+    static const u64 stamp = [] {
+        u64 h = 0xCBF29CE484222325ull;
+        for (const char* p = __DATE__ " " __TIME__; *p; p++)
+            h = (h ^ u8(*p)) * 0x100000001B3ull;
+        return h;
+    }();
+    return stamp;
+}
+
 bool CompileHlslToSpirv(const std::string& source, Stage stage, std::vector<u32>& out, std::string& err,
                         std::vector<SpirvBinding>* bindings, u32* doubles, bool float64) {
     try {

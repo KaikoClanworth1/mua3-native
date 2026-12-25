@@ -93,23 +93,12 @@ target_link_libraries(nxcore PUBLIC nxrecomp)
 add_library(platform STATIC platform/display.cpp platform/input.cpp platform/audio.cpp platform/bug_capture.cpp platform/platform.h ${D3D11_SOURCES})
 target_link_libraries(platform PUBLIC nxcore imgui SDL3::SDL3-static d3d11 dxgi d3dcompiler xinput xaudio2 winmm)
 
-# The Vulkan renderer (gpu/vulkan; MUA3_RENDERER=vulkan). No Vulkan SDK is needed: the headers are the ones SDL
-# carries, and the import library for vulkan-1.dll (the loader every graphics driver installs) is made here from
-# gpu/vulkan/vulkan-1.def. The DLL is delay-loaded, so the game still starts on a PC without Vulkan.
+# The Vulkan renderer (gpu/vulkan; MUA3_RENDERER=vulkan). No Vulkan SDK and no import library are needed: the headers
+# are the ones SDL carries, and every Vulkan function is looked up at start in the library SDL loads (vulkan-1.dll,
+# which every graphics driver installs; gpu/vulkan/vk_api.h). The game still starts on a PC without Vulkan.
 file(GLOB VULKAN_SOURCES CONFIGURE_DEPENDS gpu/vulkan/*.cpp gpu/vulkan/*.h)
 target_sources(platform PRIVATE ${VULKAN_SOURCES})
 target_include_directories(platform PUBLIC ${EXT}/SDL/src/video/khronos)
-set(VULKAN_IMPLIB ${CMAKE_BINARY_DIR}/generated/vulkan-1.lib)
-add_custom_command(OUTPUT ${VULKAN_IMPLIB}
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/generated
-    COMMAND ${CMAKE_AR} /nologo /machine:x64 /def:${CMAKE_CURRENT_SOURCE_DIR}/gpu/vulkan/vulkan-1.def /out:${VULKAN_IMPLIB}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/gpu/vulkan/vulkan-1.def
-    COMMENT "lib: import library for vulkan-1.dll" VERBATIM)
-add_custom_target(vulkan_implib DEPENDS ${VULKAN_IMPLIB})
-add_dependencies(platform vulkan_implib)
-target_link_libraries(platform PUBLIC ${VULKAN_IMPLIB})
-target_link_options(platform PUBLIC /DELAYLOAD:vulkan-1.dll)
-target_link_libraries(platform PUBLIC delayimp)
 
 # AMD FidelityFX FSR 1 (MIT, third_party/ffx_fsr1): its two shader headers embedded as byte arrays, for the HLSL that
 # gpu/d3d11/fsr.cpp compiles at runtime.

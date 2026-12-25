@@ -704,7 +704,7 @@ void VulkanRenderer::Dispatch(const ComputeLaunch& l) {
     VkCommandBuffer cmd = Cur().draw;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cs->pipeline);
     if (set)
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cs->pipeline_layout, 0, 1, &set, 0, nullptr);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cs->pipeline_layout, 0, 1, &set, res.dyn_count, res.dyn_offsets);
     if (gpu_times_) {
         if (!gpu_costs_.count(0xC000000000000000ull ^ cs->hash))
             gpu_costs_[0xC000000000000000ull ^ cs->hash].name = fmt::format("kernel {:016x} (of {:016x})", cs->hash, base->hash);
@@ -806,6 +806,7 @@ bool VulkanRenderer::RunQuadHelper(GpuBuf& args, u32 off, u32 slot) {
         quad_args_cs_->hash = 0x51554144; // ("QUAD", for the log and dumps)
         // (a tiny kernel, built in place: in the workers' queue it would stand behind whatever they are building)
         build_inline_ = true;
+        quad_args_cs_->plain_sets = true;
         quad_args_cs_->ok = Compile(*quad_args_cs_, src);
         build_inline_ = false;
         if (!quad_args_cs_->ok || !quad_args_cs_->pipeline) {
@@ -878,6 +879,7 @@ bool VulkanRenderer::RunDeswizzle(GpuBuf& src, u32 off, u32 row_bytes, u32 rows,
         deswizzle_cs_->stage = shader::Stage::Compute;
         deswizzle_cs_->hash = 0x4445535A; // ("DESZ", for the log and dumps)
         build_inline_ = true;
+        deswizzle_cs_->plain_sets = true;
         deswizzle_cs_->ok = Compile(*deswizzle_cs_, text);
         build_inline_ = false;
         if (!deswizzle_cs_->ok || !deswizzle_cs_->pipeline) {
@@ -968,12 +970,15 @@ void VulkanRenderer::EmulateCullingGs() {
 
 // Old lists go at the end of a frame: never mid-frame, where a frame's earlier lists would be lost before the draws
 // that read them.
+// Lists no frame has written for two seconds go, a little at a time: every 32 frames once there are a few thousand.
+// (Waiting for 65536 of them made one sweep of 15 to 30 ms every half minute or so on a phone: a late frame.)
 void VulkanRenderer::EvictCullLists() {
-    if (cull_lists_.size() <= 65536)
-        return;
     const u32 now = u32(frame_counter_);
+    if (cull_lists_.size() <= 4096 || now - cull_swept_ < 32)
+        return;
+    cull_swept_ = now;
     for (auto it = cull_lists_.begin(); it != cull_lists_.end();) {
-        if (now - it->second.frame > 8) {
+        if (now - it->second.frame > 120) {
             cull_src_.erase(it->first);
             it = cull_lists_.erase(it);
         } else
