@@ -227,6 +227,25 @@ public class BootActivity extends Activity {
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL);
         left.setGravity(Gravity.CENTER_VERTICAL);
+        // The game's logo (docs/images/game-logo.png, the README's), at most its own size and a quarter of the
+        // screen's height, so the cover screen's low page keeps everything in reach.
+        try (java.io.InputStream in = getAssets().open("logo/game-logo.png")) {
+            android.graphics.Bitmap logo = android.graphics.BitmapFactory.decodeStream(in);
+            if (logo != null) {
+                android.widget.ImageView image = new android.widget.ImageView(this);
+                image.setImageBitmap(logo);
+                image.setAdjustViewBounds(true);
+                image.setScaleType(android.widget.ImageView.ScaleType.FIT_START);
+                image.setMaxHeight(Math.min(logo.getHeight(), getResources().getDisplayMetrics().heightPixels / 4));
+                image.setMaxWidth(logo.getWidth());
+                image.setContentDescription("Marvel Ultimate Alliance 3: The Black Order");
+                LinearLayout.LayoutParams il = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                il.setMargins(0, 0, 0, dp(10));
+                left.addView(image, il);
+            }
+        } catch (java.io.IOException e) {
+            // (a build without the logo: the page is as before)
+        }
         left.addView(text("MUA3 NATIVE", 40, GOLD, heading));
         left.addView(text((testBuild() ? "Android test build " : "Android, early test version ") + versionName(), 14, DIM, body));
         View rule = new View(this);

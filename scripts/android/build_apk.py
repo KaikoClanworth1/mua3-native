@@ -97,6 +97,28 @@ def main():
     if res.exists() and any(p.is_file() for p in res.rglob('*')):
         run(BUILD_TOOLS / 'aapt2.exe', 'compile', '--dir', res, '-o', OUT / 'res.zip')
         link.append(OUT / 'res.zip')
+    # The app's icon, made here from the README's logo (docs/images/game-logo.png): an adaptive icon, the logo
+    # whole inside the part every launcher shape keeps (a circle of 66 of 108 dp), on the launcher's dark blue.
+    from PIL import Image
+    gen = OUT / 'res_icon'
+    for d in ('mipmap-xxxhdpi', 'mipmap-anydpi-v26', 'values'):
+        (gen / d).mkdir(parents=True)
+    with Image.open(REPO / 'docs' / 'images' / 'game-logo.png') as logo:
+        logo = logo.convert('RGBA')
+        w = 236  # (432 px = 108 dp; a 2:1 picture this wide has its corners on the 264 px circle)
+        logo = logo.resize((w, round(w * logo.height / logo.width)), Image.LANCZOS)
+        fore = Image.new('RGBA', (432, 432), (0, 0, 0, 0))
+        fore.paste(logo, ((432 - logo.width) // 2, (432 - logo.height) // 2), logo)
+        fore.save(gen / 'mipmap-xxxhdpi' / 'ic_launcher_foreground.png')
+    (gen / 'mipmap-anydpi-v26' / 'ic_launcher.xml').write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+        '    <background android:drawable="@color/ic_launcher_background" />\n'
+        '    <foreground android:drawable="@mipmap/ic_launcher_foreground" />\n</adaptive-icon>\n', encoding='utf-8')
+    (gen / 'values' / 'ic_launcher.xml').write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#0A0D14</color>\n</resources>\n',
+        encoding='utf-8')
+    run(BUILD_TOOLS / 'aapt2.exe', 'compile', '--dir', gen, '-o', OUT / 'res_icon.zip')
+    link.append(OUT / 'res_icon.zip')
     run(*link)
 
     # Java
@@ -130,6 +152,9 @@ def main():
         # The font of the on-screen controls and the launcher (Exo 2, SIL OFL 1.1), with its licence
         for f in sorted((REPO / 'third_party' / 'fonts' / 'exo2').iterdir()):
             apk.write(f, f'assets/fonts/{f.name}')
+        logo = REPO / 'docs' / 'images' / 'game-logo.png'  # the launcher's first page (the README's logo)
+        if logo.exists():
+            apk.write(logo, 'assets/logo/game-logo.png')
         if 'libmua3_driver.so' in libs: # (libadrenotools, BSD-2-Clause: its licence goes with it)
             apk.write(MAIN / 'external' / 'libadrenotools' / 'LICENSE', 'assets/licenses/libadrenotools-LICENSE.txt')
         for name in libs:
@@ -138,7 +163,7 @@ def main():
     apk = OUT / 'MUA3Native.apk'
     run(BUILD_TOOLS / 'apksigner.bat', 'sign', '--ks', KEYSTORE, '--ks-pass', f'pass:{KEY_PASS}', '--out', apk,
         OUT / 'aligned.apk', env=env)
-    for tmp in ('base.apk', 'aligned.apk', 'res.zip', 'sources.txt', 'classes.jar', 'classes.dex'):
+    for tmp in ('base.apk', 'aligned.apk', 'res.zip', 'res_icon.zip', 'sources.txt', 'classes.jar', 'classes.dex'):
         (OUT / tmp).unlink(missing_ok=True)
     shutil.rmtree(OUT / 'classes', ignore_errors=True)
     print(f'{apk} ({apk.stat().st_size / 1e6:.1f} MB, version {version_name} / {version_code})')
