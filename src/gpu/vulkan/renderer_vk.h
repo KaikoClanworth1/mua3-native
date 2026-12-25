@@ -23,7 +23,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include <vulkan/vulkan.h>
+#include "gpu/vulkan/vk_api.h"
 
 #include "core/memory.h"
 #include "gpu/dxbc/spirv.h"
@@ -168,6 +168,7 @@ private:
         u64 last_use = 0;
         u64 edge_key = 0;        // of its bytes on its first and last memory page (see GetTexture)
         bool edge_check = false; // a neighbour on one of those pages was written: compare them at the next use
+        u64 checked_epoch = 0;   // Gpu::MemEpoch when its pages' write flags were last looked at (once per epoch and frame)
     };
     struct TexelBuffer { // a typed buffer the shaders fetch from (the guest's buffer textures)
         Buffer buf;
@@ -180,6 +181,7 @@ private:
         // (its decal tables: the rings under the heroes, effects) without the write tracking seeing it.
         std::vector<u8> shadow;
         u64 compared_frame = 0;
+        u64 checked_epoch = 0; // (as Texture::checked_epoch)
         // Rewritten contents go into the same buffer unless commands of the batch being recorded already read it.
         u64 used_batch = 0, out_bytes = 0;
     };
@@ -192,6 +194,10 @@ private:
         VkDescriptorSetLayout layout = VK_NULL_HANDLE;
         shader::TranslateResult info; // (hlsl cleared)
         std::vector<dxbc::SpirvBinding> bindings;
+        // Per binding: a constant buffer bound with a dynamic offset (see dyn_budget_). `plain_sets`: none are (the
+        // renderer's own small kernels, which write their sets by hand).
+        std::vector<u8> dyn_offset;
+        bool plain_sets = false;
         u64 hash = 0;
         bool big_text = false; // (512 KB of text and more: a kernel worth cutting down for the driver's compiler)
         bool compiled = true; // (a compute base program is compiled at its first dispatch: most run as a variant)
@@ -257,6 +263,7 @@ private:
         float blend[4], bias[3];
         u32 stencil_masks[3], bias_on, raster[2], depth_state[4], stencil_ops[8];
         VkDescriptorSet sets[2];
+        u32 set_offsets[2][33]; // ([32]: how many)
         VkBuffer vbuf[17], index_buffer;
         VkDeviceSize voff[17];
     } dyn_{};
@@ -341,6 +348,10 @@ private:
     struct StageResources {
         std::vector<VkDescriptorImageInfo> images; // per binding (textures and samplers)
         std::vector<VkBufferView> texel_views;     // per binding (typed buffers)
+        // (BindStage) where this draw's constants lie in the frame's buffer, for the bindings with a dynamic offset,
+        // in binding order: handed to vkCmdBindDescriptorSets with the set
+        u32 dyn_offsets[32]{};
+        u32 dyn_count = 0;
     };
     // Reads what the stage samples and makes it ready (uploads, copies, layouts). Before the pass: may end it.
     void PrepareStage(Shader& s, const StageInput& in, u32* drv, StageResources& res, bool& depth_in_place);
@@ -570,9 +581,23 @@ private:
     // Kernels this driver version refused: remembered across starts (shader_cache/vulkan_refused_<...>.txt), so the
     // minute of compiling each one costs is paid once, not at every start.
     fs::path refused_path_;
+    // Modules the generator took long over, kept on disk (shader_cache/spirv): the next start reads them back.
+    fs::path spirv_dir_;
+    std::unordered_set<u64> spirv_stored_; // keys with a file
+    bool spirv_store_ = false;
+    void OpenSpirvStore();
+    bool LoadSpirv(u64 key, u64 text_size, std::vector<u32>& words, std::vector<dxbc::SpirvBinding>& bindings);
+    void SaveSpirv(u64 key, u64 text_size, const std::vector<u32>& words, const std::vector<dxbc::SpirvBinding>& bindings);
     std::unordered_set<u64> refused_;
     std::mutex refused_mutex_;
     u32 split_lines_ = 0; // big kernels: blocks of this many lines and more become functions of their own (0: off)
+    // Constant buffers are bound with dynamic offsets, so the draws that differ only in where their constants lie in
+    // the frame's buffer (most of a scene's draws) share one descriptor set instead of each having a set made and
+    // written. A pipeline may have only so many of them (the device's limit, 8 at least): this many per graphics
+    // stage and per kernel, the driver's own block first; the rest are bound the plain way.
+    // MUA3_VK_NO_DYNAMIC_OFFSETS=1: none. Off by default on Adreno (slower there); MUA3_VK_DYNAMIC_OFFSETS=1/0 says
+    // otherwise.
+    u32 dyn_budget_gfx_ = 0, dyn_budget_cs_ = 0;
     bool narrow_gmem_ = false; // compute kernels cut down to the memory windows a dispatch binds
     void LoadPipelineCache();
     void SavePipelineCache();
@@ -593,6 +618,7 @@ private:
         u32 frame; // frame_counter_ when it was last written
     };
     std::unordered_map<u64, CullList> cull_lists_;
+    u32 cull_swept_ = 0; // the frame of the last sweep (EvictCullLists)
     struct CullSource {
         u64 addr;       // the culling draw's own indices (the list is those, as u32)
         u32 index_size; // bytes per source index
@@ -609,6 +635,10 @@ private:
     Image dummy_1d_[3], dummy_2d_[3], dummy_3d_[3], dummy_cube_[3]; // by int kind
     std::unordered_map<u32, VkImageView> dummy_views_;
     VkSampler dummy_sampler_ = VK_NULL_HANDLE;
+    // The sampler of a sampler-table entry, by the entry's address, while the memory epoch stays the same: the draws
+    // between two submits read the same few entries again and again.
+    std::unordered_map<u64, VkSampler> sampler_by_entry_;
+    u64 sampler_epoch_ = 0;
     VkDescriptorSetLayout empty_layout_ = VK_NULL_HANDLE;
     std::unordered_map<std::string, int> logged_;
     bool Once(const std::string& what) { return logged_[what]++ == 0; }
@@ -624,10 +654,16 @@ private:
     // MUA3_VK_SLOW_LOG=<ms>: one line for every frame whose draws, dispatches and present took the GPU thread longer
     // than that, saying on what (with MUA3_VK_DRAW_PROF also by section of the draws).
     struct Slow {
-        u64 tex_ns = 0, tex_n = 0, tex_bytes = 0, tex_again = 0, tb_ns = 0, build_ns = 0, surfaces = 0;
+        u64 tex_ns = 0, tex_n = 0, tex_bytes = 0, tex_again = 0, tex_gpu = 0, tb_ns = 0, build_ns = 0, surfaces = 0;
     } slow_;
     Prof slow_prev_;
+    double present_part_[11] = {}; // nanoseconds of the last present, by part (7 to 10: inside part 0)
     u32 slow_ms_ = 0;
+    bool texture_gpu_copy_ = true; // (MUA3_VK_NO_TEXTURE_GPU_COPY: off, to compare)
+    bool RunDeswizzle(GpuBuf& src, u32 off, u32 row_bytes, u32 rows, u32 bhl);
+    std::unique_ptr<Shader> deswizzle_cs_;
+    Buffer deswizzle_buf_;
+    bool deswizzle_failed_ = false;
     struct OptScope { // (a ProfScope that reads the clock only when asked)
         u64* acc;
         std::chrono::steady_clock::time_point t0;

@@ -27,28 +27,6 @@ extern "C" __declspec(dllimport) int __stdcall SetThreadPriority(void* thread, i
 #include "gpu/shader/harvest.h"
 #include "gpu/shader/maxwell_isa.h"
 
-// Vulkan 1.3 entry points: an old loader (and the Android NDK's libvulkan) only exports up to 1.1, so these come from
-// the device.
-static PFN_vkCmdBeginRendering pCmdBeginRendering = nullptr;
-static PFN_vkCmdEndRendering pCmdEndRendering = nullptr;
-static PFN_vkCmdSetCullMode pCmdSetCullMode = nullptr;
-static PFN_vkCmdSetDepthBiasEnable pCmdSetDepthBiasEnable = nullptr;
-static PFN_vkCmdSetDepthCompareOp pCmdSetDepthCompareOp = nullptr;
-static PFN_vkCmdSetDepthTestEnable pCmdSetDepthTestEnable = nullptr;
-static PFN_vkCmdSetDepthWriteEnable pCmdSetDepthWriteEnable = nullptr;
-static PFN_vkCmdSetFrontFace pCmdSetFrontFace = nullptr;
-static PFN_vkCmdSetStencilOp pCmdSetStencilOp = nullptr;
-static PFN_vkCmdSetStencilTestEnable pCmdSetStencilTestEnable = nullptr;
-#define vkCmdBeginRendering pCmdBeginRendering
-#define vkCmdEndRendering pCmdEndRendering
-#define vkCmdSetCullMode pCmdSetCullMode
-#define vkCmdSetDepthBiasEnable pCmdSetDepthBiasEnable
-#define vkCmdSetDepthCompareOp pCmdSetDepthCompareOp
-#define vkCmdSetDepthTestEnable pCmdSetDepthTestEnable
-#define vkCmdSetDepthWriteEnable pCmdSetDepthWriteEnable
-#define vkCmdSetFrontFace pCmdSetFrontFace
-#define vkCmdSetStencilOp pCmdSetStencilOp
-#define vkCmdSetStencilTestEnable pCmdSetStencilTestEnable
 
 namespace gpu {
 
@@ -131,18 +109,6 @@ bool WritesDepthStencil(const DrawState& m) { return (m.depth_test && m.depth_wr
 
 // ================================================================ device helpers
 VulkanRenderer::VulkanRenderer(VkDisplay& display) : display_(display), dev_(display.Device()) {
-    pCmdBeginRendering = reinterpret_cast<PFN_vkCmdBeginRendering>(vkGetDeviceProcAddr(dev_, "vkCmdBeginRendering"));
-    pCmdEndRendering = reinterpret_cast<PFN_vkCmdEndRendering>(vkGetDeviceProcAddr(dev_, "vkCmdEndRendering"));
-    pCmdSetCullMode = reinterpret_cast<PFN_vkCmdSetCullMode>(vkGetDeviceProcAddr(dev_, "vkCmdSetCullMode"));
-    pCmdSetDepthBiasEnable = reinterpret_cast<PFN_vkCmdSetDepthBiasEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetDepthBiasEnable"));
-    pCmdSetDepthCompareOp = reinterpret_cast<PFN_vkCmdSetDepthCompareOp>(vkGetDeviceProcAddr(dev_, "vkCmdSetDepthCompareOp"));
-    pCmdSetDepthTestEnable = reinterpret_cast<PFN_vkCmdSetDepthTestEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetDepthTestEnable"));
-    pCmdSetDepthWriteEnable = reinterpret_cast<PFN_vkCmdSetDepthWriteEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetDepthWriteEnable"));
-    pCmdSetFrontFace = reinterpret_cast<PFN_vkCmdSetFrontFace>(vkGetDeviceProcAddr(dev_, "vkCmdSetFrontFace"));
-    pCmdSetStencilOp = reinterpret_cast<PFN_vkCmdSetStencilOp>(vkGetDeviceProcAddr(dev_, "vkCmdSetStencilOp"));
-    pCmdSetStencilTestEnable = reinterpret_cast<PFN_vkCmdSetStencilTestEnable>(vkGetDeviceProcAddr(dev_, "vkCmdSetStencilTestEnable"));
-    if (!pCmdBeginRendering || !pCmdSetCullMode)
-        PANIC("Vulkan: the driver lacks the 1.3 functions the renderer uses");
     vkGetPhysicalDeviceMemoryProperties(display_.Gpu(), &mem_props_);
     limits_ = display_.Properties().limits;
     // Per-frame memory for constants, vertex data and uploads (host-visible, twice: two frames). Smaller where the GPU
@@ -208,6 +174,7 @@ static constexpr u64 kHeavyBuild = 128 << 10; // bytes of SPIR-V from which a co
 void VulkanRenderer::StartBuilders() {
     build_sync_ = std::getenv("MUA3_VK_SYNC_BUILD") != nullptr;
     draw_prof_ = std::getenv("MUA3_VK_DRAW_PROF") != nullptr;
+    texture_gpu_copy_ = std::getenv("MUA3_VK_NO_TEXTURE_GPU_COPY") == nullptr;
     if (const char* e = std::getenv("MUA3_VK_SLOW_LOG"))
         slow_ms_ = u32(std::max(1, std::atoi(e)));
     strip_alpha_test_ = std::getenv("MUA3_VK_KEEP_ALPHA_TEST") == nullptr; // (debug: the old shaders, to compare)
@@ -233,6 +200,21 @@ void VulkanRenderer::StartBuilders() {
     // The compute kernels' memory helpers cover 8 windows; cut down to the windows a dispatch binds they are a
     // fraction of the size. On by default where the driver's compiler is slow on the full ones (phones, AMD);
     // MUA3_GMEM_NARROW=0/1 says otherwise.
+    // Off by default on Adreno: measured on the 830 (chapter 4 fight, runs in turn at the same CPU clocks) the GPU
+    // thread took 15.4 ms with them against 11.3 without; the bind with offsets costs more there than the sets it
+    // saves. MUA3_VK_DYNAMIC_OFFSETS=1 turns them on anyway.
+    bool dyn = !display_.IsAdreno();
+    if (const char* e = std::getenv("MUA3_VK_DYNAMIC_OFFSETS"))
+        dyn = std::atoi(e) != 0;
+    if (std::getenv("MUA3_VK_NO_DYNAMIC_OFFSETS"))
+        dyn = false;
+    if (dyn) {
+        const u32 most = limits_.maxDescriptorSetUniformBuffersDynamic;
+        dyn_budget_gfx_ = std::min<u32>(most / 2, 16);
+        dyn_budget_cs_ = std::min<u32>(most, 16);
+    }
+    LOG_INFO("Vulkan", "constant buffers with dynamic offsets: {} per graphics stage, {} per kernel (the device allows {} a pipeline)", dyn_budget_gfx_,
+             dyn_budget_cs_, limits_.maxDescriptorSetUniformBuffersDynamic);
     narrow_gmem_ = display_.IsAdreno() || display_.IsMali() || display_.IsAmd();
     if (const char* e = std::getenv("MUA3_GMEM_NARROW"))
         narrow_gmem_ = std::atoi(e) != 0;
@@ -308,8 +290,105 @@ bool VulkanRenderer::AwaitBuild(const std::atomic<int>& state) {
     return state.load(std::memory_order_acquire) == kReady;
 }
 
+// ---- modules kept on disk
+// Turning a big kernel's text into SPIR-V takes the renderer's thread a tenth of a second to a second, in the middle
+// of play, at every start. What took 20 ms and more is kept in shader_cache/spirv, named by the generator's build and
+// the text's hash, and read back at the next start. MUA3_VK_NO_SPIRV_CACHE=1: off.
+namespace {
+struct SpirvFileHead {
+    u32 magic, version;
+    u64 key, text_size, sum;
+    u32 words, bindings;
+};
+constexpr u32 kSpirvFileMagic = 0x5650534Du; // "MSPV"
+} // namespace
+
+void VulkanRenderer::OpenSpirvStore() {
+    spirv_store_ = std::getenv("MUA3_VK_NO_SPIRV_CACHE") == nullptr;
+    if (!spirv_store_)
+        return;
+    spirv_dir_ = fs::path("shader_cache") / "spirv";
+    const std::string mine = fmt::format("{:016x}_", dxbc::SpirvGeneratorStamp());
+    std::error_code ec;
+    u32 old = 0;
+    std::vector<fs::path> stale;
+    for (fs::directory_iterator it(spirv_dir_, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.size() != 17 + 16 + 4 || it->path().extension() != ".spv")
+            continue;
+        if (name.compare(0, 17, mine) == 0)
+            spirv_stored_.insert(std::strtoull(name.substr(17, 16).c_str(), nullptr, 16));
+        else
+            stale.push_back(it->path()); // (another build of the generator wrote it)
+    }
+    for (const fs::path& p : stale)
+        old += fs::remove(p, ec) ? 1 : 0;
+    LOG_INFO("Vulkan", "modules kept from earlier runs: {}{}", spirv_stored_.size(), old ? fmt::format(" ({} of an older build removed)", old) : "");
+}
+
+bool VulkanRenderer::LoadSpirv(u64 key, u64 text_size, std::vector<u32>& words, std::vector<dxbc::SpirvBinding>& bindings) {
+    const fs::path file = spirv_dir_ / fmt::format("{:016x}_{:016x}.spv", dxbc::SpirvGeneratorStamp(), key);
+    const std::vector<u8> data = common::ReadFile(file);
+    SpirvFileHead h{};
+    if (data.size() < sizeof(h))
+        return false;
+    std::memcpy(&h, data.data(), sizeof(h));
+    if (h.magic != kSpirvFileMagic || h.version != 1 || h.key != key || h.text_size != text_size || h.words < 5 || h.bindings > 4096 ||
+        data.size() != sizeof(h) + u64(h.bindings) * 12 + u64(h.words) * 4)
+        return false;
+    const u8* at = data.data() + sizeof(h);
+    if (ContentHash(at, data.size() - sizeof(h)) != h.sum)
+        return false;
+    bindings.clear();
+    for (u32 i = 0; i < h.bindings; i++, at += 12) {
+        u32 v[3];
+        std::memcpy(v, at, 12);
+        if (v[0] > u32(dxbc::SpirvBinding::WriteBuffer))
+            return false;
+        dxbc::SpirvBinding b;
+        b.kind = dxbc::SpirvBinding::Kind(v[0]);
+        b.binding = v[1];
+        b.reg = v[2];
+        bindings.push_back(b);
+    }
+    words.resize(h.words);
+    std::memcpy(words.data(), at, u64(h.words) * 4);
+    return true;
+}
+
+void VulkanRenderer::SaveSpirv(u64 key, u64 text_size, const std::vector<u32>& words, const std::vector<dxbc::SpirvBinding>& bindings) {
+    std::vector<u8> data(sizeof(SpirvFileHead) + bindings.size() * 12 + words.size() * 4);
+    u8* at = data.data() + sizeof(SpirvFileHead);
+    for (const dxbc::SpirvBinding& b : bindings) {
+        const u32 v[3] = {u32(b.kind), b.binding, b.reg};
+        std::memcpy(at, v, 12);
+        at += 12;
+    }
+    std::memcpy(at, words.data(), words.size() * 4);
+    SpirvFileHead h{};
+    h.magic = kSpirvFileMagic, h.version = 1;
+    h.key = key, h.text_size = text_size;
+    h.words = u32(words.size()), h.bindings = u32(bindings.size());
+    h.sum = ContentHash(data.data() + sizeof(h), data.size() - sizeof(h));
+    std::memcpy(data.data(), &h, sizeof(h));
+    std::error_code ec;
+    fs::create_directories(spirv_dir_, ec);
+    // (written under another name first: a file with the real name is always whole)
+    const fs::path file = spirv_dir_ / fmt::format("{:016x}_{:016x}.spv", dxbc::SpirvGeneratorStamp(), key);
+    fs::path part = file;
+    part += ".part";
+    if (!common::WriteFile(part, data))
+        return;
+    fs::rename(part, file, ec);
+    if (ec)
+        fs::remove(part, ec);
+    else
+        spirv_stored_.insert(key);
+}
+
 // ---- the driver's pipeline cache on disk
 void VulkanRenderer::LoadPipelineCache() {
+    OpenSpirvStore();
     const VkPhysicalDeviceProperties& p = display_.Properties();
     pipeline_cache_path_ = fs::path("shader_cache") / fmt::format("vulkan_{:04x}_{:04x}.bin", p.vendorID, p.deviceID);
     std::vector<u8> data;
@@ -336,7 +415,11 @@ void VulkanRenderer::LoadPipelineCache() {
         vkCreatePipelineCache(dev_, &ci, nullptr, &pipeline_cache_);
     }
     LOG_INFO("Vulkan", "pipeline cache: {} ({} KB)", data.empty() ? "new" : "from an earlier run", data.size() >> 10);
-    refused_path_ = fs::path("shader_cache") / fmt::format("vulkan_refused_{:04x}_{:04x}_{:08x}.txt", p.vendorID, p.deviceID, p.driverVersion);
+    // (per driver: a phone's replacement driver reports the same card; the maker's own driver, id 8, keeps the name
+    // its list had before drivers were told apart)
+    const u32 drv = display_.DriverId();
+    refused_path_ = fs::path("shader_cache") / fmt::format("vulkan_refused_{:04x}_{:04x}_{:08x}{}.txt", p.vendorID, p.deviceID, p.driverVersion,
+                                                           drv == 0 || drv == 8 ? "" : fmt::format("_d{}", drv));
     if (!std::getenv("MUA3_VK_NO_PIPELINE_CACHE")) {
         std::error_code ec;
         if (fs::exists(refused_path_, ec)) {
@@ -694,6 +777,7 @@ void VulkanRenderer::BeginFrame() {
     cb_cache_.clear();
     last_drv_valid_ = false;
     cb_by_address_.clear();
+    sampler_by_entry_.clear(); // (samplers can go between frames)
     set_cache_.clear();
     if (f.queries)
         ReadGpuTimes(f);
@@ -912,7 +996,8 @@ VkDescriptorSet VulkanRenderer::AllocSet(VkDescriptorSetLayout layout) {
     Frame& f = Cur();
     for (;;) {
         if (f.pool_index >= f.pools.size()) {
-            const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16384}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16384},
+            const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16384}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 16384},
+                                                  {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16384},
                                                   {VK_DESCRIPTOR_TYPE_SAMPLER, 16384},        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192},
                                                   {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 4096}};
             VkDescriptorPoolCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -1305,7 +1390,12 @@ bool VulkanRenderer::Compile(Shader& s, std::string hlsl) {
     std::vector<u32> words;
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = dxbc::CompileHlslToSpirv(hlsl, ds, words, err, &s.bindings, nullptr, display_.Features().shaderFloat64);
+    const bool float64 = display_.Features().shaderFloat64;
+    const u64 store_key = spirv_store_ ? (ContentHash(hlsl.data(), hlsl.size()) ^ (u64(ds) + 1) * 0x9E3779B97F4A7C15ull) + (float64 ? 1 : 0) : 0;
+    const bool stored = spirv_store_ && spirv_stored_.count(store_key) && LoadSpirv(store_key, hlsl.size(), words, s.bindings);
+    const bool ok = stored || dxbc::CompileHlslToSpirv(hlsl, ds, words, err, &s.bindings, nullptr, float64);
+    if (ok && !stored && spirv_store_ && std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(20))
+        SaveSpirv(store_key, hlsl.size(), words, s.bindings);
     if (std::getenv("MUA3_VK_DUMP")) { // test aid: every shader's HLSL and SPIR-V into vk_dump/ (for spirv-val on a PC)
         std::error_code ec;
         fs::create_directories("vk_dump", ec);
@@ -1343,14 +1433,29 @@ bool VulkanRenderer::Compile(Shader& s, std::string hlsl) {
     }
     const VkShaderStageFlags flags = s.stage == shader::Stage::Vertex ? VK_SHADER_STAGE_VERTEX_BIT
                                      : s.stage == shader::Stage::Compute ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
+    // Which constant buffers get a dynamic offset: the driver's block (it changes with nearly every draw), then the
+    // others in binding order, as far as the budget goes.
+    s.dyn_offset.assign(s.bindings.size(), 0);
+    if (!s.plain_sets) {
+        u32 left = s.stage == shader::Stage::Compute ? dyn_budget_cs_ : dyn_budget_gfx_;
+        for (int pass = 0; pass < 2; pass++)
+            for (size_t k = 0; k < s.bindings.size() && left; k++)
+                if (s.bindings[k].kind == dxbc::SpirvBinding::UniformBuffer && !s.dyn_offset[k] && (pass == 1 || s.bindings[k].reg == kDriverCb)) {
+                    s.dyn_offset[k] = 1;
+                    left--;
+                }
+    }
     std::vector<VkDescriptorSetLayoutBinding> lb;
-    for (auto& b : s.bindings) {
+    for (size_t k = 0; k < s.bindings.size(); k++) {
+        const auto& b = s.bindings[k];
         VkDescriptorSetLayoutBinding l{};
         l.binding = b.binding;
         l.descriptorCount = 1;
         l.stageFlags = flags;
         switch (b.kind) {
-        case dxbc::SpirvBinding::UniformBuffer: l.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; break;
+        case dxbc::SpirvBinding::UniformBuffer:
+            l.descriptorType = s.dyn_offset[k] ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            break;
         case dxbc::SpirvBinding::Texture: l.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; break;
         case dxbc::SpirvBinding::TexelBuffer: l.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER; break;
         case dxbc::SpirvBinding::Sampler: l.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER; break;
@@ -1372,7 +1477,7 @@ bool VulkanRenderer::Compile(Shader& s, std::string hlsl) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (shaders_.size() <= 20 || shaders_.size() % 100 == 0 || ms > 200 || (s.stage == shader::Stage::Compute && words.size() * 4 >= kHeavyBuild))
         LOG_INFO("Vulkan", "shader {:016x} ({}): {} KB of HLSL -> {} KB of SPIR-V in {:.1f} ms{} ({} shaders so far)", s.hash, stage_name,
-                 hlsl.size() >> 10, (words.size() * 4) >> 10, ms, "", shaders_.size());
+                 hlsl.size() >> 10, (words.size() * 4) >> 10, ms, stored ? " (kept from an earlier run)" : "", shaders_.size());
     return true;
 }
 
@@ -1837,9 +1942,23 @@ void VulkanRenderer::PrepareStage(Shader& s, const StageInput& in, u32* drv, Sta
         VkDescriptorImageInfo& ii = res.images[k];
         ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         if (b.kind == dxbc::SpirvBinding::Sampler) {
-            u32 tsc[8]{};
-            const bool got = have && G().ReadGpu(in.tsc_base + u64((st.handle[use->slot] >> 20) & 0xFFF) * 32, tsc, 32);
-            ii.sampler = got ? GetSampler(tsc, use->shadow) : dummy_sampler_;
+            ii.sampler = dummy_sampler_;
+            if (have) {
+                if (const u64 epoch = G().MemEpoch(); sampler_epoch_ != epoch) {
+                    sampler_by_entry_.clear();
+                    sampler_epoch_ = epoch;
+                }
+                const u64 entry = in.tsc_base + u64((st.handle[use->slot] >> 20) & 0xFFF) * 32;
+                const u64 skey = entry * 2 + (use->shadow ? 1 : 0);
+                if (auto it = sampler_by_entry_.find(skey); it != sampler_by_entry_.end()) {
+                    ii.sampler = it->second;
+                } else {
+                    u32 tsc[8]{};
+                    if (G().ReadGpu(entry, tsc, 32))
+                        ii.sampler = GetSampler(tsc, use->shadow);
+                    sampler_by_entry_[skey] = ii.sampler;
+                }
+            }
             continue;
         }
         u32 swizzle = 0xB1A;
@@ -1916,6 +2035,7 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
     static thread_local std::vector<VkWriteDescriptorSet> writes;
     buffers.assign(s.bindings.size(), VkDescriptorBufferInfo{});
     writes.clear();
+    res.dyn_count = 0;
     std::chrono::steady_clock::time_point bt0;
     if (draw_prof_)
         bt0 = std::chrono::steady_clock::now();
@@ -2039,7 +2159,15 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
                 if (const Uploaded& u = upload_cb(b.reg); u.size)
                     bi = {f.uniform.buffer, u.offset, u.size};
             }
-            writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, b.binding, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bi, nullptr});
+            if (s.dyn_offset[k] && res.dyn_count < 32) {
+                // (the set says which buffer and how many bytes; where they start goes with the bind call)
+                res.dyn_offsets[res.dyn_count++] = u32(bi.offset);
+                bi.offset = 0;
+                writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, b.binding, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &bi,
+                                  nullptr});
+            } else {
+                writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, b.binding, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bi, nullptr});
+            }
             break;
         case dxbc::SpirvBinding::ReadBuffer:
             if (b.reg >= 32 && b.reg < 50)
@@ -2182,13 +2310,17 @@ VulkanRenderer::Pipeline* VulkanRenderer::GetPipeline(Shader* vs, Shader* ps, co
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
         cb.attachmentCount = color_count;
         cb.pAttachments = att;
+        // (the last one only where the driver can switch the depth bias per draw; elsewhere the bias is always on
+        // and a draw without one sets it to zero, which gives the same depths)
         const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
                                       VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
                                       VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
                                       VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
                                       VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE};
+        if (!display_.DepthBiasSwitch())
+            rs.depthBiasEnable = VK_TRUE;
         VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-        dy.dynamicStateCount = u32(std::size(dyn));
+        dy.dynamicStateCount = u32(std::size(dyn)) - (display_.DepthBiasSwitch() ? 0 : 1);
         dy.pDynamicStates = dyn;
         VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
         ri.colorAttachmentCount = color_count;
@@ -2783,9 +2915,12 @@ void VulkanRenderer::Draw() {
         vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stencil_masks[2]);
     }
     const u32 bias_on = m.polygon_offset ? 1u : 0u;
-    if (differs(d.bias_on, bias_on))
+    const bool bias_switch = display_.DepthBiasSwitch();
+    if (differs(d.bias_on, bias_on) && bias_switch)
         vkCmdSetDepthBiasEnable(cmd, m.polygon_offset);
-    const float bias[3] = {float(std::lround(m.depth_bias)), display_.Features().depthBiasClamp ? m.depth_bias_clamp : 0.0f, m.slope_scale_depth_bias};
+    const bool biased = bias_switch || m.polygon_offset;
+    const float bias[3] = {biased ? float(std::lround(m.depth_bias)) : 0.0f, biased && display_.Features().depthBiasClamp ? m.depth_bias_clamp : 0.0f,
+                           biased ? m.slope_scale_depth_bias : 0.0f};
     if (differs(d.bias, bias))
         vkCmdSetDepthBias(cmd, bias[0], bias[1], bias[2]);
     bool ccw = m.front_ccw;
@@ -2818,9 +2953,17 @@ void VulkanRenderer::Draw() {
     }
     // (a set is bound again when the pipeline's layout changed: sets of another layout do not carry over)
     const bool layout_changed = differs(d.layout, pipe->layout);
-    for (u32 i = 0; i < 2; i++)
-        if (sets[i] && (differs(d.sets[i], sets[i]) || layout_changed))
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->layout, i, 1, &sets[i], 0, nullptr);
+    for (u32 i = 0; i < 2; i++) {
+        if (!sets[i])
+            continue;
+        const StageResources& r = i ? ps_res : vs_res;
+        u32 offsets[33]{};
+        std::memcpy(offsets, r.dyn_offsets, r.dyn_count * sizeof(u32));
+        offsets[32] = r.dyn_count;
+        const bool set_changed = differs(d.sets[i], sets[i]), offsets_changed = differs(d.set_offsets[i], offsets);
+        if (set_changed || offsets_changed || layout_changed)
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->layout, i, 1, &sets[i], r.dyn_count, r.dyn_offsets);
+    }
     for (u32 b = 0; b < 16; b++)
         if (vused[b]) {
             const bool nb = differs(d.vbuf[b], vbuf[b]), no = differs(d.voff[b], voff[b]);
@@ -2996,17 +3139,39 @@ void VulkanRenderer::Present(const PresentInfo& p) {
                     parts += fmt::format("{}{} {:.1f}", i ? ", " : "; draws by section: ", names[i], d(prof_.part[i], slow_prev_.part[i]));
             }
             LOG_INFO("Vulkan", "slow frame {}: draws {:.1f} ms, dispatches {:.1f} ms, the present before {:.1f} ms (waiting for the GPU {:.1f}, copy-backs {:.1f}, "
-                               "{:.1f} MB copied back, waiting for pipelines {:.1f}); textures decoded: {} ({} again after a write), {:.1f} MB, {:.1f} ms; "
-                               "texel buffers {:.1f} ms; targets made: {}; {} textures, {} targets kept{}",
+                               "{:.1f} MB copied back, waiting for pipelines {:.1f}); textures decoded: {} ({} again after a write, {} by a copy on the GPU), {:.1f} MB, {:.1f} ms; "
+                               "texel buffers {:.1f} ms; targets made: {}; {} textures, {} targets kept; the present before in parts: frame end and "
+                               "copy-backs {:.1f} (memory tick {:.1f}, frame begun and pass ended {:.1f}, copy-backs queued {:.1f}, results applied {:.1f}), evictions {:.1f}, surface {:.1f}, next image {:.1f}, blit and submit {:.1f}, shown {:.1f}, after {:.1f}{}",
                      frame_counter_, draws, disp, pres, d(prof_.wait, slow_prev_.wait), d(prof_.apply, slow_prev_.apply),
-                     double(prof_.readback_bytes - slow_prev_.readback_bytes) / 1048576.0, double(slow_.build_ns) / 1e6, slow_.tex_n, slow_.tex_again,
+                     double(prof_.readback_bytes - slow_prev_.readback_bytes) / 1048576.0, double(slow_.build_ns) / 1e6, slow_.tex_n, slow_.tex_again, slow_.tex_gpu,
                      double(slow_.tex_bytes) / 1048576.0, double(slow_.tex_ns) / 1e6, double(slow_.tb_ns) / 1e6, slow_.surfaces, textures_.size(),
-                     surfaces_.size(), parts);
+                     surfaces_.size(), present_part_[0] / 1e6, present_part_[7] / 1e6, present_part_[8] / 1e6, present_part_[9] / 1e6, present_part_[10] / 1e6,
+                     present_part_[1] / 1e6, present_part_[2] / 1e6, present_part_[3] / 1e6, present_part_[4] / 1e6,
+                     present_part_[5] / 1e6, present_part_[6] / 1e6, parts);
         }
         slow_prev_ = prof_;
         slow_ = {};
     }
     const ProfScope prof(prof_.present);
+    // (for the slow-frame line: where this present's time goes)
+    std::chrono::steady_clock::time_point pt0;
+    if (slow_ms_)
+        pt0 = std::chrono::steady_clock::now();
+    auto ppart = [&](u32 i) {
+        if (!slow_ms_)
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        present_part_[i] = double(std::chrono::duration_cast<std::chrono::nanoseconds>(now - pt0).count());
+        pt0 = now;
+    };
+    std::chrono::steady_clock::time_point st0 = pt0;
+    auto psub = [&](u32 i) { // (inside part 0; does not move the parts' own clock)
+        if (!slow_ms_)
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        present_part_[i] = double(std::chrono::duration_cast<std::chrono::nanoseconds>(now - st0).count());
+        st0 = now;
+    };
     EvictCullLists();
     frame_counter_++;
     if (trace_passes_ > 0) {
@@ -3017,9 +3182,11 @@ void VulkanRenderer::Present(const PresentInfo& p) {
     gpu_piece_count_.clear();
     build_wait_ns_ = 30'000'000; // per frame: how long draws and dispatches may wait for pipelines being built
     G().Mem().FrameTick();
+    psub(7);
     common::g_last_present_ns.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
     BeginFrame();
     EndPass("frame end");
+    psub(8);
     Frame& f = Cur();
     // Copy this frame's compute results back (applied to guest memory once the copies have run, a frame or so later;
     // host-side reads of that memory force it earlier: SyncGuest).
@@ -3054,7 +3221,9 @@ void VulkanRenderer::Present(const PresentInfo& p) {
         }
         gpu_dirty_any_ = left;
     }
+    psub(9);
     PollReadbacks(false);
+    psub(10);
     for (auto it = gbufs_.begin(); it != gbufs_.end();) {
         GpuBuf& b = **it;
         if (!b.in_flight && frame_counter_ - b.last_use > 600) {
@@ -3063,9 +3232,12 @@ void VulkanRenderer::Present(const PresentInfo& p) {
         } else
             ++it;
     }
+    ppart(0);
     EvictIdle();
     EvictGeometry();
+    ppart(1);
     display_.ServiceSurface();
+    ppart(2);
 
     Surface* shown = nullptr;
     for (auto& [va, s] : surfaces_)
@@ -3081,6 +3253,7 @@ void VulkanRenderer::Present(const PresentInfo& p) {
     u32 index = 0;
     VkImage target = VK_NULL_HANDLE;
     const bool have = display_.Acquire(f.acquired, index, target);
+    ppart(3);
     VkCommandBuffer cmd = f.draw;
     if (have) {
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -3174,8 +3347,10 @@ void VulkanRenderer::Present(const PresentInfo& p) {
             LOG_ERROR("Vulkan", "vkQueueSubmit failed ({})", int(r));
     }
     f.batch = batch_++;
+    ppart(4);
     if (have)
         display_.Present(index, rendered_[index]);
+    ppart(5);
     if (!dumps_.empty()) {
         vkWaitForFences(dev_, 1, &f.fence, VK_TRUE, UINT64_MAX);
         completed_batch_ = std::max(completed_batch_, f.batch);
@@ -3187,6 +3362,7 @@ void VulkanRenderer::Present(const PresentInfo& p) {
     // the battery. (A PC window is always "in the foreground" for this.)
     while (!display_.Foreground())
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ppart(6);
     if (frame_counter_ % 600 == 300)
         SavePipelineCache();
     if (frame_counter_ % 600 == 0) {

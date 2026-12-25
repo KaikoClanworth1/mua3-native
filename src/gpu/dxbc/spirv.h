@@ -28,4 +28,8 @@ struct SpirvBinding {
 bool CompileHlslToSpirv(const std::string& source, Stage stage, std::vector<u32>& out, std::string& err,
                         std::vector<SpirvBinding>* bindings = nullptr, u32* doubles = nullptr, bool float64 = true);
 
+// Changes whenever the generator is built again: what a stored module is keyed with, so one made by an older
+// generator is never used.
+u64 SpirvGeneratorStamp();
+
 } // namespace gpu::dxbc
