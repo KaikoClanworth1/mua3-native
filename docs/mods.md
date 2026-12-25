@@ -90,8 +90,9 @@ come, and turn on and off with `order.txt` like any mod.
   or changed `.ips` gets a new module at the next start. The `.exefs` folder can be deleted at any time; modules are
   built again when needed.
 - **What it needs**: the setup's `sdk` folder (the setup notes where it is in `setup.ini`) and the C++ tools it
-  installed. Without either, `mods.log` says what is missing and the mod's code patch is left out; its other files
-  still load.
+  installed. The setup keeps the part of `sdk` this needs in the install folder (`mod_sdk`), so the downloaded package can be
+  deleted. If the code can't be built, the whole mod is left out for that launch (its other files alone would break the
+  game: a close camera that no longer turns, issue 59), and `mods.log` and the MODS page say so.
 - **The patch must be for this version** (the file name is the game's build id). A patch for another version is
   skipped with a line in the log. Patches over the port's own code changes (the frame-rate patch) are refused.
 - **`mods.log`** lists, per patch, the records written (code or data), the game functions they change, the module

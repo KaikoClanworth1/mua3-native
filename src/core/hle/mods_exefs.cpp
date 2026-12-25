@@ -99,6 +99,7 @@ Sdk FindSdk() {
             }
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    cands.push_back(fs::path(exe).parent_path() / "mod_sdk"); // kept there by the setup
     cands.push_back(fs::path(exe).parent_path() / "sdk");
     cands.push_back(fs::current_path() / "sdk");
     for (auto& c : cands)
@@ -455,6 +456,7 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
     }
     static std::vector<LoadedModule> loaded; // (kept for the whole run)
     bool code_ok = !any_code;
+    std::string why;
     if (any_code) {
         const Sdk sdk = FindSdk(); // a new recomp.exe makes a new module
         std::error_code ec;
@@ -463,7 +465,6 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
             key = Fnv(key, &sz, sizeof(sz));
         }
         const fs::path dir = ModsDir() / ".exefs" / fmt::format("{:016x}", key);
-        std::string why;
         if (!fs::exists(dir / "module.dll", ec)) {
             const fs::path patch = ModsDir() / ".exefs" / "patches.ips";
             fs::create_directories(patch.parent_path(), ec);
@@ -486,10 +487,16 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
     }
     // write the records; a set whose code could not be built leaves out the mods that change code
     std::map<std::string, int> patched;
+    std::vector<std::pair<std::string, std::string>> left_out;
+    for (const Item& it : items)
+        if (it.code && !code_ok && std::none_of(left_out.begin(), left_out.end(), [&](auto& l) { return l.first == it.mod; })) {
+            left_out.emplace_back(it.mod, why);
+            LOG_ERROR("Mods", "{}: not loaded, its code patch could not be built: {}", it.mod, why);
+        }
     for (Item& it : items) {
-        if (it.code && !code_ok) {
-            log.push_back(fmt::format("{}: exefs\\{} not applied (its code patches could not be built)", it.mod,
-                                      U8(it.file.filename())));
+        if (std::any_of(left_out.begin(), left_out.end(), [&](auto& l) { return l.first == it.mod; })) {
+            log.push_back(fmt::format("{}: exefs\\{} not applied (its code patches could not be built): the mod is left out",
+                                      it.mod, U8(it.file.filename())));
             continue;
         }
         size_t n = 0;
@@ -525,7 +532,7 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
     for (Mod& m : mods)
         if (auto p = patched.find(m.name); p != patched.end())
             m.patched = p->second;
-    SetExefsResult(std::move(mods), std::move(log));
+    SetExefsResult(std::move(mods), std::move(log), std::move(left_out));
 }
 
 } // namespace hle::mods

@@ -188,6 +188,7 @@ std::mutex g_mutex;
 std::vector<Mod> g_loaded;
 std::vector<Mod> g_exefs_loaded;    // mods whose IPS patches this launch applied
 std::vector<std::string> g_exefs_lines; // the exefs layer's part of mods.log
+std::vector<std::pair<std::string, std::string>> g_left_out; // mods whose code could not be built -> why
 bool g_launch_enabled = false, g_launch_set = false;
 
 } // namespace
@@ -288,6 +289,13 @@ std::vector<Mod> Scan(bool update_order, const fs::path& dir) {
     out.insert(out.end(), added.begin(), added.end());
     if (update_order && changed)
         SaveOrder(out, dir);
+    {
+        std::lock_guard lk(g_mutex);
+        for (const auto& [name, why] : g_left_out)
+            for (Mod& m : out)
+                if (IEq(m.name, name))
+                    m.left_out = why, m.romfs.clear();
+    }
     return out;
 }
 
@@ -335,8 +343,10 @@ std::vector<Mod> Loaded() {
     return out;
 }
 
-void SetExefsResult(std::vector<Mod> mods, std::vector<std::string> lines) {
+void SetExefsResult(std::vector<Mod> mods, std::vector<std::string> lines,
+                    std::vector<std::pair<std::string, std::string>> left_out) {
     std::lock_guard lk(g_mutex);
+    g_left_out = std::move(left_out);
     g_exefs_loaded.clear();
     for (Mod& m : mods)
         if (m.patched > 0)
@@ -418,6 +428,8 @@ void WriteLog(const std::vector<Mod>& mods, const std::vector<std::string>& line
         if (!m.HasFiles())
             f << ": no game files found (expected romfs\\, exefs\\, 010060700AC50000\\romfs\\ or game folders like "
                  "DATA\\)";
+        else if (m.enabled && !m.left_out.empty())
+            f << ": NOT LOADED, its code patch could not be built: " << m.left_out;
         else if (m.enabled && !m.romfs.empty())
             f << ": " << m.overrides << " replaced, " << m.addons << " added (" << m.layout << ")";
         else if (m.enabled)

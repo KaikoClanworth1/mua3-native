@@ -687,7 +687,9 @@ void BuildModsRows() {
                 info = u"No game files found in this mod.";
             else {
                 auto it = std::find_if(loaded.begin(), loaded.end(), [&](const mods::Mod& l) { return l.name == m.name; });
-                if (it == loaded.end() || !it->loaded) {
+                if (!m.left_out.empty()) {
+                    info = u"Not loaded: its code patch could not be built. See mods.log in the mods folder.";
+                } else if (it == loaded.end() || !it->loaded) {
                     info = u"Not loaded this launch.";
                 } else {
                     std::string s;

@@ -1221,6 +1221,27 @@ void BuildThread(Wizard& w, std::vector<fs::path> files, fs::path keys) {
         Log(w, runtime.empty() ? std::string("No runtime files in this package.")
                                : fmt::format("Runtime files placed beside the game: {}", runtime.size()));
     }
+    // what the game needs to build code mods (exefs patches, core/hle/mods_exefs.cpp): the recompiler, its lists and two
+    // headers, about 5 MB. Kept in the install, so deleting the downloaded package does not break these mods (#59).
+    fs::path mods_sdk = fs::absolute(w.sdk_dir, ec).lexically_normal();
+    { // (not named sdk: setup takes that for a whole package)
+        const fs::path kept = w.install_dir / "mod_sdk";
+        std::error_code cec;
+        for (const char* part : {"tools", "recomp", "include"}) {
+            fs::remove_all(kept / part, cec);
+            cec.clear();
+            fs::create_directories(kept / part, cec);
+            if (!cec)
+                fs::copy(w.sdk_dir / part, kept / part, fs::copy_options::recursive | fs::copy_options::overwrite_existing, cec);
+            if (cec)
+                break;
+        }
+        runtime.push_back("mod_sdk"); // (uninstall removes it)
+        if (cec)
+            Log(w, "Could not keep the code mods' tools in the install folder (" + cec.message() + "): mods use the package's");
+        else
+            mods_sdk = fs::absolute(kept, ec).lexically_normal();
+    }
 
     // 2.-5. translate, compile, link, shaders (game_builder), from the install folder (shader_cache\ lands there)
     builder::Paths p;
@@ -1324,7 +1345,7 @@ void BuildThread(Wizard& w, std::vector<fs::path> files, fs::path keys) {
     in.start_menu = w.want_start_menu;
     in.version = common::Version(); // (the launcher and the next setup compare with it: issue #8)
     in.runtime = runtime;
-    in.sdk_dir = fs::absolute(w.sdk_dir, ec).lexically_normal(); // (exefs mods: the game builds patch modules with it)
+    in.sdk_dir = mods_sdk; // (exefs mods: the game builds patch modules with it)
     const fs::path self = setup::SetupDir() / "MUA3Setup.exe";
     {
         // The install always gets "MUA3 Launcher.exe", also when setup runs from the install folder itself
