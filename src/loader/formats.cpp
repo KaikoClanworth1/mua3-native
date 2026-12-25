@@ -1,6 +1,9 @@
 #include "loader/formats.h"
 
 #include <algorithm>
+#include <string>
+
+#include <fmt/format.h>
 
 namespace loader {
 
@@ -55,25 +58,48 @@ std::optional<std::vector<PfsEntry>> ParseHfs0(const Storage& s) {
     return out;
 }
 
-std::optional<std::vector<PfsEntry>> ParseXciSecure(const StoragePtr& xci, StoragePtr* secure_out) {
-    if (xci->Size() < 0x200 || xci->ReadObj<u32>(0x100) != 0x44414548) // "HEAD"
+std::optional<std::vector<PfsEntry>> ParseXciSecure(const StoragePtr& xci, StoragePtr* secure_out, std::string* why) {
+    const auto refuse = [&](std::string text) {
+        if (why)
+            *why = std::move(text);
         return std::nullopt;
+    };
+    if (xci->Size() < 0x200)
+        return refuse(fmt::format("the file is only {} bytes long", xci->Size()));
+    if (xci->ReadObj<u32>(0x100) != 0x44414548) { // "HEAD"
+        // (a dump with the card's 0x1000-byte key area in front has it at 0x1100)
+        if (xci->Size() >= 0x1200 && xci->ReadObj<u32>(0x1100) == 0x44414548)
+            return refuse("it is a \"full\" card dump with the key area in front; dump it again as a normal .xci");
+        return refuse("it has no card header (not an .xci, or damaged)");
+    }
     const u64 root_off = xci->ReadObj<u64>(0x130);
     const u64 root_size = xci->ReadObj<u64>(0x138);
+    if (root_off >= xci->Size())
+        return refuse(fmt::format("its file table should be at {:#x}, past the end of the file ({} bytes): the file is "
+                                  "cut short",
+                                  root_off, xci->Size()));
     auto root = std::make_shared<SubStorage>(xci, root_off, root_size);
     auto parts = ParseHfs0(*root);
     if (!parts)
-        return std::nullopt;
+        return refuse(fmt::format("its file table at {:#x} is unreadable (damaged, or read through a program that "
+                                  "has the file open)",
+                                  root_off));
     for (auto& p : *parts) {
         if (p.name != "secure")
             continue;
         auto sec = std::make_shared<SubStorage>(root, p.offset, p.size);
+        if (root_off + p.offset >= xci->Size())
+            return refuse(fmt::format("the game's part should start at {:#x}, past the end of the file ({} bytes): "
+                                      "the file is cut short",
+                                      root_off + p.offset, xci->Size()));
         auto files = ParseHfs0(*sec);
-        if (files && secure_out)
+        if (!files)
+            return refuse(fmt::format("the game's part at {:#x} is unreadable (damaged)", root_off + p.offset));
+        if (secure_out)
             *secure_out = sec;
         return files;
     }
-    return std::nullopt;
+    return refuse("it has no game part (\"secure\")");
 }
 
 StoragePtr OpenPfsFile(const StoragePtr& pfs, const std::vector<PfsEntry>& entries, std::string_view name) {

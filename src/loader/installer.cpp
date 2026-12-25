@@ -17,8 +17,8 @@ struct Container {
     std::vector<PfsEntry> entries;
 };
 
-std::optional<Container> OpenContainer(const fs::path& p) {
-    auto file = FileStorage::Open(p);
+std::optional<Container> OpenContainer(const fs::path& p, std::string* why = nullptr) {
+    auto file = FileStorage::Open(p, why);
     if (!file)
         return std::nullopt;
     Container c{p, file, {}};
@@ -26,12 +26,15 @@ std::optional<Container> OpenContainer(const fs::path& p) {
     std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
     if (ext == ".nsp") {
         auto e = ParsePfs0(*file);
-        if (!e)
+        if (!e) {
+            if (why)
+                *why = "it has no .nsp file table (not an .nsp, or damaged)";
             return std::nullopt;
+        }
         c.entries = std::move(*e);
     } else if (ext == ".xci") {
         StoragePtr secure;
-        auto e = ParseXciSecure(file, &secure);
+        auto e = ParseXciSecure(file, &secure, why);
         if (!e)
             return std::nullopt;
         c.storage = secure;
@@ -233,9 +236,10 @@ bool InstallGame(const InstallOptions& opts, InstallProgress& prog, std::string&
     std::error_code ec;
     if (!opts.files.empty()) {
         for (const fs::path& p : opts.files) {
-            auto c = OpenContainer(p);
+            std::string why;
+            auto c = OpenContainer(p, &why);
             if (!c) {
-                error = "Not a readable .nsp/.xci: " + p.string();
+                error = "Not a readable .nsp/.xci: " + p.string() + (why.empty() ? "" : " - " + why);
                 return false;
             }
             containers.push_back(std::move(*c));

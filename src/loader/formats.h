@@ -13,7 +13,9 @@ struct PfsEntry {
 std::optional<std::vector<PfsEntry>> ParsePfs0(const Storage& s);
 std::optional<std::vector<PfsEntry>> ParseHfs0(const Storage& s);
 // Returns the files of the XCI "secure" partition (where the NCAs live).
-std::optional<std::vector<PfsEntry>> ParseXciSecure(const StoragePtr& xci, StoragePtr* secure_out);
+// `why` (optional) gets one plain sentence when the file is refused.
+std::optional<std::vector<PfsEntry>> ParseXciSecure(const StoragePtr& xci, StoragePtr* secure_out,
+                                                     std::string* why = nullptr);
 StoragePtr OpenPfsFile(const StoragePtr& pfs, const std::vector<PfsEntry>& entries, std::string_view name);
 
 // ---- Ticket ----

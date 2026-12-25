@@ -29,7 +29,8 @@ using StoragePtr = std::shared_ptr<const Storage>;
 
 class FileStorage final : public Storage {
 public:
-    static std::shared_ptr<FileStorage> Open(const fs::path& path);
+    // `why` (optional) gets one plain sentence when the file cannot be opened.
+    static std::shared_ptr<FileStorage> Open(const fs::path& path, std::string* why = nullptr);
     ~FileStorage() override;
     u64 Size() const override { return size_; }
     void Read(u64 offset, u8* dst, size_t size) const override;

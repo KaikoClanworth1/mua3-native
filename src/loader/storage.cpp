@@ -1,7 +1,10 @@
 #include "loader/storage.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
+#include <string>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -14,7 +17,7 @@ namespace loader {
 
 #ifndef _WIN32
 // handle_ holds the file descriptor + 1 (0: none).
-std::shared_ptr<FileStorage> FileStorage::Open(const fs::path& path) {
+std::shared_ptr<FileStorage> FileStorage::Open(const fs::path& path, std::string* why) {
     int fd = -1;
 #ifdef __ANDROID__
     // A file the user picked in Android's file chooser reaches the app as an open descriptor, not as a path it may
@@ -28,8 +31,11 @@ std::shared_ptr<FileStorage> FileStorage::Open(const fs::path& path) {
 #endif
     if (fd < 0)
         fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
+    if (fd < 0) {
+        if (why)
+            *why = std::string("the file cannot be opened (") + std::strerror(errno) + ")";
         return nullptr;
+    }
     struct stat st {};
     ::fstat(fd, &st);
     auto s = std::shared_ptr<FileStorage>(new FileStorage());
@@ -60,11 +66,24 @@ void FileStorage::Read(u64 offset, u8* dst, size_t size) const {
     }
 }
 #else
-std::shared_ptr<FileStorage> FileStorage::Open(const fs::path& path) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-    if (h == INVALID_HANDLE_VALUE)
+std::shared_ptr<FileStorage> FileStorage::Open(const fs::path& path, std::string* why) {
+    // (opened even while another program has the file open for writing, a hex editor or a download program for one:
+    // a dump refused for that alone read as "Not a readable .nsp/.xci", GitHub #57)
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (why) {
+            const DWORD e = GetLastError();
+            *why = e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION
+                       ? "another program has the file open (close emulators, hex editors and download programs)"
+                   : e == ERROR_ACCESS_DENIED ? "Windows denies access to the file (error 5: permissions, or "
+                                                "an antivirus program)"
+                   : e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? "the file is not there any more"
+                                                                             : "the file cannot be opened (Windows "
+                                                                               "error " + std::to_string(e) + ")";
+        }
         return nullptr;
+    }
     LARGE_INTEGER sz{};
     GetFileSizeEx(h, &sz);
     auto s = std::shared_ptr<FileStorage>(new FileStorage());
