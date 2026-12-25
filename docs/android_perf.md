@@ -382,3 +382,27 @@ Heat, one run: chapter 4 2:2 (ST040), 15 minutes of fight from 35.8 C, on the ch
 | game frame time, last 2 min | p50 27.6, p99 40.1 ms | p50 33.16, p99 33.47 ms |
 
 Not tested: a session longer than 15 minutes, the inner screen, a phone without a 30 Hz screen mode.
+
+## The renderer of 9ab7758 on the phone, 2026-12-25 (last measuring: the owner stopped the Android speed work here)
+
+One run each unless said; 150 s warm-up and 90 s measured from 36 C, draw profile on.
+
+| Scene | before (e8dd35c) | 9ab7758 |
+|---|---|---|
+| ST050 cool | 58.0-59.3 fps, 5.5 % late; textures made ready 5.26 ms, constants and sets 4.11 | 59.7 fps, 2.5 % late; 1.39 and 3.36; GPU thread 12.1 ms |
+| ST040 cool | 59.1 fps, 4.2 % late; 2.60 and 5.95 | 57.6 fps, 6.8 % late; 1.89 and 4.43; GPU thread 15.4 ms |
+| ST050 after 10 min | 53.1 fps, worst 5 s 41.3 | 56.1, worst 5 s 44.3, status 3 |
+| ST040 after 10 min | 38.8 fps, worst 5 s 31.1 | 39.0, worst 5 s 32.1, status 3, GPU at 232 MHz |
+
+Constant buffers with dynamic offsets (on by default, MUA3_VK_NO_DYNAMIC_OFFSETS=1 turns them off), ST040, four
+runs in turn. On the Adreno 830 they do not help: at the same CPU clocks and heat status the GPU thread took 15.4 ms
+a frame with them and 11.3 ms without.
+
+| Run | fps | late % | GPU thread ms | constants and sets | state and the draw call | status | CPU clocks, mean MHz |
+|---|---|---|---|---|---|---|---|
+| on | 59.0 | 3.1 | 14.65 | 4.20 | 2.42 | 3 | 1258 / 1374 |
+| off | 59.8 | 2.4 | 11.28 | 3.39 | 1.64 | 2 | 1435 / 1694 |
+| on | 57.6 | 8.5 | 15.43 | 4.49 | 2.61 | 2 | 1481 / 1673 |
+| off | 59.2 | 4.2 | 13.57 | 4.24 | 1.92 | 2 | 1336 / 1488 |
+
+The new build refused no kernel or pipeline beyond the four compute kernels already known.
