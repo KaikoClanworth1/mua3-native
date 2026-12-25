@@ -235,6 +235,7 @@ void VulkanRenderer::StartBuilders() {
 #endif
             for (;;) {
                 std::function<void()> job;
+                bool big = false;
                 {
                     std::unique_lock lk(build_mutex_);
                     build_cv_.wait(lk, [&] { return build_quit_ || !build_jobs_.empty() || (heavy && !heavy_jobs_.empty()); });
@@ -246,9 +247,12 @@ void VulkanRenderer::StartBuilders() {
                     } else {
                         job = std::move(heavy_jobs_.begin()->second);
                         heavy_jobs_.erase(heavy_jobs_.begin());
+                        big = true;
                     }
                 }
                 job();
+                if (big)
+                    heavy_pending_--;
                 {
                     std::lock_guard lk(build_mutex_); // (so a waiter cannot miss the news)
                 }
@@ -265,9 +269,10 @@ void VulkanRenderer::QueueBuild(std::function<void()> job, u64 cost) {
     }
     {
         std::lock_guard lk(build_mutex_);
-        if (cost >= kHeavyBuild)
+        if (cost >= kHeavyBuild) {
             heavy_jobs_.emplace(cost, std::move(job));
-        else
+            heavy_pending_++;
+        } else
             build_jobs_.push_back(std::move(job));
     }
     build_cv_.notify_all(); // (not _one: the first worker would swallow the news of a big kernel it never takes)

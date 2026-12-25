@@ -44,7 +44,11 @@ void SetLogFile(const fs::path& path) {
 #ifdef _WIN32
     g_log_file = _wfopen(path.c_str(), L"w");
 #else
-    g_log_file = std::fopen(path.c_str(), "w");
+    // (appending: a crash line written straight to the file by a signal handler stays where it is; the previous
+    // run's log has been moved away, or is cut here)
+    if (FILE* cut = std::fopen(path.c_str(), "w"))
+        std::fclose(cut);
+    g_log_file = std::fopen(path.c_str(), "a");
 #endif
 }
 

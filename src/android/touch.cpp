@@ -41,6 +41,9 @@ const Touch::Control Touch::kControls[] = {
     {Right, ">", Arm, -1, false, 0.24f, 0.50f, 0.050f, 0.046f},
 };
 
+// Shown while the driver compiles the big compute kernels (the game stutters until it is done).
+constexpr const char* kNotice = "BUILDING SHADERS";
+
 float Touch::Unit(int width, int height) { return std::min(float(height), float(width) * 9.0f / 16.0f); }
 
 Touch::Box Touch::Place(const Control& c, int width, int height) {
@@ -159,6 +162,7 @@ bool Touch::LoadFont(const u8* ttf, size_t size) {
     stbtt_GetFontVMetrics(&font, &ascent, &descent, &gap);
     const int cell_h = int(std::ceil(float(ascent - descent) * scale)) + 2 * kPad;
     std::vector<const char*> labels;
+    labels.push_back(kNotice);
     for (const Control& c : kControls)
         if (c.label[0] && c.shape != Arm) // (the D-pad's arrows are drawn below, not typed)
             labels.push_back(c.label);
@@ -237,6 +241,20 @@ void Touch::Draw(std::vector<gpu::OverlayItem>& out, u32 width, u32 height) {
     std::lock_guard lk(mutex_);
     const int w = int(width), h = int(height);
     const float u = Unit(w, h);
+    if (notice_.load(std::memory_order_relaxed)) { // under the + and - buttons, at full strength whatever the controls do
+        if (const Glyph* g = FindGlyph(kNotice)) {
+            Item box, text;
+            text.glyph = true;
+            text.hh = 0.022f * u, text.hw = text.hh * g->aspect;
+            text.x = float(w) * 0.5f, text.y = 0.165f * u;
+            text.u0 = g->u0, text.v0 = g->v0, text.u1 = g->u1, text.v1 = g->v1;
+            text.fill[0] = kGold[0], text.fill[1] = kGold[1], text.fill[2] = kGold[2], text.fill[3] = 0.95f;
+            box.x = text.x, box.y = text.y, box.hw = text.hw + 0.030f * u, box.hh = 0.034f * u, box.radius = box.hh;
+            box.fill[0] = kDark[0], box.fill[1] = kDark[1], box.fill[2] = kDark[2], box.fill[3] = 0.62f;
+            out.push_back(box);
+            out.push_back(text);
+        }
+    }
     // With a controller in use the controls are in the way: they fade out a while after the last touch.
     float opacity = kOpacity;
     if (controller_) {

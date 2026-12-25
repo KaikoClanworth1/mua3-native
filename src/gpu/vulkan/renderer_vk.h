@@ -67,6 +67,9 @@ public:
 
     // ---- test and debug aids (any thread)
     // The next presented frame, at the game's own size, as a .bmp (mua3_cmd "shot").
+    // Big compute kernels waiting for a worker or in the driver's compiler: the game stutters while there are any
+    // (the phone shows a notice).
+    u32 HeavyBuildsPending() const { return heavy_pending_.load(std::memory_order_relaxed); }
     void RequestFrameShot(const fs::path& path) {
         std::lock_guard lk(shot_mutex_);
         shot_path_ = path;
@@ -536,6 +539,7 @@ private:
     // The big compute kernels, smallest first: the first worker never takes one, so tens of seconds of one kernel
     // hold up neither the graphics pipelines nor the small kernels behind it.
     std::multimap<u64, std::function<void()>> heavy_jobs_;
+    std::atomic<u32> heavy_pending_{0}; // big kernels waiting for a worker or in the driver's compiler
     bool build_inline_ = false; // the next build runs in place (a helper the caller needs now)
     std::mutex build_mutex_;
     std::condition_variable build_cv_, built_cv_;

@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "android/commands.h"
+#include "android/device_status.h"
 #include "android/perf_hint.h"
 #include "android/touch.h"
 #include "android/vk_display.h"
@@ -46,6 +47,10 @@ void LogDevice() {
              Prop("ro.soc.manufacturer"), Prop("ro.soc.model"));
     LOG_INFO("Main", "memory pages {} KB, {} CPUs, {} MB of RAM", sysconf(_SC_PAGESIZE) >> 10, sysconf(_SC_NPROCESSORS_ONLN),
              (u64(sysconf(_SC_PHYS_PAGES)) * u64(sysconf(_SC_PAGESIZE))) >> 20);
+    // How the runs before this one ended, as Android recorded it (GameActivity): a crash, the system closing the
+    // app for memory, the player. A log that just stops is explained by the next one.
+    if (const char* exits = std::getenv("MUA3_LAST_EXIT"))
+        LOG_INFO("Main", "how earlier runs ended, newest first: {}", exits);
 }
 
 // The launcher's part of a failed start. start_problem.txt: the game could not start, a headline and then what the
@@ -165,7 +170,13 @@ bool StartGame(android::VkDisplay& display, const core::Config& cfg) {
     } else {
         LOG_WARN("Main", "the controls' font is missing ({}): no labels", SDL_GetError());
     }
-    renderer.overlay_source = [](std::vector<gpu::VulkanRenderer::OverlayItem>& out, u32 w, u32 h) { g_touch.Draw(out, w, h); };
+    renderer.overlay_source = [](std::vector<gpu::VulkanRenderer::OverlayItem>& out, u32 w, u32 h) {
+        // While the driver compiles the big compute kernels the game stutters (tens of seconds on a phone, once per
+        // driver): a notice says so.
+        static const bool always = std::getenv("MUA3_NOTICE_TEST") != nullptr; // (tests: the notice all the time)
+        g_touch.SetNotice(always || renderer.HeavyBuildsPending() > 0);
+        g_touch.Draw(out, w, h);
+    };
     if (std::getenv("MUA3_COMMANDS")) // test aid: scripted input and frame shots (android/commands.h)
         android::commands::Start([](const std::string& path) { renderer.RequestFrameShot(fs::path(path)); });
     gpu::G().SetRenderer(&renderer);
@@ -183,6 +194,7 @@ int main(int, char**) {
         return 1;
     common::RotateLog("mua3", 10);
     common::SetLogFile("mua3.log");
+    android::InstallCrashLog();
     std::remove(kStartProblem);
     if (FILE* f = std::fopen(kStarting, "w"))
         std::fclose(f);
@@ -191,6 +203,7 @@ int main(int, char**) {
     // (A test run's MUA3_VK_SCALE3 wins.)
     setenv("MUA3_VK_SCALE3", "2", 0);
     LogDevice();
+    android::StartDeviceStatus();
 
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0"); // (fingers are the on-screen pad, not a mouse)

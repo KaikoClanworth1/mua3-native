@@ -5,6 +5,7 @@
 // the controls huge. The play controls are anchored to the window's left and right edges and to its bottom (under the
 // thumbs; on a tall screen they sit over the black bar below the picture); + and - are at the top.
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <vector>
@@ -27,6 +28,8 @@ public:
     bool Fill(hle::hid::PadInput& pad);
     // A controller is connected: the controls fade out until the screen is touched again.
     void SetControllerConnected(bool on) { controller_ = on; }
+    // The "building shaders" notice at the top of the screen (shown with or without the controls).
+    void SetNotice(bool on) { notice_ = on; }
 
     // The labels' font (a TrueType file's bytes): bakes the atlas the overlay's glyphs come from. False: no labels.
     bool LoadFont(const u8* ttf, size_t size);
@@ -70,6 +73,7 @@ private:
     Finger fingers_[10];
     int width_ = 1, height_ = 1;
     bool controller_ = false;
+    std::atomic<bool> notice_{false};
     std::chrono::steady_clock::time_point last_touch_ = std::chrono::steady_clock::now();
     std::vector<u8> atlas_;
     u32 atlas_w_ = 0, atlas_h_ = 0;
