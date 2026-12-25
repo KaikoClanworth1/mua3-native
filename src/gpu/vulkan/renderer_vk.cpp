@@ -200,6 +200,13 @@ void VulkanRenderer::StartBuilders() {
     // The compute kernels' memory helpers cover 8 windows; cut down to the windows a dispatch binds they are a
     // fraction of the size. On by default where the driver's compiler is slow on the full ones (phones, AMD);
     // MUA3_GMEM_NARROW=0/1 says otherwise.
+    if (!std::getenv("MUA3_VK_NO_DYNAMIC_OFFSETS")) {
+        const u32 most = limits_.maxDescriptorSetUniformBuffersDynamic;
+        dyn_budget_gfx_ = std::min<u32>(most / 2, 16);
+        dyn_budget_cs_ = std::min<u32>(most, 16);
+    }
+    LOG_INFO("Vulkan", "constant buffers with dynamic offsets: {} per graphics stage, {} per kernel (the device allows {} a pipeline)", dyn_budget_gfx_,
+             dyn_budget_cs_, limits_.maxDescriptorSetUniformBuffersDynamic);
     narrow_gmem_ = display_.IsAdreno() || display_.IsMali() || display_.IsAmd();
     if (const char* e = std::getenv("MUA3_GMEM_NARROW"))
         narrow_gmem_ = std::atoi(e) != 0;
@@ -981,7 +988,8 @@ VkDescriptorSet VulkanRenderer::AllocSet(VkDescriptorSetLayout layout) {
     Frame& f = Cur();
     for (;;) {
         if (f.pool_index >= f.pools.size()) {
-            const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16384}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16384},
+            const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16384}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 16384},
+                                                  {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16384},
                                                   {VK_DESCRIPTOR_TYPE_SAMPLER, 16384},        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192},
                                                   {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 4096}};
             VkDescriptorPoolCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -1417,14 +1425,29 @@ bool VulkanRenderer::Compile(Shader& s, std::string hlsl) {
     }
     const VkShaderStageFlags flags = s.stage == shader::Stage::Vertex ? VK_SHADER_STAGE_VERTEX_BIT
                                      : s.stage == shader::Stage::Compute ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
+    // Which constant buffers get a dynamic offset: the driver's block (it changes with nearly every draw), then the
+    // others in binding order, as far as the budget goes.
+    s.dyn_offset.assign(s.bindings.size(), 0);
+    if (!s.plain_sets) {
+        u32 left = s.stage == shader::Stage::Compute ? dyn_budget_cs_ : dyn_budget_gfx_;
+        for (int pass = 0; pass < 2; pass++)
+            for (size_t k = 0; k < s.bindings.size() && left; k++)
+                if (s.bindings[k].kind == dxbc::SpirvBinding::UniformBuffer && !s.dyn_offset[k] && (pass == 1 || s.bindings[k].reg == kDriverCb)) {
+                    s.dyn_offset[k] = 1;
+                    left--;
+                }
+    }
     std::vector<VkDescriptorSetLayoutBinding> lb;
-    for (auto& b : s.bindings) {
+    for (size_t k = 0; k < s.bindings.size(); k++) {
+        const auto& b = s.bindings[k];
         VkDescriptorSetLayoutBinding l{};
         l.binding = b.binding;
         l.descriptorCount = 1;
         l.stageFlags = flags;
         switch (b.kind) {
-        case dxbc::SpirvBinding::UniformBuffer: l.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; break;
+        case dxbc::SpirvBinding::UniformBuffer:
+            l.descriptorType = s.dyn_offset[k] ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            break;
         case dxbc::SpirvBinding::Texture: l.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; break;
         case dxbc::SpirvBinding::TexelBuffer: l.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER; break;
         case dxbc::SpirvBinding::Sampler: l.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER; break;
@@ -2004,6 +2027,7 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
     static thread_local std::vector<VkWriteDescriptorSet> writes;
     buffers.assign(s.bindings.size(), VkDescriptorBufferInfo{});
     writes.clear();
+    res.dyn_count = 0;
     std::chrono::steady_clock::time_point bt0;
     if (draw_prof_)
         bt0 = std::chrono::steady_clock::now();
@@ -2127,7 +2151,15 @@ VkDescriptorSet VulkanRenderer::BindStage(Shader& s, const StageInput& in, const
                 if (const Uploaded& u = upload_cb(b.reg); u.size)
                     bi = {f.uniform.buffer, u.offset, u.size};
             }
-            writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, b.binding, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bi, nullptr});
+            if (s.dyn_offset[k] && res.dyn_count < 32) {
+                // (the set says which buffer and how many bytes; where they start goes with the bind call)
+                res.dyn_offsets[res.dyn_count++] = u32(bi.offset);
+                bi.offset = 0;
+                writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, b.binding, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &bi,
+                                  nullptr});
+            } else {
+                writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, b.binding, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bi, nullptr});
+            }
             break;
         case dxbc::SpirvBinding::ReadBuffer:
             if (b.reg >= 32 && b.reg < 50)
@@ -2913,9 +2945,17 @@ void VulkanRenderer::Draw() {
     }
     // (a set is bound again when the pipeline's layout changed: sets of another layout do not carry over)
     const bool layout_changed = differs(d.layout, pipe->layout);
-    for (u32 i = 0; i < 2; i++)
-        if (sets[i] && (differs(d.sets[i], sets[i]) || layout_changed))
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->layout, i, 1, &sets[i], 0, nullptr);
+    for (u32 i = 0; i < 2; i++) {
+        if (!sets[i])
+            continue;
+        const StageResources& r = i ? ps_res : vs_res;
+        u32 offsets[33]{};
+        std::memcpy(offsets, r.dyn_offsets, r.dyn_count * sizeof(u32));
+        offsets[32] = r.dyn_count;
+        const bool set_changed = differs(d.sets[i], sets[i]), offsets_changed = differs(d.set_offsets[i], offsets);
+        if (set_changed || offsets_changed || layout_changed)
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->layout, i, 1, &sets[i], r.dyn_count, r.dyn_offsets);
+    }
     for (u32 b = 0; b < 16; b++)
         if (vused[b]) {
             const bool nb = differs(d.vbuf[b], vbuf[b]), no = differs(d.voff[b], voff[b]);

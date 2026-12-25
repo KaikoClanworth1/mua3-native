@@ -704,7 +704,7 @@ void VulkanRenderer::Dispatch(const ComputeLaunch& l) {
     VkCommandBuffer cmd = Cur().draw;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cs->pipeline);
     if (set)
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cs->pipeline_layout, 0, 1, &set, 0, nullptr);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cs->pipeline_layout, 0, 1, &set, res.dyn_count, res.dyn_offsets);
     if (gpu_times_) {
         if (!gpu_costs_.count(0xC000000000000000ull ^ cs->hash))
             gpu_costs_[0xC000000000000000ull ^ cs->hash].name = fmt::format("kernel {:016x} (of {:016x})", cs->hash, base->hash);
@@ -806,6 +806,7 @@ bool VulkanRenderer::RunQuadHelper(GpuBuf& args, u32 off, u32 slot) {
         quad_args_cs_->hash = 0x51554144; // ("QUAD", for the log and dumps)
         // (a tiny kernel, built in place: in the workers' queue it would stand behind whatever they are building)
         build_inline_ = true;
+        quad_args_cs_->plain_sets = true;
         quad_args_cs_->ok = Compile(*quad_args_cs_, src);
         build_inline_ = false;
         if (!quad_args_cs_->ok || !quad_args_cs_->pipeline) {
@@ -878,6 +879,7 @@ bool VulkanRenderer::RunDeswizzle(GpuBuf& src, u32 off, u32 row_bytes, u32 rows,
         deswizzle_cs_->stage = shader::Stage::Compute;
         deswizzle_cs_->hash = 0x4445535A; // ("DESZ", for the log and dumps)
         build_inline_ = true;
+        deswizzle_cs_->plain_sets = true;
         deswizzle_cs_->ok = Compile(*deswizzle_cs_, text);
         build_inline_ = false;
         if (!deswizzle_cs_->ok || !deswizzle_cs_->pipeline) {

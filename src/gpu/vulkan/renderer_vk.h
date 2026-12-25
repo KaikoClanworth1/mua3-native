@@ -194,6 +194,10 @@ private:
         VkDescriptorSetLayout layout = VK_NULL_HANDLE;
         shader::TranslateResult info; // (hlsl cleared)
         std::vector<dxbc::SpirvBinding> bindings;
+        // Per binding: a constant buffer bound with a dynamic offset (see dyn_budget_). `plain_sets`: none are (the
+        // renderer's own small kernels, which write their sets by hand).
+        std::vector<u8> dyn_offset;
+        bool plain_sets = false;
         u64 hash = 0;
         bool big_text = false; // (512 KB of text and more: a kernel worth cutting down for the driver's compiler)
         bool compiled = true; // (a compute base program is compiled at its first dispatch: most run as a variant)
@@ -259,6 +263,7 @@ private:
         float blend[4], bias[3];
         u32 stencil_masks[3], bias_on, raster[2], depth_state[4], stencil_ops[8];
         VkDescriptorSet sets[2];
+        u32 set_offsets[2][33]; // ([32]: how many)
         VkBuffer vbuf[17], index_buffer;
         VkDeviceSize voff[17];
     } dyn_{};
@@ -343,6 +348,10 @@ private:
     struct StageResources {
         std::vector<VkDescriptorImageInfo> images; // per binding (textures and samplers)
         std::vector<VkBufferView> texel_views;     // per binding (typed buffers)
+        // (BindStage) where this draw's constants lie in the frame's buffer, for the bindings with a dynamic offset,
+        // in binding order: handed to vkCmdBindDescriptorSets with the set
+        u32 dyn_offsets[32]{};
+        u32 dyn_count = 0;
     };
     // Reads what the stage samples and makes it ready (uploads, copies, layouts). Before the pass: may end it.
     void PrepareStage(Shader& s, const StageInput& in, u32* drv, StageResources& res, bool& depth_in_place);
@@ -582,6 +591,12 @@ private:
     std::unordered_set<u64> refused_;
     std::mutex refused_mutex_;
     u32 split_lines_ = 0; // big kernels: blocks of this many lines and more become functions of their own (0: off)
+    // Constant buffers are bound with dynamic offsets, so the draws that differ only in where their constants lie in
+    // the frame's buffer (most of a scene's draws) share one descriptor set instead of each having a set made and
+    // written. A pipeline may have only so many of them (the device's limit, 8 at least): this many per graphics
+    // stage and per kernel, the driver's own block first; the rest are bound the plain way.
+    // MUA3_VK_NO_DYNAMIC_OFFSETS=1: none.
+    u32 dyn_budget_gfx_ = 0, dyn_budget_cs_ = 0;
     bool narrow_gmem_ = false; // compute kernels cut down to the memory windows a dispatch binds
     void LoadPipelineCache();
     void SavePipelineCache();
