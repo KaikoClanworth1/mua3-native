@@ -353,3 +353,32 @@ load; the main thread's share hardly moves at all. A cap slows the heating (1.8 
 30) but at 40 fps not enough to stay under status 3 in a 10-minute fight.
 
 The build left installed on the phone on the evening of 2026-12-24 is the normal, non-debuggable 0.4.14-95-g1c329f2.
+
+## Cool mode (30 fps), 2026-12-25
+
+A launcher option, off by default: "COOL MODE (30 FPS)". The game keeps its 60 fps timing (which follows the real
+frame time) and is held at 30; the screen is told 30 and the Fold 7's cover screen then runs its 30 Hz mode.
+
+Pacing. The screen refreshes 0.54 % faster than it reports (16.576 ms at "60", 33.153 ms at "30"; SurfaceFlinger's
+frame timeline, `dumpsys SurfaceFlinger --frametimeline -all`, the game layer's present times). A timer at 33.33 ms
+drifts against that: 6 of 1008 frames were on screen twice at the idle title (the game's own 30 fps mode: 5 of 756;
+the normal 60 fps mode has the same slip, 9 of 1007). With the frames paced by the screen's refresh signal
+(src/android/vsync_pacer.cpp) all 1500 sampled title frames were on screen for exactly one 30 Hz refresh (four
+refreshes of 120 Hz). Leaving the screen at 120 or 60 Hz was worse (3/4/5 and 2/4/6 refreshes mixed, 14 and 9 %).
+
+Game speed against the 60 fps mode, same build: the title's "PRESS +" pulse 1.017 s against 1.019 s (screen
+recording); the same scripted 3 s walk and jump from the chapter 1 start end in the same place in both
+(screenshots at fixed times); four dialogue lines of the chapter 1 start take 13.0 s against 12.5 s (recording
+read at 2 frames a second).
+
+Heat, one run: chapter 4 2:2 (ST040), 15 minutes of fight from 35.8 C, on the charger, commit of this section.
+
+| | 60 fps (fd7e4ae, 12 min) | cool mode (15 min) |
+|---|---|---|
+| frame rate, last 2 min | 39.0, worst 5 s 32.1 | 30.2, worst 5 s 30.0 |
+| heat status at the end | 3 (45.5 C) | 2 (42.8 C); 1 after 2.3 min, 2 after 8.6 min, never 3 |
+| GPU | 91 % at 232 MHz (throttled) | 64 % at 277 MHz |
+| frames on screen longer than 36 ms | - | 14 of 13,520 sampled in the fight (0.10 %); none in the last 2 minutes |
+| game frame time, last 2 min | p50 27.6, p99 40.1 ms | p50 33.16, p99 33.47 ms |
+
+Not tested: a session longer than 15 minutes, the inner screen, a phone without a 30 Hz screen mode.

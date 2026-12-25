@@ -352,7 +352,7 @@ def run(a):
         g.cmd('press B 300', 3)
         total = a.warm + a.measure
         say(f"{name}: in {r.get('stage', '?')}, playing {total} s ({a.warm} s warm-up)")
-        g.cmd(f'fight {total + 30}', 0)
+        g.cmd(a.script or f'fight {total + 30}', 0)
         g.pump()
         fight_line = stamp(g.lines[-1]) or 0
         t_fight = time.time()
@@ -371,7 +371,7 @@ def run(a):
             if a.record and recorder is None and el >= a.warm + 8:
                 recorder = threading.Thread(target=record, args=(folder, a.record, r))
                 recorder.start()
-            if el >= a.warm + a.measure * (shots + 1) / 4 and shots < 3:
+            if not a.script and el >= a.warm + a.measure * (shots + 1) / 4 and shots < 3:
                 shots += 1
                 g.cmd(f'fight 1|shot shots/fight{shots}.bmp|fight {int(total - el) + 30}', 0)  # (a shot between two moves)
             g.pump()
@@ -391,14 +391,15 @@ def finish(g, r, samples, folder, a):
     g.pump()
     if g.pid():
         g.cmd('stop', 0.5)
-    for i in (1, 2, 3):
-        bmp = os.path.join(folder, f'fight{i}.bmp')
-        adb('pull', f'{FILES}/shots/fight{i}.bmp', bmp)
+    for i in ((1, 2, 3) if not a.script else [f's{n}' for n in range(1, 1 + a.script.count('shot '))]):
+        i = f'fight{i}' if isinstance(i, int) else i
+        bmp = os.path.join(folder, f'{i}.bmp')
+        adb('pull', f'{FILES}/shots/{i}.bmp', bmp)
         if os.path.exists(bmp):
             try:
                 from PIL import Image
                 with Image.open(bmp) as im:
-                    im.convert('RGB').save(os.path.join(folder, f'fight{i}.png'))
+                    im.convert('RGB').save(os.path.join(folder, f'{i}.png'))
                     px = im.convert('L').resize((64, 36))
                     r.setdefault('shot_brightness', []).append(round(sum(px.tobytes()) / (64 * 36), 1))
                 os.remove(bmp)
@@ -445,6 +446,7 @@ def main():
     ap.add_argument('--max-thermal', type=int, default=1, help='wait until the phone is this cool before starting')
     ap.add_argument('--leave-running', action='store_true')
     ap.add_argument('--max-skin', type=float, default=33.0, help='wait until the skin temperature is at most this (C) before starting')
+    ap.add_argument('--script', help="command lines joined by | instead of the fight (shots as 'shot shots/s1.bmp', s2, ...)")
     ap.add_argument('--record', type=int, default=0, help='seconds of screen recording in the measured part (frames + red count)')
     sys.exit(run(ap.parse_args()))
 

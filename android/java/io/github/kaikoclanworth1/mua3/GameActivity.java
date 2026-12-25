@@ -26,6 +26,8 @@ public class GameActivity extends SDLActivity {
                 Os.setenv("MUA3_DRIVER_NAME", driver.name, true);
             }
             Os.setenv("MUA3_NATIVE_LIB_DIR", getApplicationInfo().nativeLibraryDir + "/", true);
+            if (BootActivity.coolMode(this)) // (the launcher's cool mode: 30 frames a second)
+                Os.setenv("MUA3_COOL", "1", true);
             // Test builds: MUA3_* extras (adb shell am start ... --es MUA3_X value) become environment variables of the
             // game. A released app takes none.
             boolean test = (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
@@ -48,7 +50,8 @@ public class GameActivity extends SDLActivity {
         String v = Os.getenv("MUA3_SURFACE_FPS");
         if (android.os.Build.VERSION.SDK_INT < 30 || mSurface == null)
             return;
-        float rate = 60;
+        String cool = Os.getenv("MUA3_COOL");
+        float rate = cool != null && !cool.equals("0") ? 30 : 60;
         try {
             if (v != null)
                 rate = Float.parseFloat(v);

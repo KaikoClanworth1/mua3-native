@@ -17,6 +17,7 @@
 #include "android/perf_hint.h"
 #include "android/touch.h"
 #include "android/vk_display.h"
+#include "android/vsync_pacer.h"
 #include "app/debug_chapter.h"
 #include "app/debug_hero.h"
 #include "common/common.h"
@@ -238,8 +239,21 @@ int main(int, char**) {
     }
     if (std::getenv("MUA3_MUTE")) // (tests at night)
         cfg.mute = true;
+    // The launcher's cool mode: 30 frames a second, each shown for the same time (the screen goes to 30 Hz, or
+    // every fourth refresh of 120 Hz). The game keeps its 60 fps timing, which follows the real frame time, and
+    // the frames are paced by the screen's refresh signal (vsync_pacer.h). MUA3_COOL=3 (tests): the game's
+    // original 30 fps mode instead, paced by its own timer.
+    if (const char* cool = std::getenv("MUA3_COOL"); cool && cool[0] == '1') {
+        cfg.fps_limit = 30;
+        LOG_INFO("Main", "cool mode: the game is held at 30 frames a second");
+    } else if (cool && cool[0] == '3') {
+        cfg.fps_target = 30;
+        LOG_INFO("Main", "cool mode (test): the game's original 30 frames a second");
+    }
     if (const char* limit = std::getenv("MUA3_FPS_LIMIT")) // (tests: mua3.ini's fps_limit)
         cfg.fps_limit = std::atoi(limit);
+    if (cfg.fps_limit > 0 && cfg.fps_limit < cfg.fps_target) // (a capped rate: paced by the screen, not a timer)
+        android::vsync_pacer::Start();
     if (const char* docked = std::getenv("MUA3_DOCKED")) // (tests: 0 = the game's handheld mode, 1280x720)
         cfg.docked = std::atoi(docked) != 0;
     platform::Audio().Init(core::AudioBackend::SDL, cfg.mute ? 0 : cfg.volume);

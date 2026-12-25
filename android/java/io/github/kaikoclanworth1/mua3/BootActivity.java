@@ -402,6 +402,21 @@ public class BootActivity extends Activity {
 
     // ---------------------------------------------------------------- home
 
+    // Cool mode is a file in the app's own storage: there, on.
+    static boolean coolMode(android.content.Context c) { return new File(c.getFilesDir(), "cool_mode").exists(); }
+
+    private void setCoolMode(boolean on) {
+        File f = new File(getFilesDir(), "cool_mode");
+        try {
+            if (on)
+                f.createNewFile();
+            else
+                f.delete();
+        } catch (java.io.IOException e) {
+            android.util.Log.e("MUA3", "cool mode: " + e);
+        }
+    }
+
     private void showHome() {
         installing = false;
         home = true;
@@ -426,6 +441,17 @@ public class BootActivity extends Activity {
             @Override
             public void onClick(View v) { showMods(null, false); }
         }));
+        // Cool mode: the game at 30 frames a second, for long sessions (docs/android_perf.md: at 60 the phone reaches
+        // severe heat in 6-8 minutes of fighting and slows itself down). Off by default.
+        final boolean cool = coolMode(this);
+        side.addView(button(cool ? "COOL MODE (30 FPS): ON" : "COOL MODE (30 FPS): OFF", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                setCoolMode(!cool);
+                showHome();
+            }
+        }));
+        side.addView(text(cool ? "30 frames a second: the phone stays cooler in long sessions." : "The game runs at 60 frames a second. Turn this on if the phone gets hot in long sessions.", 13, TEXT, body));
         // (Custom drivers need the loader, which this version does not carry yet: the page is for test builds.)
         if (driversUsable())
             side.addView(button("GRAPHICS DRIVER", false, new View.OnClickListener() {

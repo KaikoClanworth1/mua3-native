@@ -8,4 +8,8 @@ namespace hle {
 // the frame's deadline, kept on a steady grid from the previous ones.
 void LimitFrameRate();
 
+// A platform's own pacing of the capped frames (Android: the screen's refresh signal). The pacer gets the frame
+// period in seconds and returns once the frame may go on; false means it cannot pace now and the timer does.
+void SetFramePacer(bool (*wait)(double period_seconds));
+
 } // namespace hle
