@@ -1,5 +1,6 @@
 add_library(nxloader STATIC
     common/common.cpp
+    common/cpp_tools.cpp
     common/crash.cpp
     common/profiler.cpp
     crypto/crypto.cpp

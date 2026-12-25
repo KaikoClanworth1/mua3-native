@@ -41,7 +41,7 @@ endif()
 file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS ${SRC}/core/*.cpp ${SRC}/gpu/*.cpp)
 list(FILTER CORE_SOURCES EXCLUDE REGEX "gpu/d3d11/|core/cpu/cpu_dynarmic|core/cpu/recomp/")
 # Not ported yet (src/android/stubs.cpp stands in): LAN play's sockets, and code mods, which need a compiler.
-list(FILTER CORE_SOURCES EXCLUDE REGEX "services/bsd\\.cpp|services/ldn\\.cpp|hle/ldn_net\\.cpp|hle/mods_exefs\\.cpp")
+list(FILTER CORE_SOURCES EXCLUDE REGEX "services/bsd\\.cpp|services/ldn\\.cpp|hle/ldn_net\\.cpp|hle/mods_(exefs|notice)\\.cpp")
 file(GLOB ANDROID_SOURCES CONFIGURE_DEPENDS ${SRC}/android/*.cpp)
 
 add_library(main SHARED

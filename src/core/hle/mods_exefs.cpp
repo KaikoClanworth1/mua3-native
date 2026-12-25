@@ -21,9 +21,11 @@
 
 #include <windows.h>
 
+#include "common/cpp_tools.h"
 #include "core/cpu/cpu.h"
 #include "core/cpu/recomp/recomp_module.h"
 #include "core/hle/mods.h"
+#include "core/hle/mods_notice.h"
 #include "core/ips.h"
 #include "core/memory.h"
 #include "loader/formats.h"
@@ -60,12 +62,26 @@ int RunHidden(const std::wstring& cmd, const fs::path& log, const fs::path& dir)
     si.hStdInput = nullptr;
     PROCESS_INFORMATION pi{};
     std::wstring c = cmd;
-    const BOOL ok = CreateProcessW(nullptr, c.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+    // a job that ends the program (and the compiler it starts) with the game: left running, it would write into the
+    // files of the next start's build
+    static const HANDLE job = [] {
+        HANDLE j = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (j)
+            SetInformationJobObject(j, JobObjectExtendedLimitInformation, &li, sizeof(li));
+        return j;
+    }();
+    const BOOL ok = CreateProcessW(nullptr, c.data(), nullptr, nullptr, TRUE,
+                                   CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS,
                                    nullptr, dir.empty() ? nullptr : dir.c_str(), &si, &pi);
     if (out != INVALID_HANDLE_VALUE)
         CloseHandle(out);
     if (!ok)
         return -1;
+    if (job)
+        AssignProcessToJobObject(job, pi.hProcess);
+    ResumeThread(pi.hThread);
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
@@ -110,38 +126,44 @@ Sdk FindSdk() {
 struct Tools {
     fs::path vcvars, clang;
 };
-Tools FindTools() {
-    Tools t;
-    wchar_t pf86[MAX_PATH] = L"C:\\Program Files (x86)", pf[MAX_PATH] = L"C:\\Program Files";
-    GetEnvironmentVariableW(L"ProgramFiles(x86)", pf86, MAX_PATH);
-    GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH);
-    const fs::path vswhere = fs::path(pf86) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe";
-    const fs::path tmp = fs::temp_directory_path() / "mua3_vswhere.txt";
+Tools FindTools() { // (what the setup finds: common/cpp_tools.h)
+    const auto all = common::ListVisualStudio();
+    const int best = common::NewestCpp(all);
+    if (best < 0)
+        return {};
+    return {all[best].vcvars, common::FindClangCl(all[best].vcvars)};
+}
+
+// One build at a time per mods folder, across processes: a player who starts the game again while the first start is
+// still building must not start a second build into the same files.
+std::wstring BuildMutexName() {
     std::error_code ec;
-    if (fs::exists(vswhere, ec) &&
-        RunHidden(Q(vswhere) + L" -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 "
-                               L"-property installationPath",
-                  tmp, {}) == 0) {
-        std::ifstream in(tmp);
-        std::string line;
-        std::getline(in, line);
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' '))
-            line.pop_back();
-        if (!line.empty()) {
-            const fs::path vs = fs::u8path(line);
-            if (fs::exists(vs / "VC" / "Auxiliary" / "Build" / "vcvars64.bat", ec))
-                t.vcvars = vs / "VC" / "Auxiliary" / "Build" / "vcvars64.bat";
-            if (fs::exists(vs / "VC" / "Tools" / "Llvm" / "x64" / "bin" / "clang-cl.exe", ec))
-                t.clang = vs / "VC" / "Tools" / "Llvm" / "x64" / "bin" / "clang-cl.exe";
+    std::wstring dir = fs::weakly_canonical(fs::absolute(ModsDir(), ec), ec).wstring();
+    CharLowerBuffW(dir.data(), DWORD(dir.size()));
+    const u64 h = Fnv(0xcbf29ce484222325ull, dir.data(), dir.size() * sizeof(wchar_t));
+    return L"Local\\MUA3NativeModBuild_" + fs::u8path(fmt::format("{:016x}", h)).wstring();
+}
+class BuildLock {
+public:
+    BuildLock() : h_(CreateMutexW(nullptr, FALSE, BuildMutexName().c_str())) {
+        if (!h_ || WaitForSingleObject(h_, 0) != WAIT_TIMEOUT)
+            return;
+        LOG_INFO("Mods", "another start of the game is building the patch module: waiting for it");
+        BuildNotice notice(true);
+        WaitForSingleObject(h_, INFINITE); // (abandoned when that game is closed: then it is ours)
+    }
+    ~BuildLock() {
+        if (h_) {
+            ReleaseMutex(h_);
+            CloseHandle(h_);
         }
     }
-    fs::remove(tmp, ec);
-    if (fs::exists(fs::path(pf) / "LLVM" / "bin" / "clang-cl.exe", ec))
-        t.clang = fs::path(pf) / "LLVM" / "bin" / "clang-cl.exe";
-    if (const char* c = std::getenv("MUA3_CLANG"); c && *c)
-        t.clang = c[0] == '0' ? fs::path() : fs::u8path(c);
-    return t;
-}
+    BuildLock(const BuildLock&) = delete;
+    BuildLock& operator=(const BuildLock&) = delete;
+
+private:
+    HANDLE h_ = nullptr;
+};
 
 // The game's modules where the recompiler maps them (as the setup's builder does): code images for recomp.exe.
 struct NsoModule {
@@ -213,15 +235,15 @@ bool BuildModule(const std::vector<fs::path>& ips, const fs::path& game_dir, con
         // (a short PATH: vcvars64.bat stops when the PC's is very long or has quotes in it)
         b << "@echo off\r\nchcp 65001 >nul 2>&1\r\nset \"PATH=%SystemRoot%\\System32;%SystemRoot%;%SystemRoot%\\System32\\Wbem\"\r\n";
         b << "call \"" << U8(tools.vcvars) << "\" >nul\r\ncd /d \"" << U8(fs::absolute(dir)) << "\"\r\n";
-        if (!tools.clang.empty())
-            // (the setup's flags for the game's code, launcher/game_builder.cpp kClangFlags / kCompileFlags)
+        // (the setup's flags for the game's code, launcher/game_builder.cpp kClangFlags / kCompileFlags)
+        const char* const link = "link /nologo /DLL /OUT:module.tmp.dll module.obj";
+        if (!tools.clang.empty()) // (a clang-cl without its own headers compiles, but does not link (#60): then cl)
             b << "\"" << U8(tools.clang) << "\" /c /nologo /O2 /GS- /EHsc /MT /std:c++20 /bigobj /utf-8 /DNDEBUG "
                  "-Wno-everything -msse4.2 -mfma -mpopcnt -mpclmul -ffp-contract=off -fno-strict-aliasing /I \""
+              << U8(sdk.dir / "include") << "\" /Fomodule.obj module.cpp && " << link << " && exit /b 0\r\n";
+        b << "cl /c /nologo /O2 /Ob3 /GS- /EHsc /MT /std:c++20 /permissive- /bigobj /utf-8 /DNDEBUG /I \""
               << U8(sdk.dir / "include") << "\" /Fomodule.obj module.cpp || exit /b 1\r\n";
-        else
-            b << "cl /c /nologo /O2 /Ob3 /GS- /EHsc /MT /std:c++20 /permissive- /bigobj /utf-8 /DNDEBUG /I \""
-              << U8(sdk.dir / "include") << "\" /Fomodule.obj module.cpp || exit /b 1\r\n";
-        b << "link /nologo /DLL /OUT:module.tmp.dll module.obj || exit /b 2\r\n";
+        b << link << " || exit /b 2\r\n";
     }
     wchar_t sys[MAX_PATH];
     GetSystemDirectoryW(sys, MAX_PATH);
@@ -303,6 +325,13 @@ std::pair<u64, u64> ImportTables(const core::Memory& mem, u64 base, u64 size) {
 }
 
 } // namespace
+
+bool BuildRunning() {
+    HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, BuildMutexName().c_str());
+    if (h)
+        CloseHandle(h);
+    return h != nullptr;
+}
 
 void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_size, u64 image_size,
                 std::span<const u8> build_id, const fs::path& game_dir) {
@@ -465,24 +494,36 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
             key = Fnv(key, &sz, sizeof(sz));
         }
         const fs::path dir = ModsDir() / ".exefs" / fmt::format("{:016x}", key);
-        if (!fs::exists(dir / "module.dll", ec)) {
-            const fs::path patch = ModsDir() / ".exefs" / "patches.ips";
-            fs::create_directories(patch.parent_path(), ec);
-            common::WriteFile(patch, merged);
-            if (!BuildModule({patch}, game_dir, dir, why)) {
-                log.push_back("the code patches could not be built: " + why);
-                LOG_ERROR("Mods", "{}", log.back());
-            }
-        }
         LoadedModule l;
-        if (fs::exists(dir / "module.dll", ec) && LoadModule(dir / "module.dll", l, why)) {
-            loaded.push_back(l);
-            code_ok = true;
-            log.push_back(fmt::format("patch module {}: {} recompiled functions", U8(dir.filename()), l.table->num_funcs));
-        } else if (!why.empty() && fs::exists(dir / "module.dll", ec)) {
-            log.push_back("the patch module could not be loaded: " + why + " (rebuilt at the next start)");
+        // built when missing; one that this version can't load is built again, once
+        for (int attempt = 0; attempt < 2 && !code_ok; attempt++) {
+            bool built = false;
+            if (!fs::exists(dir / "module.dll", ec)) {
+                BuildLock lock;
+                if (!fs::exists(dir / "module.dll", ec)) { // (another start may have built it meanwhile)
+                    BuildNotice notice(false);
+                    const fs::path patch = ModsDir() / ".exefs" / "patches.ips";
+                    fs::create_directories(patch.parent_path(), ec);
+                    common::WriteFile(patch, merged);
+                    built = BuildModule({patch}, game_dir, dir, why);
+                    if (!built) {
+                        log.push_back("the code patches could not be built: " + why);
+                        LOG_ERROR("Mods", "{}", log.back());
+                        break;
+                    }
+                }
+            }
+            if (LoadModule(dir / "module.dll", l, why)) {
+                loaded.push_back(l);
+                code_ok = true;
+                log.push_back(fmt::format("patch module {}: {} recompiled functions", U8(dir.filename()), l.table->num_funcs));
+                break;
+            }
+            log.push_back("the patch module could not be loaded: " + why + (built ? "" : " (it is built again)"));
             LOG_ERROR("Mods", "{}", log.back());
             fs::remove(dir / "module.dll", ec);
+            if (built)
+                break;
         }
     }
     // write the records; a set whose code could not be built leaves out the mods that change code

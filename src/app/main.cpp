@@ -24,6 +24,7 @@
 #include "core/system.h"
 #include "core/hle/achievements.h"
 #include "core/hle/mods.h"
+#include "core/hle/mods_exefs.h"
 #include "core/hle/audio_output.h"
 #include "core/hle/camera_speed.h"
 #include "core/hle/hud.h"
@@ -1069,6 +1070,13 @@ int main(int argc, char** argv) {
             save_template = fs::u8path(argv[++i]);
     }
     common::SetLogLevel(common::LogLevel(std::clamp(cfg.log_level, 0, 5)));
+    // Play pressed again while the first start is still building a code mod: say so, and leave its log and files alone
+    if (!headless && !std::getenv("MUA3_HEADLESS") && hle::mods::BuildRunning()) {
+        MessageBoxW(nullptr, L"The game is already starting: it is still preparing your mods.\n\nThis can take a few minutes, and "
+                             L"is needed only the first time you use a set of mods. The game then opens by itself.",
+                    L"MUA3 Native", MB_ICONINFORMATION | MB_SETFOREGROUND);
+        return 0;
+    }
     common::RotateLog("mua3", 5); // the previous run's log goes to logs/
     common::SetLogFile("mua3.log");
     LOG_INFO("Main", "MUA3 Native {}", common::Version());

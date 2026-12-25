@@ -85,12 +85,16 @@ come, and turn on and off with `order.txt` like any mod.
   reads the patched code and the C++ tools the setup used compile those functions (and only those) into a small
   "patch module", `mods\.exefs\<number>\module.dll`. Nothing is emulated. The game's own copy of each changed
   function is turned off (it no longer matches the code) and the module's version runs instead.
+- **While a module is built a small window says so** ("Preparing your mods", with the time so far); the game opens by
+  itself afterwards. Starting the game again meanwhile starts no second build: it says that the first start is still at
+  it, and closes. Closing the window asks first, then stops the start and the compiler; the next start builds again.
 - **Each set of enabled code patches has its own module.** Turning a mod off means its patch is not written: the game's
   own functions match again and run as before, with no build. Turning it back on loads the module built before. A new
   or changed `.ips` gets a new module at the next start. The `.exefs` folder can be deleted at any time; modules are
-  built again when needed.
+  built again when needed. An update of the port with a changed recompiler builds each set once more.
 - **What it needs**: the setup's `sdk` folder (the setup notes where it is in `setup.ini`) and the C++ tools it
-  installed. The setup keeps the part of `sdk` this needs in the install folder (`mod_sdk`), so the downloaded package can be
+  installed (the same search as the setup's, `src/common/cpp_tools.cpp`: also a Visual Studio that waits for a restart).
+  The setup keeps the part of `sdk` this needs in the install folder (`mod_sdk`), so the downloaded package can be
   deleted. If the code can't be built, the whole mod is left out for that launch (its other files alone would break the
   game: a close camera that no longer turns, issue 59), and `mods.log` and the MODS page say so.
 - **The patch must be for this version** (the file name is the game's build id). A patch for another version is

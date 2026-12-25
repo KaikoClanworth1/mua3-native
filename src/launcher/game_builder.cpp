@@ -1,3 +1,4 @@
+#include "common/cpp_tools.h"
 #include "launcher/game_builder.h"
 
 #include <algorithm>
@@ -42,23 +43,6 @@ const char* const kCompileFlags = "/c /nologo /O2 /Ob3 /GS- /EHsc /MT /std:c++20
 const char* const kClangFlags = "/c /nologo /O2 /GS- /EHsc /MT /std:c++20 /bigobj /utf-8 /DNDEBUG -Wno-everything "
                                 "-msse4.2 -mfma -mpopcnt -mpclmul -ffp-contract=off -fno-strict-aliasing";
 
-// MUA3_CLANG (a path, or "0" for cl only), else LLVM's clang-cl, else Visual Studio's. Empty: cl only.
-fs::path FindClangPath(const fs::path& vcvars) {
-    std::vector<fs::path> c;
-    if (const wchar_t* e = _wgetenv(L"MUA3_CLANG")) {
-        if (std::wstring(e) == L"0")
-            return {};
-        c.push_back(e);
-    }
-    c.push_back(fs::path(_wgetenv(L"ProgramFiles") ? _wgetenv(L"ProgramFiles") : L"C:\\Program Files") / "LLVM" / "bin" /
-                "clang-cl.exe");
-    c.push_back(vcvars.parent_path().parent_path().parent_path() / "Tools" / "Llvm" / "x64" / "bin" / "clang-cl.exe");
-    std::error_code ec;
-    for (auto& p : c)
-        if (fs::exists(p, ec))
-            return p;
-    return {};
-}
 const char* const kLibs[] = {
     // the port (sdk/lib)
     "nxcore.lib", "platform.lib", "nxloader.lib", "fmt.lib",
@@ -221,7 +205,7 @@ u64 MTime(const fs::path& p) {
 
 } // namespace
 
-fs::path FindClang(const fs::path& vcvars) { return FindClangPath(vcvars); }
+fs::path FindClang(const fs::path& vcvars) { return common::FindClangCl(vcvars); }
 
 void Progress::Stage(std::string s) {
     std::lock_guard lk(mutex);
@@ -249,118 +233,51 @@ std::vector<std::string> Progress::Tail(size_t n) {
 
 namespace {
 
-fs::path VsInstallerDir() {
-    return fs::path(_wgetenv(L"ProgramFiles(x86)") ? _wgetenv(L"ProgramFiles(x86)") : L"C:\\Program Files (x86)") /
-           "Microsoft Visual Studio" / "Installer";
-}
-
-// One Visual Studio / Build Tools install, as vswhere lists it.
-struct VsInstance {
-    fs::path path;
-    std::string product; // Microsoft.VisualStudio.Product.BuildTools, ...Community, ...
-    int major = 0;       // installationVersion: 18 = Visual Studio 2026
-    bool cpp = false;    // has the C++ x64 tools
-};
-
-std::vector<VsInstance> ListVs(const wchar_t* extra) {
-    std::string out;
-    Run(L"\"" + (VsInstallerDir() / "vswhere.exe").wstring() + L"\" -all -prerelease -products * " + extra +
-            L" -format text -utf8",
-        nullptr, {}, NORMAL_PRIORITY_CLASS, nullptr, &out);
-    std::vector<VsInstance> v;
-    size_t at = 0;
-    while (at < out.size()) {
-        size_t end = out.find('\n', at);
-        if (end == std::string::npos)
-            end = out.size();
-        std::string line = out.substr(at, end - at);
-        at = end + 1;
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
-            line.pop_back();
-        const size_t c = line.find(": ");
-        if (c == std::string::npos)
-            continue;
-        const std::string key = line.substr(0, c), val = line.substr(c + 2);
-        if (key == "instanceId")
-            v.emplace_back();
-        else if (v.empty())
-            continue;
-        else if (key == "installationPath")
-            v.back().path = fs::u8path(val);
-        else if (key == "productId")
-            v.back().product = val;
-        else if (key == "installationVersion")
-            v.back().major = std::atoi(val.c_str());
-    }
-    return v;
-}
-
 constexpr int kVsMajor = 18; // Visual Studio 2026: the version whose MSVC the prebuilt libraries come from
 
 } // namespace
 
 Toolchain FindToolchain() {
     Toolchain t;
-    if (!fs::exists(VsInstallerDir() / "vswhere.exe")) {
+    if (!fs::exists(common::VsInstallerDir() / "vswhere.exe")) {
         t.problem = "Microsoft C++ Build Tools are not installed.";
         t.fix = Toolchain::Fix::Install;
         return t;
     }
     // Every Visual Studio / Build Tools (also preview channels), not only the newest install: a PC can have Visual
     // Studio 2022 with C++ next to Build Tools 2026, and "-latest" alone picked one of them.
-    auto all = ListVs(L"");
-    for (const auto& c : ListVs(L"-requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64"))
-        for (auto& a : all)
-            if (a.path == c.path)
-                a.cpp = true;
+    const auto all = common::ListVisualStudio();
     // a Visual Studio 2026 without C++ (Build Tools first) that the C++ workload can be added to
-    const VsInstance* bare = nullptr;
+    const common::VsInstance* bare = nullptr;
     for (const auto& a : all)
         if (!a.cpp && a.major >= kVsMajor && (!bare || a.product.find("BuildTools") != std::string::npos))
             bare = &a;
 
-    Toolchain best;
-    int best_minor = -1;
-    const VsInstance* best_vs = nullptr;
-    for (const auto& vs : all) {
-        if (!vs.cpp)
-            continue;
-        Toolchain c;
-        c.vcvars = vs.path / "VC" / "Auxiliary" / "Build" / "vcvars64.bat";
-        std::ifstream ver(vs.path / "VC" / "Auxiliary" / "Build" / "Microsoft.VCToolsVersion.default.txt");
-        std::string tools; // 14.51.36248: compiler 19.51
-        std::getline(ver, tools);
-        int major = 0, minor = 0;
-        std::sscanf(tools.c_str(), "%d.%d", &major, &minor);
-        c.version = tools.size() > 2 ? "19" + tools.substr(2) : tools; // tools 14.51.x = compiler 19.51.x
-        LOG_INFO("Builder", "C++ tools: {} ({}, MSVC {})", vs.path.string(), vs.product, c.version);
-        if (!fs::exists(c.vcvars) || major != 14 || minor <= best_minor)
-            continue;
-        best = c, best_minor = minor, best_vs = &vs;
-    }
+    const int best = common::NewestCpp(all);
     auto add_cpp_or_install = [&] {
         if (bare)
             t.fix = Toolchain::Fix::AddCpp, t.fix_path = bare->path, t.fix_product = bare->product;
         else
             t.fix = Toolchain::Fix::Install;
     };
-    if (best_minor < 0) {
+    if (best < 0) {
         t.problem = all.empty() ? "Microsoft C++ Build Tools are not installed."
                     : bare      ? "Visual Studio is installed without its C++ tools (\"Desktop development with C++\")."
                                 : "No Visual Studio 2026 with its C++ tools is installed.";
         add_cpp_or_install();
         return t;
     }
-    t = best;
-    t.fix_path = best_vs->path, t.fix_product = best_vs->product; // (for adding clang-cl to it)
+    const common::VsInstance& vs = all[best];
+    t.vcvars = vs.vcvars, t.version = vs.version;
+    t.fix_path = vs.path, t.fix_product = vs.product; // (for adding clang-cl to it)
     int min_compiler = kMinCompiler;
     if (const wchar_t* e = _wgetenv(L"MUA3_SETUP_MIN_MSVC")) // (developer test of the "too old" path, e.g. 1999)
         min_compiler = _wtoi(e);
-    if (1900 + best_minor < min_compiler) {
+    if (1900 + vs.minor < min_compiler) {
         // (the prebuilt libraries come from MSVC kMinCompiler: an older linker and C++ library can't link them)
         t.problem = fmt::format("The C++ tools are too old (MSVC {}, MSVC {}.{} or newer is needed).", t.version,
                                 min_compiler / 100, min_compiler % 100);
-        if (best_vs->major >= kVsMajor)
+        if (vs.major >= kVsMajor)
             t.fix = Toolchain::Fix::Update;
         else
             add_cpp_or_install();
@@ -414,7 +331,7 @@ bool FixTools(const Toolchain& t, bool clang, const std::function<void(const std
                L" --includeRecommended";
     };
     const std::wstring quiet = L" --passive --norestart"; // Microsoft's progress window, no questions, no restart
-    const fs::path installer = VsInstallerDir() / "setup.exe";
+    const fs::path installer = common::VsInstallerDir() / "setup.exe";
     fs::path exe;
     std::wstring args;
     switch (t.ok ? (clang ? Toolchain::Fix::AddCpp : Toolchain::Fix::None) : t.fix) {
