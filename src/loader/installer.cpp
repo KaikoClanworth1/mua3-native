@@ -31,6 +31,12 @@ std::optional<Container> OpenContainer(const fs::path& p, std::string* why = nul
                 *why = "it has no .nsp file table (not an .nsp, or damaged)";
             return std::nullopt;
         }
+        for (const PfsEntry& en : *e)
+            if (en.offset > file->Size() || en.size > file->Size() - en.offset) {
+                if (why)
+                    *why = "the file is cut short: it lists data past its own end (copy or download it again)";
+                return std::nullopt;
+            }
         c.entries = std::move(*e);
     } else if (ext == ".xci") {
         StoragePtr secure;

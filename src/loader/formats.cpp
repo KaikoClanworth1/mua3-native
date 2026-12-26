@@ -20,6 +20,8 @@ std::optional<std::vector<PfsEntry>> ParsePfs0(const Storage& s) {
     const u32 strtab = Read<u32>(&hdr[8]);
     if (count > 0x10000 || strtab > 0x100000)
         return std::nullopt;
+    if (0x10 + u64(count) * 0x18 + strtab > s.Size()) // (the table itself is cut off)
+        return std::nullopt;
     auto table = s.ReadBytes(0x10, size_t(count) * 0x18 + strtab);
     const u64 data_start = 0x10 + u64(count) * 0x18 + strtab;
     const char* names = reinterpret_cast<const char*>(&table[size_t(count) * 0x18]);
