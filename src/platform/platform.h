@@ -42,6 +42,7 @@ public:
     bool Focused() const { return focused_; }
     void ToggleFullscreen();
 
+    float frame_aspect = 0; // the shape the frame is shown in (width / height); 0: its own pixels' shape
     std::function<void()> draw_overlay; // ImGui calls
     // Supplies the latest rendered game frame with a reference the display releases once it drew it (called on the UI
     // thread without context_mutex: the GPU thread may replace the frame at any time).

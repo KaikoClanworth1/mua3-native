@@ -97,6 +97,8 @@ public:
     void SetResolutionScale(u32 s) { SetResolutionScale3(std::max<u32>(s, 1) * 3); }
     // Pixels high the frame is shown at (the window's output): the upscaler's target size. 0 = unknown (no upscaling).
     void SetOutputHeight(u32 h) { output_h_ = h; }
+    // Wide screen: the HUD's width as a part of the frame's (16:9 over the shown shape); 0 = off.
+    void SetUiSqueeze(float k) { ui_squeeze_ = k; }
     ShaderCache* Shaders() { return shaders_.get(); }
     void Present(const PresentInfo& p) override;
     void InvalidateRegion(u64 gpu_va, u64 size) override;
@@ -442,6 +444,7 @@ private:
     bool IsHudSurface(u64 gpu_va) const { return present_vas_.count(gpu_va) || hud_depth_vas_.count(gpu_va); }
     void UpscaleComposite(); // (at the start of a draw into a presented target)
     u32 hud_scale_ = 0;
+    float ui_squeeze_ = 0;
     bool hud_dirty_ = false;
     std::set<u64> present_vas_, hud_depth_vas_;
     std::set<u64> comp_srcs_;            // scene targets seen composited (the game alternates two)

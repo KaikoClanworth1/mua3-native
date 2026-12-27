@@ -471,9 +471,10 @@ void Display::DrawFrameTexture() {
     if (!srv || !fw || !fh)
         return;
     const ImVec2 ds = ImGui::GetIO().DisplaySize;
-    const float sx = ds.x / fw, sy = ds.y / fh;
-    const float s = std::min(sx, sy);
-    const float w = fw * s, h = fh * s;
+    // (a wide-screen game draws a wider view into the same pixels: shown at that shape)
+    const float cw = frame_aspect > 0 ? fh * frame_aspect : float(fw), ch = float(fh);
+    const float s = std::min(ds.x / cw, ds.y / ch);
+    const float w = cw * s, h = ch * s;
     const ImVec2 p0((ds.x - w) * 0.5f, (ds.y - h) * 0.5f);
     // Opaque: the frame's alpha channel is whatever the game left there (its UI uses destination alpha as a mask,
     // e.g. the pause menu and the loading screen's picture panel leave it 0), and the Switch never shows it. ImGui's

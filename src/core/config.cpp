@@ -57,6 +57,7 @@ bool Config::Load(const fs::path& ini) {
     get_i("height", height);
     get_b("fullscreen", fullscreen);
     get_b("borderless", borderless);
+    get_b("ultrawide", ultrawide);
     get_b("vsync", vsync);
     get_i("resolution_scale", resolution_scale);
     get_i("fps_limit", fps_limit);
@@ -132,7 +133,7 @@ bool Config::Save(const fs::path& ini) const {
       << "save_dir=" << (user_save_dir.empty() ? save_dir : user_save_dir).string() << "\n"
       << "[video]\n"
       << "width=" << width << "\nheight=" << height << "\nfullscreen=" << fullscreen
-      << "\nborderless=" << borderless << "\nvsync=" << vsync << "\nresolution_scale=" << resolution_scale
+      << "\nborderless=" << borderless << "\nultrawide=" << ultrawide << "\nvsync=" << vsync << "\nresolution_scale=" << resolution_scale
       << "\nfps_limit=" << fps_limit << "\nfps_target=" << fps_target << "\nswap_interval=" << swap_interval << "\nanti_aliasing=" << anti_aliasing
       << "\nupscaler=" << upscaler << "\nupscale_quality=" << upscale_quality << "\nsharpness=" << sharpness << "\nshader_compile=" << int(shader_compile) << "\nrenderer=" << int(renderer) << "\nshow_fps=" << show_fps << "\nshow_debug_overlay=" << show_debug_overlay
       << "\n[audio]\naudio_backend=" << int(audio) << "\nvolume=" << volume << "\nmute=" << mute << "\n[input]\ninput_backend="

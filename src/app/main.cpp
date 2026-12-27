@@ -21,6 +21,7 @@
 #include "core/config.h"
 #include "loader/verify.h"
 #include "core/kernel/kernel.h"
+#include "core/game_patches.h"
 #include "core/system.h"
 #include "core/hle/achievements.h"
 #include "core/hle/mods.h"
@@ -1293,7 +1294,11 @@ int main(int argc, char** argv) {
         }).detach();
     display.context_mutex = &gpu::ContextMutex();
     display.context_epoch = &gpu::ContextEpoch();
-    display.frame_source = [&](u32& w, u32& h) { return renderer.LatestFrame(w, h); };
+    display.frame_source = [&](u32& w, u32& h) {
+        display.frame_aspect = core::GameAspect(); // (known once the game's code is loaded)
+        renderer.SetUiSqueeze(display.frame_aspect > 0 ? (16.0f / 9.0f) / display.frame_aspect : 0.0f);
+        return renderer.LatestFrame(w, h);
+    };
     // Device lost: the renderer drops its objects before the device is recreated and continues on the new one.
     display.device_lost_check = [&] { return renderer.DeviceRemoved(); };
     display.release_device = [&] { renderer.ReleaseDevice(); };

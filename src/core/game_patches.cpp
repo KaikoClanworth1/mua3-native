@@ -1,5 +1,6 @@
 #include "core/game_patches.h"
 
+#include <cstdlib>
 #include <cstring>
 
 #include <algorithm>
@@ -23,6 +24,9 @@ constexpr u8 kMainBuildId[8] = {0xe8, 0x53, 0xc4, 0x4f, 0xdf, 0x18, 0xb8, 0x8f};
 // code is built from the patched words); only the literal slots they load from depend on fps_target.
 constexpr u64 kMinDeltaTable = 0x19f33d8; // float[2] {1/60, 1/30}: minimum frame delta per interval
 
+constexpr u64 kAspect = 0x1865ed4; // float 16/9
+float g_aspect = 0;
+
 bool Patch32(Memory& mem, u64 addr, u32 expect, u32 value, const char* what) {
     const u32 cur = mem.Read<u32>(addr);
     if (cur != expect) {
@@ -41,6 +45,8 @@ u32 FloatBits(float f) {
 
 } // namespace
 
+float GameAspect() { return g_aspect; }
+
 void ApplyGamePatches(Memory& mem, const std::string& module, u64 base, std::span<const u8> build_id, const Config& cfg) {
     if (module != "main" || build_id.size() < 8 || std::memcmp(build_id.data(), kMainBuildId, 8) != 0)
         return;
@@ -55,6 +61,21 @@ void ApplyGamePatches(Memory& mem, const std::string& module, u64 base, std::spa
         if (mem.Read<u32>(base + p.site) != p.original) {
             LOG_WARN("Patch", "frame rate: unexpected code at main+{:#x}; no patches", p.site);
             return;
+        }
+    }
+    // Screen shape. The game loads 16:9 from one constant in 13 places (cameras and screen maths); on a wider window
+    // it gets the window's shape instead, and the frame (still 1920x1080 units to the game) is shown stretched to
+    // that shape, so the 3D view is wider instead of having bars at the sides. MUA3_ASPECT=<w/h> forces a shape.
+    {
+        float asp = 0;
+        if (const char* e = std::getenv("MUA3_ASPECT"); e && *e)
+            asp = float(std::atof(e));
+        else if (cfg.ultrawide && cfg.height > 0 && cfg.width * 9 > cfg.height * 16 + cfg.height / 4)
+            asp = float(cfg.width) / float(cfg.height);
+        asp = std::min(asp, 32.0f / 9.0f);
+        if (asp > 16.0f / 9.0f + 0.01f && Patch32(mem, base + kAspect, FloatBits(16.0f / 9.0f), FloatBits(asp), "aspect ratio")) {
+            g_aspect = asp;
+            LOG_INFO("Patch", "wide screen: the game draws for {:.3f}:1 instead of 16:9", asp);
         }
     }
     const int fps = std::max(cfg.fps_target, 30);

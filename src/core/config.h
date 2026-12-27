@@ -20,6 +20,7 @@ struct Config {
     int height = 1080;
     bool fullscreen = false;
     bool borderless = true;
+    bool ultrawide = true; // a window wider than 16:9 gets a wider view instead of bars (game_patches.cpp)
     bool vsync = true;
     int resolution_scale = 0; // internal render scale; 0 = auto from the output size
     int fps_limit = 60;

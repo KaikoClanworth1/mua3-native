@@ -4155,6 +4155,7 @@ void D3D11Renderer::Draw() {
     }
     // ---- per stage resources
     Prof(kProfResources);
+    bool samples_screen = false; // (wide screen: this draw's pixel shader samples a screen-sized render target)
     auto bind_stage = [&](HostShader* s, u32 stage_index, bool is_vs) {
         // constant buffers
         Prof(kProfCbufs);
@@ -4288,6 +4289,10 @@ void D3D11Renderer::Draw() {
                          FindSurfaceByGpu(tic.Address()) ? "(render target)" : "");
             drv.swizzle[t.slot][0] = swz;
             drv.swizzle[t.slot][1] = TextureScale(tic.Address(), t.dim == shader::TexDim::Tex2D && !t.array);
+            // Wide screen: a draw that samples a screen-sized render target fills the screen (composite, blur, fade).
+            if (ui_squeeze_ > 0 && !is_vs)
+                if (const Surface* rt = FindSurfaceByGpu(tic.Address()); rt && rt->screen_like)
+                    samples_screen = true;
             // The composite into a presented target (HUD at its own resolution): a frame-sized scene target sampled
             // there is replaced by its upscaled copy, which has the presented target's scale.
             if (hud_scale_ && colors[0] && colors[0]->scale3 == hud_scale_ && present_vas_.count(colors[0]->gpu_va))
@@ -4334,6 +4339,23 @@ void D3D11Renderer::Draw() {
     bind_stage(vs, 0, true);
     if (ps)
         bind_stage(ps, 4, false);
+    // Wide screen (the game draws its 16:9 layout stretched to the window's shape): the HUD and menus, drawn
+    // straight into a presented target, are squeezed back to their own shape in the middle of the screen.
+    if (ui_squeeze_ > 0 && !samples_screen && colors[0] && present_vas_.count(colors[0]->gpu_va)) {
+        const float k = ui_squeeze_, tw = float(colors[0]->width) * float(colors[0]->scale3) / 3.0f, off = tw * (1 - k) / 2;
+        D3D11_VIEWPORT vp = pipe_.vp;
+        vp.TopLeftX = vp.TopLeftX * k + off;
+        vp.Width *= k;
+        pipe_.vp = vp;
+        ctx_->RSSetViewports(1, &vp);
+        D3D11_RECT sr = pipe_.scissor;
+        if (sr.right < 16384) {
+            sr.left = LONG(float(sr.left) * k + off);
+            sr.right = LONG(float(sr.right) * k + off + 0.999f);
+            pipe_.scissor = sr;
+            ctx_->RSSetScissorRects(1, &sr);
+        }
+    }
     if (vel_candidate) {
         // This draw's vertex constant buffers 3..12 are kept for the next frame; a velocity draw gets last frame's
         // (pcb{i}, t51..t60).
