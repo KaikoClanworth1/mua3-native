@@ -137,6 +137,10 @@ public:
     size_t Count() const { return shaders_.size(); }
     std::atomic<u32> failures{0};
     std::atomic<u32> pending{0};
+    // The setup's shader step on a PC that compiles on demand in game (set before Prewarm): only the programs known from
+    // play (UsedPrograms, this install's stage lists) and every compute program; the rest compile at their first use.
+    bool used_only = false;
+    u32 used_ready = 0, left_for_first_use = 0; // (Prewarm with used_only: vertex / pixel programs taken, left out)
     std::atomic<u32> prewarm_total{0}; // shaders Prewarm queued this launch (progress UI: pending of these)
     std::atomic<u64> translate_ns{0}, compile_ns{0}, create_ns{0}, cache_hits{0}, info_hits{0}, text_hits{0}; // where the time went
     std::atomic<u64> slow_ns{0}, slow_max_ns{0}; // out-of-process FXC builds (loop shaders): worker time, longest one

@@ -48,18 +48,10 @@ DWORD ServerPriority() {
     const DWORD own = g_setup_children ? GetPriorityClass(GetCurrentProcess()) : 0; // (0: the call failed)
     return own ? own : BELOW_NORMAL_PRIORITY_CLASS;
 }
-// FXC flags for loop shaders. D3DCOMPILE_SKIP_OPTIMIZATION on small machines (Wine, or 8 logical CPUs or fewer: the
-// test that picks On demand, by the machine's CPU count rather than this process's affinity, so a compile server or a
-// test run on part of the CPUs builds the same bytecode): FXC's optimiser spends ~75% of a cold compile on the ~1,200
-// loop shaders (11 s each under load, 1.5 s without it), a cold setup build 102 -> 35 min on a Steam Deck (300 s of
-// combat with 0 hitches, the same memory) and 1,978 -> 815 s on a PC. Windows desktops keep OPTIMIZATION_LEVEL1:
-// NVIDIA ch8 A/B pairs had skipped bytecode slightly worse on first-use frames and memory growth (2 pairs, noisy).
-// MUA3_FXC_SKIPOPT_LOOPS=1 / 0 forces either (the bytecode keys do not record it: a pack keeps whichever it has; both
-// are valid). The compile server and one-shot children decide the same way (or inherit the variable).
-bool SkipLoopOptimisation() {
-    static const bool skip = [] {
-        if (const char* e = std::getenv("MUA3_FXC_SKIPOPT_LOOPS"); e && (*e == '0' || *e == '1'))
-            return *e == '1';
+// Wine (Steam Deck), or 8 logical CPUs or fewer: the test that picks On demand, by the machine's CPU count rather than
+// this process's affinity, so a compile server or a test run on part of the CPUs builds the same bytecode.
+bool SmallMachine() {
+    static const bool small_pc = [] {
         DWORD_PTR mask = 0, sys = 0;
         const unsigned cpus = GetProcessAffinityMask(GetCurrentProcess(), &mask, &sys)
                                   ? unsigned(std::popcount(u64(sys)))
@@ -67,6 +59,21 @@ bool SkipLoopOptimisation() {
         const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
         const bool wine = ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
         return wine || (cpus && cpus <= 8);
+    }();
+    return small_pc;
+}
+// FXC flags for loop shaders. D3DCOMPILE_SKIP_OPTIMIZATION on small machines: FXC's optimiser spends ~75% of a cold
+// compile on the ~1,200 loop shaders (11 s each under load, 1.5 s without it), a cold setup build 102 -> 35 min on a
+// Steam Deck (300 s of combat with 0 hitches, the same memory) and 1,978 -> 815 s on a PC. Windows desktops keep
+// OPTIMIZATION_LEVEL1: NVIDIA ch8 A/B pairs had skipped bytecode slightly worse on first-use frames and memory growth
+// (2 pairs, noisy). MUA3_FXC_SKIPOPT_LOOPS=1 / 0 forces either (the bytecode keys do not record it: a pack keeps
+// whichever it has; both are valid). The compile server and one-shot children decide the same way (or inherit the
+// variable).
+bool SkipLoopOptimisation() {
+    static const bool skip = [] {
+        if (const char* e = std::getenv("MUA3_FXC_SKIPOPT_LOOPS"); e && (*e == '0' || *e == '1'))
+            return *e == '1';
+        return SmallMachine();
     }();
     return skip;
 }
@@ -3038,6 +3045,10 @@ HostShader* ShaderCache::Get(shader::Stage stage, const u8* code, size_t size, c
         return raw;
     }
     new_programs++;
+    // A draw waits for this one: not prepared by the setup or an earlier run (one line per program and install; a
+    // candidate for used_programs.inc)
+    if (!setup_ && !anticipating_ && stage != shader::Stage::Compute && !HasBytecodeFor(hash, stage))
+        LOG_INFO("Shader", "{} {:016x}: not prepared ahead, compiled at its first use", StageTag(stage), hash);
     HostShader* s = Queue(stage, hash, code, size, opt, false, true); // (the worker writes it to the dump and pack)
     return s;
 }
@@ -3649,12 +3660,30 @@ void ShaderCache::Prewarm() {
             if (stages >= 3 && k * 2 >= stages)
                 boot_set.insert(h);
     }
+    // The setup on a small PC: the programs known from play, and all compute programs (the direct backend's milliseconds
+    // here, but up to a minute in an AMD driver at first dispatch). The others stay in shader_dump / the pack.
+    std::unordered_set<u64> used;
+    if (used_only) {
+        for (const u64 h : shader::UsedPrograms())
+            used.insert(h);
+        for (const auto& [name, set] : stage_programs_)
+            used.insert(set.begin(), set.end());
+    }
+    used_ready = left_for_first_use = 0;
     u32 folded = 0, background = 0;
     std::vector<u64> later; // (by stage: not resident now)
     for (const u64 hash : order) {
         if (staged_ && !boot_set.count(hash)) {
             later.push_back(hash);
             continue;
+        }
+        if (auto f = known_files_.find(hash); used_only && f != known_files_.end() && f->second.stage != 2) {
+            if (!used.count(hash)) {
+                left_for_first_use += !HasBytecodeFor(hash, f->second.stage == 0 ? shader::Stage::Vertex : shader::Stage::Fragment);
+                folded += !carried_prog_.empty() && QueueKnown(hash, false, &read_ahead);
+                continue;
+            }
+            used_ready++;
         }
         const u64 t0 = tick();
         if (QueueKnown(hash, true, &read_ahead))
@@ -3703,6 +3732,8 @@ void ShaderCache::Prewarm() {
             }
         }
     }
+    if (used_only) // (a program left out leaves its variants out)
+        std::erase_if(prewarm_variants_, [&](const std::pair<u64, VariantKey>& pv) { return !shaders_.count(pv.first); });
     if (staged_) // (a variant waits for its base's stage)
         std::erase_if(prewarm_variants_, [&](const std::pair<u64, VariantKey>& pv) {
             if (prepared_.count(pv.first))
@@ -4130,8 +4161,17 @@ int BuildShadersAhead(const fs::path& game_dir) {
             workers = std::min(workers, unsigned(std::atoi(e)));
         workers = std::max(workers, 1u);
         ShaderCache& cache = *new ShaderCache(dev.Get(), workers);
+        // A small PC compiles on demand in game, so only what play has used is prepared here (~500 of ~3,900 shaders: a
+        // few minutes instead of up to an hour); any other PC would compile the rest during the first launch, so it
+        // gets all of them now. MUA3_SETUP_SHADERS=used / all forces either.
+        cache.used_only = SmallMachine();
+        if (const char* e = std::getenv("MUA3_SETUP_SHADERS"); e && *e)
+            cache.used_only = std::string_view(e) == "used";
         cache.Prewarm();
         total = cache.prewarm_total;
+        if (cache.used_only)
+            say(fmt::format("Preparing the shaders the game is known to use ({} of {}). Any other is prepared when it first "
+                            "appears in the game.", cache.used_ready, cache.used_ready + cache.left_for_first_use));
         say(fmt::format("Compiling {} shaders with {} workers ({} CPUs, {:.1f} GB available{}; loop shaders {})...",
                         total, workers, cpus, double(ms.ullAvailPhys) / (1ull << 30), UnderWine() ? ", Wine" : "",
                         SkipLoopOptimisation() ? "unoptimised" : "optimised"));
@@ -4149,6 +4189,8 @@ int BuildShadersAhead(const fs::path& game_dir) {
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         say(fmt::format("Shaders ready: {} programs and variants ({} prepared, {} cannot be translated) in {:.0f} s",
                         count, total, failed, s));
+        if (cache.used_only)
+            say(fmt::format("Left for their first use: {} shaders", cache.left_for_first_use));
         // 5. the graphics driver's own shader cache. The driver turns this bytecode into GPU code at a shader's first
         // use (~0.1 s each cold, several seconds for a new area's shaders) and keeps the result on disk: creating
         // every object once here, and waiting for its compiler threads, makes the first launch use warm entries.

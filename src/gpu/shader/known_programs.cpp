@@ -10,10 +10,12 @@ namespace {
 // `shadertool --known` merges into (adds what the dump has, keeps what it lists), so lists from other machines (a Steam
 // Deck's chapter chain) survive a regeneration of known_programs.inc.
 #include "gpu/shader/known_variants_gmem.inc"
+#include "gpu/shader/used_programs.inc"
 } // namespace
 
 std::span<const char* const> KnownFiles() { return kFiles; }
 std::span<const KnownProgram> KnownPrograms() { return kPrograms; }
+std::span<const u64> UsedPrograms() { return kUsed; }
 std::span<const KnownVariant> KnownVariants() {
     static const std::vector<KnownVariant> all = [] {
         std::vector<KnownVariant> v(std::begin(kVariants), std::end(kVariants));

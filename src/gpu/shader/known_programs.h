@@ -37,5 +37,7 @@ struct KnownVariant {
 std::span<const char* const> KnownFiles();
 std::span<const KnownProgram> KnownPrograms();
 std::span<const KnownVariant> KnownVariants();
+// The programs the game has drawn with in play (hashes), of the ~3,900 it ships: used_programs.inc.
+std::span<const u64> UsedPrograms();
 
 } // namespace gpu::shader
