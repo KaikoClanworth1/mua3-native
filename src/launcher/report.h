@@ -19,6 +19,16 @@ struct Crash {
 };
 std::optional<Crash> NewestCrash();
 
+// Whether this PC is likely to run the game, from its graphics card (by family), memory and processor.
+struct Hardware {
+    enum class Level { Ok, Unknown, Weak }; // known to run it / not tested / we doubt it can
+    Level level = Level::Ok;
+    std::string device; // the graphics card it is about
+    std::string text;   // what to tell the player (empty when Ok)
+};
+Hardware CheckHardware();
+Hardware::Level ClassifyGpu(const std::string& name);
+
 // What goes in the zip (shown to the player before it is made).
 struct Item {
     fs::path path;   // on disk

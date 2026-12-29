@@ -637,6 +637,13 @@ void FilesPage(Wizard& w) {
     }
     Dim(w.repair ? "Add an update or DLC, or build the game again. Your saves and settings stay."
                  : "Pick your game files and where the game goes. Setup builds a native PC version from them, once.");
+    // (said before the long build: this PC's graphics card, memory and processor against what the game needs)
+    static const report::Hardware hw = report::CheckHardware();
+    if (hw.level != report::Hardware::Level::Ok) {
+        ImGui::PushStyleColor(ImGuiCol_Text, V(hw.level == report::Hardware::Level::Weak ? col::red : col::amber));
+        ImGui::TextWrapped("%s%s", hw.text.c_str(), w.repair ? "" : " You can still build it.");
+        ImGui::PopStyleColor();
+    }
     ImGui::Dummy(S(1, 6));
 
     // -- game files
@@ -2779,6 +2786,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         setup::SaveInstalled(in);
         for (auto& r : placed)
             Out("placed " + r);
+        return 0;
+    }
+    if (args.size() >= 1 && args[0] == L"--test-hardware") { // developer test: this PC's check, then each name given
+        const auto word = [](report::Hardware::Level l) {
+            return l == report::Hardware::Level::Ok ? "ok" : l == report::Hardware::Level::Unknown ? "unknown" : "weak";
+        };
+        const report::Hardware hw = report::CheckHardware();
+        Out(fmt::format("this PC: {} | {} | {}", word(hw.level), hw.device, hw.text));
+        for (size_t i = 1; i < args.size(); i++) {
+            const std::string n(args[i].begin(), args[i].end()); // (card names are ASCII)
+            Out(fmt::format("{}: {}", n, word(report::ClassifyGpu(n))));
+        }
         return 0;
     }
     if (args.size() == 1 && args[0] == L"--check-tools") { // the C++ tools step of the build alone, a few seconds

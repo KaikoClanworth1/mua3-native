@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <intrin.h>
@@ -179,6 +181,141 @@ std::optional<Crash> NewestCrash() {
     return best;
 }
 
+namespace {
+// The graphics cards of this PC (no software renderers), one entry per card.
+struct Adapter {
+    std::string name;
+    u64 vram_mb = 0;
+    std::string driver;
+};
+std::vector<Adapter> Adapters() {
+    std::vector<Adapter> out;
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+        return out;
+    IDXGIAdapter1* a = nullptr;
+    std::vector<LUID> seen;
+    for (UINT i = 0; factory->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
+        DXGI_ADAPTER_DESC1 d{};
+        a->GetDesc1(&d);
+        const bool dup = std::any_of(seen.begin(), seen.end(), [&](const LUID& l) {
+            return l.LowPart == d.AdapterLuid.LowPart && l.HighPart == d.AdapterLuid.HighPart;
+        });
+        seen.push_back(d.AdapterLuid);
+        LARGE_INTEGER drv{};
+        a->CheckInterfaceSupport(__uuidof(IDXGIDevice), &drv);
+        a->Release();
+        if (dup || (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) // (the same adapter is listed once per output on some systems)
+            continue;
+        char name[128]{};
+        WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, name, sizeof(name), nullptr, nullptr);
+        Adapter g{name, u64(d.DedicatedVideoMemory >> 20),
+                  fmt::format("{}.{}.{}.{}", HIWORD(drv.HighPart), LOWORD(drv.HighPart), HIWORD(drv.LowPart), LOWORD(drv.LowPart))};
+        if (std::none_of(out.begin(), out.end(), [&](const Adapter& o) { return o.name == g.name && o.driver == g.driver; }))
+            out.push_back(g); // (one line per card)
+    }
+    factory->Release();
+    return out;
+}
+
+// The first number of 3 digits or more after `key` in `s` (both lower case); 0 if none.
+int ModelNumber(const std::string& s, const char* key) {
+    size_t i = s.find(key);
+    if (i == std::string::npos)
+        return 0;
+    for (i += std::strlen(key); i < s.size(); i++) {
+        if (!std::isdigit(static_cast<unsigned char>(s[i])))
+            continue;
+        size_t j = i;
+        int n = 0;
+        while (j < s.size() && std::isdigit(static_cast<unsigned char>(s[j])))
+            n = n * 10 + (s[j++] - '0');
+        if (j - i >= 3)
+            return n;
+        i = j;
+    }
+    return 0;
+}
+
+} // namespace
+
+// By family, from what players have reported and what we have run ourselves. Ok: families the game is known to run on.
+// Weak: far below what it needs (Intel HD Graphics 520: about 10 fps, and its driver crashed on the game's shaders).
+// Everything else: Unknown.
+Hardware::Level ClassifyGpu(const std::string& name) {
+    using L = Hardware::Level;
+    std::string s = name;
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    auto has = [&](const char* t) { return s.find(t) != std::string::npos; };
+    if (has("nvidia") || has("geforce") || has("quadro")) {
+        if (has("rtx"))
+            return L::Ok;
+        if (const int n = ModelNumber(s, "gtx"))
+            return n >= 1050 || (n >= 950 && n < 1000) ? L::Ok : L::Unknown; // (GTX 950 and up, 10 and 16 series)
+        if (const int n = ModelNumber(s, "gt "))
+            return n >= 1030 ? L::Unknown : L::Weak; // (GT 710, 730, ...)
+        return L::Unknown;
+    }
+    if (has("intel")) {
+        if (has("arc") || has("iris(r) xe") || has("iris xe"))
+            return L::Unknown;
+        if (has("hd graphics") || has("uhd graphics") || has("iris"))
+            return L::Weak;
+        return L::Unknown;
+    }
+    if (has("amd") || has("radeon") || has("ati ")) {
+        if (has("vangogh") || has("custom gpu 0405") || has("custom gpu 0932")) // (Steam Deck)
+            return L::Ok;
+        if (const int n = ModelNumber(s, "rx"))
+            return n >= 460 ? L::Ok : L::Unknown; // (RX 460 and up, 5000 to 9000 series)
+        if (has("radeon hd") || has("radeon(tm) hd"))
+            return L::Weak;
+        return L::Unknown; // (integrated Radeon graphics, R5 / R7 / R9, FirePro: not tested)
+    }
+    return L::Unknown;
+}
+
+Hardware CheckHardware() {
+    using L = Hardware::Level;
+    Hardware h;
+    std::vector<std::string> names;
+    if (const char* t = std::getenv("MUA3_HW_TEST")) // tests and screenshots: this card instead of the PC's
+        names.push_back(t);
+    else
+        for (const auto& g : Adapters())
+            names.push_back(g.name);
+    if (names.empty()) {
+        h.level = L::Weak;
+        h.text = "No graphics card was found. We doubt this PC can run the game.";
+        return h;
+    }
+    // (the best card counts: a laptop has an integrated one next to its real one)
+    auto rank = [](L l) { return l == L::Ok ? 2 : l == L::Unknown ? 1 : 0; };
+    h.level = L::Weak;
+    for (const auto& n : names)
+        if (const L l = ClassifyGpu(n); h.device.empty() || rank(l) > rank(h.level))
+            h.level = l, h.device = n;
+    if (h.level == L::Weak)
+        h.text = h.device + ": we doubt this graphics card can run the game. Expect it to be very slow or to crash.";
+    else if (h.level == L::Unknown)
+        h.text = h.device + ": we haven't tested this graphics card. The game may not work, or may run slowly.";
+    MEMORYSTATUSEX ms{sizeof(ms)};
+    GlobalMemoryStatusEx(&ms);
+    SYSTEM_INFO si;
+    GetNativeSystemInfo(&si);
+    const double gb = ms.ullTotalPhys / 1073741824.0;
+    std::string more;
+    if (gb < 7.0)
+        more = fmt::format("This PC has {:.0f} GB of memory: we doubt that is enough for the game.", gb);
+    else if (si.dwNumberOfProcessors < 4)
+        more = fmt::format("This PC's processor has {} threads: we doubt that is enough for the game.", si.dwNumberOfProcessors);
+    if (!more.empty() && !std::getenv("MUA3_HW_TEST")) {
+        h.text = h.level == L::Weak ? h.text + " " + more : more;
+        h.level = L::Weak;
+    }
+    return h;
+}
+
 std::string SystemInfo() {
     std::string s;
     // Windows (RtlGetVersion: the real version, not a compatibility shim's)
@@ -201,34 +338,11 @@ std::string SystemInfo() {
     GlobalMemoryStatusEx(&ms);
     s += fmt::format("Memory {:.1f} GB ({:.1f} GB free)\n", ms.ullTotalPhys / 1073741824.0, ms.ullAvailPhys / 1073741824.0);
     // GPUs and driver versions
-    IDXGIFactory1* factory = nullptr;
-    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-        IDXGIAdapter1* a = nullptr;
-        std::vector<LUID> seen;
-        for (UINT i = 0; factory->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
-            DXGI_ADAPTER_DESC1 d{};
-            a->GetDesc1(&d);
-            const bool dup = std::any_of(seen.begin(), seen.end(), [&](const LUID& l) {
-                return l.LowPart == d.AdapterLuid.LowPart && l.HighPart == d.AdapterLuid.HighPart;
-            });
-            seen.push_back(d.AdapterLuid);
-            if (dup) { // (the same adapter is listed once per output on some systems)
-                a->Release();
-                continue;
-            }
-            LARGE_INTEGER drv{};
-            a->CheckInterfaceSupport(__uuidof(IDXGIDevice), &drv);
-            char name[128]{};
-            WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, name, sizeof(name), nullptr, nullptr);
-            const std::string line = fmt::format("GPU {} ({} MB), driver {}.{}.{}.{}\n", name, d.DedicatedVideoMemory >> 20,
-                                                 HIWORD(drv.HighPart), LOWORD(drv.HighPart), HIWORD(drv.LowPart),
-                                                 LOWORD(drv.LowPart));
-            if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && s.find(line) == std::string::npos) // (one line per card)
-                s += line;
-            a->Release();
-        }
-        factory->Release();
-    }
+    for (const Adapter& g : Adapters())
+        s += fmt::format("GPU {} ({} MB), driver {}\n", g.name, g.vram_mb, g.driver);
+    const Hardware hw = CheckHardware();
+    if (hw.level != Hardware::Level::Ok)
+        s += "Hardware check: " + hw.text + "\n";
     return s;
 }
 

@@ -890,7 +890,10 @@ void InfoRow(ImDrawList* dl, float x0, float x1, float& y, const char* label, co
 void PlaySection(ImDrawList* dl, const Layout& L, bool activate) {
     const bool exe = fs::exists(g.dir / "mua3.exe");
     const float banner = UpdateBannerHeight();
-    const ImVec2 a(L.x1 - U(520), L.y0 + U(56)), b(L.x1, L.y0 + U(56) + U(g.ended.empty() ? 426 : 500) + banner);
+    // (this PC's graphics card, memory and processor against what the game needs: said once, where PLAY is)
+    static const report::Hardware hw = report::CheckHardware();
+    const float hw_h = hw.level == report::Hardware::Level::Ok ? 0.0f : U(78);
+    const ImVec2 a(L.x1 - U(520), L.y0 + U(56)), b(L.x1, L.y0 + U(56) + U(g.ended.empty() ? 426 : 500) + banner + hw_h);
     Card(dl, a, b);
     const float x0 = a.x + U(34), x1 = b.x - U(34);
     float y = a.y + U(28);
@@ -933,6 +936,17 @@ void PlaySection(ImDrawList* dl, const Layout& L, bool activate) {
                                             g.cfg.fullscreen ? "Fullscreen" : "Windowed", g.cfg.fps_target);
     InfoRow(dl, x0, x1, y, "DISPLAY", display, col::text);
     y += U(24);
+    if (hw_h > 0) {
+        const bool weak = hw.level == report::Hardware::Level::Weak;
+        const ImVec2 ha(x0, y), hb(x1, y + U(62));
+        dl->AddRectFilled(ha, hb, weak ? IM_COL32(120, 30, 24, 120) : IM_COL32(110, 76, 20, 110));
+        dl->AddRect(ha, hb, Alpha(weak ? col::red : col::amber, 170));
+        Font f(g_body, 13);
+        ImGui::PushClipRect(ha, hb, true);
+        dl->AddText(nullptr, 0, ImVec2(ha.x + U(12), ha.y + U(7)), col::text, hw.text.c_str(), nullptr, hb.x - ha.x - U(24));
+        ImGui::PopClipRect();
+        y += U(78);
+    }
     if (!g.ended.empty()) {
         const ImVec2 ea(x0, y), eb(x1, y + U(58));
         dl->AddRectFilled(ea, eb, IM_COL32(120, 30, 24, 120));
