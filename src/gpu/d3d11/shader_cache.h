@@ -52,6 +52,7 @@ struct HostShader {
     bool alpha_cut = false;
     ComPtr<ID3D11ComputeShader> cs;
     ComPtr<ID3D11ComputeShader> cs_ref; // MUA3_DXBC_VERIFY: the same kernel compiled by FXC, for A/B checks
+    bool dispatched = false;            // run at least once (the crash files' note; GPU thread)
     bool direct_dxbc = false;           // compiled by the FXC-free backend
     // Vertex / pixel: the direct backend's bytecode, built in Build before it decides on the slow FXC queue (empty:
     // not tried yet, or it could not build this one and FXC does).

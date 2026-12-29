@@ -21,6 +21,7 @@
 #include <dxgi1_4.h>
 #include <d3dcompiler.h>
 
+#include "common/crash.h"
 #include "core/hle/hud.h"
 #include "core/memory.h"
 #include "core/system.h"
@@ -2745,6 +2746,10 @@ void D3D11Renderer::Dispatch(const ComputeLaunch& l) {
     }
     static common::U64Map<int> logged;
     const int nth = logged[key]++;
+    if (!cs->dispatched) { // (some drivers compile it only now)
+        cs->dispatched = true;
+        common::NoteFirstDispatch(cs->hash);
+    }
     const bool log = nth < 2; // (every 600th as well wrote ~10 lines a second from this thread)
     if (log)
         LOG_INFO("Renderer", "dispatch {:#x} cs {:016x} grid {}x{}x{} block {}x{}x{} shared {:#x}", prog, cs->hash, grid[0], grid[1],

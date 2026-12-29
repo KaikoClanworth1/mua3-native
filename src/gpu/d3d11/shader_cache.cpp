@@ -10,6 +10,7 @@
 #include <sstream>
 #include <shared_mutex>
 #include "gpu/d3d11/shader_cache.h"
+#include "common/crash.h"
 #include "core/system.h"
 #include "gpu/dxbc/dxbc.h"
 #include "gpu/gpu.h"
@@ -39,11 +40,14 @@ namespace {
 bool g_quiet_loader = false;
 // MUA3_SHADER_TIMES=<file>: how the worker's current shader got its bytecode (Compile sets it, Build writes the line)
 thread_local const char* t_path = "";
-// FXC children (compile server, one-shot): below normal in game (the game's threads first), normal in the setup's
-// shader step, where its in-process workers run at normal priority too (below normal there, the children only got
-// the CPU when the in-process work ran out: a 7 s loop shader took ~100 s)
+// FXC children (compile server, one-shot): below normal in game (the game's threads first), this process's own class in
+// the setup's shader step, where its in-process workers have it too (with the children below them, those only got the
+// CPU when the in-process work ran out: a 7 s loop shader took ~100 s). The setup starts the step below normal.
 bool g_setup_children = false;
-DWORD ServerPriority() { return g_setup_children ? NORMAL_PRIORITY_CLASS : BELOW_NORMAL_PRIORITY_CLASS; }
+DWORD ServerPriority() {
+    const DWORD own = g_setup_children ? GetPriorityClass(GetCurrentProcess()) : 0; // (0: the call failed)
+    return own ? own : BELOW_NORMAL_PRIORITY_CLASS;
+}
 // FXC flags for loop shaders. D3DCOMPILE_SKIP_OPTIMIZATION on small machines (Wine, or 8 logical CPUs or fewer: the
 // test that picks On demand, by the machine's CPU count rather than this process's affinity, so a compile server or a
 // test run on part of the CPUs builds the same bytecode): FXC's optimiser spends ~75% of a cold compile on the ~1,200
@@ -1563,6 +1567,7 @@ bool ShaderCache::Compile(HostShader& s, const std::string& hlsl, std::string& e
             HRESULT hr;
             {
                 std::shared_lock dl(device_mutex_);
+                const common::DriverShaderNote note("cs", s.hash, blob.size());
                 hr = TestDeviceLost() ? DXGI_ERROR_DEVICE_REMOVED
                                       : dev_->CreateComputeShader(blob.data(), blob.size(), nullptr, &s.cs);
                 if (SUCCEEDED(hr))
@@ -1804,6 +1809,7 @@ bool ShaderCache::CreateObject(HostShader& s, const std::vector<u8>& blob, std::
     t_device_lost = false;
     std::shared_lock dl(device_mutex_); // (ResetDevice swaps the device only between creations)
     const auto k0 = std::chrono::steady_clock::now(); // the driver builds its native code here
+    const common::DriverShaderNote note(StageTag(s.stage), s.hash, blob.size());
     if (TestDeviceLost())
         hr = DXGI_ERROR_DEVICE_REMOVED;
     else if (s.stage == shader::Stage::Vertex)
@@ -1859,6 +1865,7 @@ ID3D11PixelShader* ShaderCache::WithAlphaTest(HostShader* s) {
         if (s->dxbc.empty())
             GetBytecode(*s, s->dxbc);
         std::shared_lock dl(device_mutex_);
+        const common::DriverShaderNote note("ps", s->hash, s->dxbc.size());
         if (FAILED(dev_->CreatePixelShader(s->dxbc.data(), s->dxbc.size(), nullptr, &s->ps_alpha)))
             return s->ps.Get(); // (the device is gone; the draw is dropped with it)
         if (const u32 n = ++alpha_kept_count; n == 1 || n == 100 || n == 1000)
@@ -1944,6 +1951,7 @@ void ShaderCache::ResetDevice(ID3D11Device* dev) {
             if (!s.cs && !was_lost)
                 continue; // not built yet (its worker creates it on the new device) or failed
             s.cs.Reset();
+            const common::DriverShaderNote note("cs", hash, s.dxbc.size());
             const HRESULT hr = s.dxbc.empty() ? E_FAIL
                                               : dev_->CreateComputeShader(s.dxbc.data(), s.dxbc.size(), nullptr, &s.cs);
             if (SUCCEEDED(hr)) {
@@ -2234,6 +2242,7 @@ u32 ShaderCache::WarmDriverCache(u32* already_warm) {
             had++;
             continue;
         }
+        const common::DriverShaderNote note(StageTag(s.stage), hash, s.dxbc.size());
         if (s.stage == shader::Stage::Vertex) {
             ComPtr<ID3D11VertexShader> o;
             dev_->CreateVertexShader(s.dxbc.data(), s.dxbc.size(), nullptr, &o);
@@ -2309,8 +2318,12 @@ u32 ShaderCache::WarmDriverCache(u32* already_warm) {
             say(fmt::format("Preparing compute programs in the graphics driver: {} of {} ({:.0f} s so far)...",
                             kernels + 1, to_do, std::chrono::duration<double>(k0 - c0).count()));
         ComPtr<ID3D11ComputeShader> cs = s.cs;
-        if (!cs && FAILED(dev_->CreateComputeShader(s.dxbc.data(), s.dxbc.size(), nullptr, &cs)))
-            continue;
+        if (!cs) {
+            const common::DriverShaderNote note("cs", hash, s.dxbc.size());
+            if (FAILED(dev_->CreateComputeShader(s.dxbc.data(), s.dxbc.size(), nullptr, &cs)))
+                continue;
+        }
+        common::NoteFirstDispatch(hash);
         ctx->CSSetShader(cs.Get(), nullptr, 0);
         if (real_dispatch)
             ctx->Dispatch(1, 1, 1);
@@ -2841,7 +2854,9 @@ void ShaderCache::DriverRewarm(std::vector<WarmBlob> blobs, std::string version,
         const u8* b = code.data();
         const u32 n = u32(code.size());
         std::shared_lock dl(device_mutex_);
-        if (DxbcProgramType(b, n) == 1) {
+        const bool vertex = DxbcProgramType(b, n) == 1;
+        const common::DriverShaderNote note(vertex ? "vs bytecode" : "ps bytecode", blobs[i].hash, n);
+        if (vertex) {
             ComPtr<ID3D11VertexShader> o;
             dev_->CreateVertexShader(b, n, nullptr, &o);
         } else {
@@ -4110,6 +4125,9 @@ int BuildShadersAhead(const fs::path& game_dir) {
         }
         if (const char* e = std::getenv("MUA3_SHADER_WORKERS"); e && std::atoi(e) > 0)
             workers = unsigned(std::min(std::atoi(e), 32));
+        // (the setup's worker setting, where the player chose fewer than automatic: a limit, never more than the above)
+        if (const char* e = std::getenv("MUA3_SHADER_WORKERS_MAX"); e && std::atoi(e) > 0)
+            workers = std::min(workers, unsigned(std::atoi(e)));
         workers = std::max(workers, 1u);
         ShaderCache& cache = *new ShaderCache(dev.Get(), workers);
         cache.Prewarm();

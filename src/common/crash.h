@@ -19,6 +19,22 @@ fs::path WriteCrashReport(const std::string& app, _EXCEPTION_POINTERS* ep, const
 void InstallCrashHandler(const std::string& app, std::function<void(const fs::path& summary)> after = {});
 // Moves <name>.log (the previous run's) into logs/<name>_<time>.log, keeping the newest `keep` there.
 void RotateLog(const std::string& name, int keep);
+// What the crash files say about the graphics driver: the shaders last handed to it (still being made, or how long ago
+// they were done) and the compute shaders last run for the first time. A driver also compiles on threads of its own,
+// after our call has returned (Intel, 0.4.15), so the crashing thread's stack alone can't name the shader. Any thread;
+// no locks and no allocation, so a crash in the middle of one is safe.
+class DriverShaderNote { // around one Create*Shader call
+public:
+    DriverShaderNote(const char* stage, u64 hash, size_t bytes); // (stage: a string literal)
+    ~DriverShaderNote();
+    DriverShaderNote(const DriverShaderNote&) = delete;
+    DriverShaderNote& operator=(const DriverShaderNote&) = delete;
+
+private:
+    u64 ticket_;
+    bool compute_;
+};
+void NoteFirstDispatch(u64 hash);
 // "v0.2.1-3-gabcdef" (git describe at build time), or "dev".
 const char* Version();
 

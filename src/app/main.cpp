@@ -820,7 +820,9 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
     // #26: what a player's crash log needs when the game code is built on their PC (its layout can differ from ours):
     // the guest address and its region, the registers, the code bytes at the crash, and the guest thread's PC and stack.
     if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters > 1) {
-        if (const std::string d = core::Sys().Mem().DescribeHost(uintptr_t(er->ExceptionInformation[1])); !d.empty())
+        // (no System while the setup builds the shaders: this handler crashed there and wrote no crash file)
+        if (const std::string d = core::SysIfAny() ? core::Sys().Mem().DescribeHost(uintptr_t(er->ExceptionInformation[1]))
+                                                    : std::string(); !d.empty())
             LOG_ERROR("Crash", "  {}", d);
         const CONTEXT& c = *ep->ContextRecord;
         LOG_ERROR("Crash", "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rbp {:#x} rsp {:#x}", c.Rax, c.Rbx, c.Rcx,

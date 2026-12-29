@@ -851,6 +851,9 @@ bool BuildGame(const Paths& p, int jobs, Progress& prog) {
     // 6. the game's shaders, translated and compiled now so none is built while playing (shader_cache/, made from
     // the player's own install like the game itself). Not fatal: the game builds whatever is missing as it runs.
     stage("Preparing the game's shaders (up to half an hour on a hard disk)");
+    // Fewer workers than automatic (the player's choice, --jobs) limit this step too. An automatic count does not: it
+    // goes by what compiling the game's code needs in memory, this step by what is free now.
+    SetEnvironmentVariableW(L"MUA3_SHADER_WORKERS_MAX", jobs < DefaultJobs() ? std::to_wstring(jobs).c_str() : nullptr);
     if (const int rc = Run(W(Q(p.out_exe) + " --build-shaders " + Q(fs::absolute(p.game_dir))), nullptr, log,
                            BELOW_NORMAL_PRIORITY_CLASS, &prog.cancel);
         rc == 5) // (the harvest found almost none of the game's shader programs: damaged game files)
