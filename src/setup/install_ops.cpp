@@ -771,7 +771,7 @@ std::vector<std::string> Uninstall(const Installed& in, bool keep_saves) {
     // What setup and the game wrote in the install folder. Anything else the player put there stays.
     if (!in.dir.empty() && (fs::exists(in.dir / "mua3.exe", ec) || fs::exists(in.dir / kSetupIni, ec))) {
         for (const char* p : {"mua3.exe", "mua3.exe.new", "mua3.ini", "mua3.ico", "mua3.log", "mua3.pdb", "setup.ini", "game",
-                              "shader_cache", "shader_dump", "logs", "crash", "romfs_index.bin", "launcher.log", ".mod_install", kBuildVersionFile})
+                              "shader_cache", "shader_dump", "logs", "crash", "romfs_index.bin", "launcher.log", "build_shaders.log", ".mod_install", kBuildVersionFile})
             remove_all(in.dir / p);
         // the runtime the setup placed (sdk\runtime: DLLs and their licences), also by name for older setup.ini files
         for (auto& r : in.runtime)
