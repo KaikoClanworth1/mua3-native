@@ -462,21 +462,11 @@ void TitleRefresh(State& s) {
     Original(s, kHTRefresh);
     if (borrow == ~0u)
         return;
-    // the borrowed slot (listed first, in slot order) goes last; positions are by list index: the game's 5, then the
-    // spare panes
+    // the borrowed slot (listed first, in slot order) goes right after OPTIONS, as in the pause menu; positions are
+    // by list index: the game's 5, then the spare panes
     const u64 begin = R64(menu + 0xe0), end = R64(menu + 0xe8);
     const u32 n = u32((end - begin) / kEntrySize);
-    for (u32 k = 0; k + 1 < n; k++) {
-        if (R32(begin + k * kEntrySize) != borrow)
-            continue;
-        u8 e[kEntrySize], rest[kEntrySize * 16];
-        const u32 tail = std::min(n - k - 1, 16u);
-        g_mem->ReadBlock(begin + k * kEntrySize, e, kEntrySize);
-        g_mem->ReadBlock(begin + (k + 1) * kEntrySize, rest, tail * kEntrySize);
-        g_mem->WriteBlock(begin + k * kEntrySize, rest, tail * kEntrySize);
-        g_mem->WriteBlock(begin + (k + tail) * kEntrySize, e, kEntrySize);
-        break;
-    }
+    MoveEntry(begin, end, borrow, kTitleOptions);
     for (u32 i = 0; i < n; i++) {
         const bool spare = i >= kTitleSystemPositions;
         W32(begin + i * kEntrySize + 4, spare ? kCursorSpare : R32(g_main + kTitleSysCursor + 4 * i));
