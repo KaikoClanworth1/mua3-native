@@ -172,18 +172,22 @@ characters the game's fonts already contain); OKAY closes the game cleanly, CANC
 With `MUA3_PAUSE_QUIT=1` the pause menu also gets a QUIT GAME (a borrowed slot, as above; the game's own label).
 The SYSTEM submenu's QUIT GAME still returns to the title screen. `MUA3_MENU_MODS=0` turns all extensions off.
 
-## GRAPHICS in OPTIONS (pause and S.H.I.E.L.D. point menus)
+## GRAPHICS in the pause and S.H.I.E.L.D. point menus
 
-The pause and S.H.I.E.L.D. point menus keep the game's own SYSTEM lists (pause: OPTIONS, TIPS, QUIT GAME;
-S.H.I.E.L.D. point: SAVE, LOAD, OPTIONS, TIPS, QUIT GAME). GRAPHICS is reached from OPTIONS instead: the CONTROLS tab
-(tab 2) ends with a **GRAPHICS** row (see "GRAPHICS" below).
+GRAPHICS is an item of the SYSTEM submenu, right after OPTIONS (since 2026-12-30 again; from 2026-11-13 it was a row
+of OPTIONS > CONTROLS, which players found hard to find).
 
-Why not a SYSTEM item: at a S.H.I.E.L.D. point (+0x17c = 0) the 5 submenu positions are full, and a 6th is out of
-reach: every cursor function bounds the position by 4 before it looks up the cursor animation (table main+0x1a3cac8 =
-`cursor_pos_01..06`, `system_cursor_pos_01..05`; sites 0x6dfc30, 0x6e01e4, 0x6e3668, 0x6e4630, ...), and the pane
-table main+0x1a3cb0c has 5 entries. (In the pause menu a hidden SAVE / LOAD slot could be borrowed; `RenderSystemLabel`
-in menu_label.cpp still draws a label in the SYSTEM submenu's style.) `MUA3_TEST_SHIELD_MENU=1` (test aid) builds the
-pause menu as the S.H.I.E.L.D. point menu.
+- **Pause menu** (OPTIONS, TIPS, QUIT GAME): the hidden SAVE or LOAD slot is borrowed. Its label is drawn over
+  `GText_HERO_gray_out` / `GText_INFINITY_MISSION_gray_out` (`RenderSystemLabel` in menu_label.cpp).
+- **S.H.I.E.L.D. point menu** (SAVE, LOAD, OPTIONS, TIPS, QUIT GAME): the 5 submenu positions are full, and a 6th
+  is out of reach: every cursor function bounds the position by 4 before it looks up the cursor animation (table
+  main+0x1a3cac8 = `cursor_pos_01..06`, `system_cursor_pos_01..05`; sites 0x6dfc30, 0x6e01e4, 0x6e3668, 0x6e4630,
+  ...), and the pane table main+0x1a3cb0c has 5 entries. So TIPS (still in the pause menu) gives its place to
+  GRAPHICS there.
+- Choosing it opens OPTIONS the game's way, flagged as the GRAPHICS page (`graphics::OpenNext`); B closes.
+
+`MUA3_GRAPHICS_IN_OPTIONS=1` (test aid) adds the old GRAPHICS row to OPTIONS > CONTROLS as well.
+`MUA3_TEST_SHIELD_MENU=1` (test aid) builds the pause menu as the S.H.I.E.L.D. point menu.
 
 ## Menu auto-repeat (all menus)
 
@@ -348,7 +352,7 @@ The title screen's SYSTEM submenu (SAVE, LOAD, OPTIONS, TIPS, GALLERY; title men
   A puts it down; the order and switches go to `mods\order.txt` (`hle::mods::SaveOrder`). The info line says "Applies
   after a restart" once anything differs from the launch. No mods: "Put mods in the mods folder next to mua3.exe."
 
-- **From OPTIONS**: tab 2 (CONTROLS) gets a 4th row, GRAPHICS (the game's own string 0x36c4b2): its row table
+- **From OPTIONS** (only with `MUA3_GRAPHICS_IN_OPTIONS=1`): tab 2 (CONTROLS) gets a 4th row, GRAPHICS (the game's own string 0x36c4b2): its row table
   (GOT main+0x218bd40) is copied with one more entry and its row count raised to 4; its row type (main+0x1a634ec
   + 12) is already 0, a button. A on it (Decide, vfunc +0x228) turns the open screen into the pages in place (the
   headers named again through main+0x7c5370, the tab sound); B there (vfunc +0x230, main+0x7c7e40) puts tab 2 back,

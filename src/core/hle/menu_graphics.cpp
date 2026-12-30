@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <chrono>
 #include <mutex>
@@ -915,6 +916,11 @@ void RemoveEntryRow() {
     }
 }
 void AddEntryRow() {
+    // GRAPHICS is an item of the pause and S.H.I.E.L.D. point menus again (menu_mods.cpp); the row is kept as a
+    // test aid only
+    static const bool wanted = [] { const char* e = std::getenv("MUA3_GRAPHICS_IN_OPTIONS"); return e && *e == '1'; }();
+    if (!wanted)
+        return;
     const u64 rows = R64(g_main + kRowsGot);
     const u16 n = g_mem->Read<u16>(g_main + kRowCounts + 2 * kTab);
     if (rows == g_entry_rows && n == kEntryRow + 1)
