@@ -13,5 +13,12 @@ namespace shader {
 // format, so they can all be compiled before they are first drawn. Returns the number of new programs.
 size_t HarvestPrograms(const fs::path& root, const fs::path& out);
 
+// The same for the level files, STAGE/<level>/<level>.pktf.ZL_ under `romfs`: zlib-packed, with ~100 programs that
+// SHADER/ lacks (a level's own materials). `files` counts the files read; `damaged` those that do not unpack.
+size_t HarvestStagePrograms(const fs::path& romfs, const fs::path& out, size_t* files = nullptr, size_t* damaged = nullptr);
+
+// Unpacks a .ZL_ file: u32 unpacked size, then u32 length + zlib stream for each 32 KB. Empty when it is damaged.
+std::vector<u8> UnpackZl(std::span<const u8> file);
+
 } // namespace shader
 } // namespace gpu

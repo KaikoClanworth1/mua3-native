@@ -4019,6 +4019,17 @@ int BuildShadersAhead(const fs::path& game_dir) {
         }
         std::ofstream(marker) << n << "\n";
     }
+    // The levels' own programs, in packed level files. A mark of its own: an install from before this looks once more.
+    if (const fs::path marker = dump / "harvested_stages.txt"; !fs::exists(marker)) {
+        const auto t = std::chrono::steady_clock::now();
+        size_t files = 0, damaged = 0;
+        const size_t n = shader::HarvestStagePrograms(game_dir / "romfs", dump, &files, &damaged);
+        say(fmt::format("{} more found in {} level files in {:.1f} s{}", n, files,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(),
+                        damaged ? fmt::format(" ({} could not be unpacked)", damaged) : std::string()));
+        if (files && !damaged)
+            std::ofstream(marker) << n << "\n";
+    }
     // 2. programs the harvest cannot find (all compute programs, a few vertex/pixel ones): at the locations
     // learned from play, read from this install
     size_t cs_added = 0, cs_known = 0, cs_skipped = 0;
