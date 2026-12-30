@@ -959,6 +959,32 @@ static void StartGpuSampler() {
     }).detach();
 }
 
+// The game's shader programs, looked for at launch when the setup's shader step has not done it: SHADER/ and the packed
+// level files, each with its mark in shader_dump (BuildShadersAhead sets the same ones).
+const fs::path kShadersFound = "shader_dump/harvested.txt", kStageShadersFound = "shader_dump/harvested_stages.txt";
+
+static bool ShadersToFind(const fs::path& game_dir) {
+    std::error_code ec;
+    return (fs::exists(game_dir / "romfs" / "SHADER", ec) && !fs::exists(kShadersFound, ec)) ||
+           (fs::exists(game_dir / "romfs" / "STAGE", ec) && !fs::exists(kStageShadersFound, ec));
+}
+
+static void FindShaders(const fs::path& game_dir) {
+    std::error_code ec;
+    if (const fs::path shaders = game_dir / "romfs" / "SHADER"; fs::exists(shaders, ec) && !fs::exists(kShadersFound, ec)) {
+        const size_t n = gpu::shader::HarvestPrograms(shaders, "shader_dump");
+        std::ofstream(kShadersFound) << n << "\n";
+        LOG_INFO("Shader", "harvested {} shader programs from the game data", n);
+    }
+    if (!fs::exists(kStageShadersFound, ec)) {
+        size_t files = 0, damaged = 0;
+        const size_t n = gpu::shader::HarvestStagePrograms(game_dir / "romfs", "shader_dump", &files, &damaged);
+        if (files && !damaged)
+            std::ofstream(kStageShadersFound) << n << "\n";
+        LOG_INFO("Shader", "harvested {} more from {} level files ({} could not be unpacked)", n, files, damaged);
+    }
+}
+
 int main(int argc, char** argv) {
     SetUnhandledExceptionFilter(CrashFilter);
     std::signal(SIGABRT, [](int) { // fatal stops (Panic, std::terminate) end here
@@ -1024,6 +1050,13 @@ int main(int argc, char** argv) {
     if ((argc == 2 || argc == 3) && std::string(argv[1]) == "--bench-shaders") {
         common::SetLogFile("bench.log");
         return gpu::BenchShaders(argc == 3 ? unsigned(std::atoi(argv[2])) : 0u);
+    }
+    // Developer check: the first launch's search for the game's shaders, alone (`--find-shaders <game dir>`).
+    if (argc == 3 && std::string(argv[1]) == "--find-shaders") {
+        common::SetLogFile("find_shaders.log");
+        LOG_INFO("Shader", "shaders to find: {}", ShadersToFind(fs::u8path(argv[2])));
+        FindShaders(fs::u8path(argv[2]));
+        return 0;
     }
     // Developer check of the motion-vector shader variants: `--test-motion <shader_dump dir> [programs, 0 = all]`.
     if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--test-motion")
@@ -1277,15 +1310,11 @@ int main(int argc, char** argv) {
     g_display = &display;
     // First launch: harvest every shader program the game ships into the prewarm manifest (about 30 s, in the
     // background); the renderer picks them up and compiles them while the intro and menus run.
-    if (const fs::path shaders = cfg.game_dir / "romfs" / "SHADER", marker = "shader_dump/harvested.txt";
-        fs::exists(shaders) && !fs::exists(marker)) {
-        std::thread([shaders, marker, &renderer] {
-            const size_t n = gpu::shader::HarvestPrograms(shaders, "shader_dump");
-            std::ofstream(marker) << n << "\n";
-            LOG_INFO("Shader", "harvested {} shader programs from the game data", n);
+    if (ShadersToFind(cfg.game_dir))
+        std::thread([game_dir = cfg.game_dir, &renderer] {
+            FindShaders(game_dir);
             renderer.Shaders()->RequestRescan();
         }).detach();
-    }
     if (std::getenv("MUA3_SAMPLE_GPU"))
         StartGpuSampler();
     // Test aid: MUA3_DUMP_RT=<seconds> dumps all colour render targets once.
