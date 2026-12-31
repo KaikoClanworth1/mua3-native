@@ -137,12 +137,7 @@ bool System::Load(std::string& error) {
     }
 
     u64 addr = layout::kCodeBase;
-    const char* order[] = {"rtld", "main", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "subsdk4",
-                           "subsdk5", "subsdk6", "subsdk7", "subsdk8", "subsdk9", "sdk"};
-    for (const char* name : order) {
-        auto file = common::ReadFile(exefs / name);
-        if (file.empty())
-            continue;
+    auto map_module = [&](const std::string& name, const std::vector<u8>& file) {
         auto img = loader::LoadNso(file);
         if (!img) {
             error = fmt::format("Failed to load NSO '{}'", name);
@@ -154,14 +149,14 @@ bool System::Load(std::string& error) {
             return false;
         }
         memory_->WriteBlock(addr, img->image.data(), size);
-        ApplyGamePatches(*memory_, name, addr, img->module_id, cfg_);
-        if (std::string_view(name) == "main") // exefs mods: IPS patches of main (docs/mods.md)
+        ApplyGamePatches(*memory_, name.c_str(), addr, img->module_id, cfg_);
+        if (name == "main") // exefs mods: IPS patches of main (docs/mods.md)
             hle::mods::ApplyExefs(*memory_, kernel_->Cpus(), addr, img->text_size, size, img->module_id,
                                   cfg_.game_dir);
         memory_->SetState(addr + img->text_off, common::AlignUp(img->text_size, 0x1000), MS_Code, MP_RX);
         memory_->SetState(addr + img->ro_off, common::AlignUp(img->ro_size, 0x1000), MS_Code, MP_R);
         memory_->SetState(addr + img->data_off, size - img->data_off, MS_CodeData, MP_RW);
-        kernel_->Cpus().ModuleLoaded(name, addr, addr + img->text_off, img->text_size);
+        kernel_->Cpus().ModuleLoaded(name.c_str(), addr, addr + img->text_off, img->text_size);
         LoadedModule mod;
         mod.name = name;
         mod.base = addr;
@@ -175,7 +170,27 @@ bool System::Load(std::string& error) {
         LOG_INFO("Loader", "{:8} at {:#012x}-{:#012x}", name, addr, addr + size);
         modules_.push_back(mod);
         addr += size; // rtld discovers modules by walking QueryMemory, so keep them contiguous
+        return true;
+    };
+    const char* order[] = {"rtld", "main", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "subsdk4",
+                           "subsdk5", "subsdk6", "subsdk7", "subsdk8", "subsdk9", "sdk"};
+    for (const char* name : order) {
+        auto file = common::ReadFile(exefs / name);
+        if (file.empty())
+            continue;
+        if (!map_module(name, file))
+            return false;
     }
+#ifndef __ANDROID__
+    for (const hle::mods::CodeModule& m : hle::mods::CodeModules()) { // the mods' own (docs/mods.md)
+        if (m.base != addr) {
+            error = fmt::format("The mod {} could not be loaded: turn it off on the MODS page", m.mod);
+            return false;
+        }
+        if (!map_module(m.name, m.file))
+            return false;
+    }
+#endif
     if (modules_.empty()) {
         error = "No executable modules found in " + exefs.string();
         return false;

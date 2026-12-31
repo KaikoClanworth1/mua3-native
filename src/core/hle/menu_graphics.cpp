@@ -689,7 +689,8 @@ void BuildModsRows() {
             else {
                 auto it = std::find_if(loaded.begin(), loaded.end(), [&](const mods::Mod& l) { return l.name == m.name; });
                 if (!m.left_out.empty()) {
-                    info = u"Not loaded: its code patch could not be built. See mods.log in the mods folder.";
+                    info = m.left_out.size() < 170 ? U16("Not loaded: " + m.left_out + ".")
+                                                   : u"Not loaded: its code could not be built. See mods.log in the mods folder.";
                 } else if (it == loaded.end() || !it->loaded) {
                     info = u"Not loaded this launch.";
                 } else {

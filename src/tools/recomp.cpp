@@ -1453,6 +1453,7 @@ int main(int argc, char** argv) {
     std::set<u64> noopt_funcs, skip_funcs, nogm_funcs, hugeopt_funcs;
     std::vector<std::string> ips_files;
     std::string module_name;
+    std::set<u64> code_modules;
     int i = 2;
     for (; i + 2 < argc && argv[i][0] != '-'; i += 3) {
         Module m;
@@ -1506,7 +1507,8 @@ int main(int argc, char** argv) {
         else if (k == "--module") { // write only the functions the patches change, as patch module <name>.cpp
             g_module = true;
             module_name = argv[i + 1];
-        }
+        } else if (k == "--code-module") // --module: every function of the image at this base too (a mod's own subsdkN)
+            code_modules.insert(std::strtoull(argv[i + 1], nullptr, 16));
     }
     std::filesystem::create_directories(out);
 
@@ -1868,6 +1870,9 @@ int main(int argc, char** argv) {
             if (m.base == mua3patches::kMainLoadBase)
                 mm = &m;
         auto changed = [&](const Function& f) {
+            for (const auto& m : g_mods)
+                if (code_modules.count(m.base) && f.entry >= m.base && f.entry < m.text_end)
+                    return true;
             for (u64 b : f.blocks)
                 for (u64 a = b; a < std::max(g_blocks[b].end, b + 4); a += 4)
                     if (a >= mm->base && a + 4 <= mm->base + main_unpatched.size() &&

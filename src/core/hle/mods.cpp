@@ -54,7 +54,8 @@ fs::path Child(const fs::path& dir, const std::string& name) {
 
 void NoteUnsupported(const fs::path& base, Mod& m) {
     std::error_code ec;
-    // exefs: IPS patches of main (<build id>.ips) are supported (core/hle/mods_exefs.cpp); anything else there is not
+    // exefs: IPS patches of main (<build id>.ips) and the mod's own code modules (subsdk0..9) are supported
+    // (core/hle/mods_exefs.cpp); anything else there is not
     if (const fs::path ex = Child(base, "exefs"); !ex.empty())
         for (auto& e : fs::directory_iterator(ex, ec)) {
             if (!e.is_regular_file(ec))
@@ -65,13 +66,13 @@ void NoteUnsupported(const fs::path& base, Mod& m) {
             else if (ext == ".pchtxt")
                 m.unsupported.push_back("exefs\\" + U8(e.path().filename()) + " (text patch: not supported, IPS is)");
             else if (Lower(U8(e.path().filename())).starts_with("subsdk"))
-                m.unsupported.push_back("exefs\\" + U8(e.path().filename()) + " (made for emulators and the Switch: if "
-                                        "the mod has a download for MUA3 Native, install that one instead)");
+                m.modules.push_back(e.path());
             else
                 m.unsupported.push_back("exefs\\" + U8(e.path().filename()) + " (replacing the game's code files is not "
                                         "possible: it is recompiled ahead of time)");
         }
     std::sort(m.ips.begin(), m.ips.end());
+    std::sort(m.modules.begin(), m.modules.end());
     if (!Child(base, "cheats").empty())
         m.unsupported.push_back("cheats (not supported)");
     for (auto& e : fs::directory_iterator(base, ec)) {
@@ -226,8 +227,8 @@ void EnsureFolder(const fs::path& dir) {
          "mods.log    what each mod replaced and added at the last start, conflicts, and parts that cannot work.\r\n"
          "\r\n"
          "Code patches: exefs\\<build id>.ips files (next to romfs\\) work. The first start with a new set of them\r\n"
-         "builds their code (about a minute; needs the C++ tools the setup used). .pchtxt patches, other exefs\r\n"
-         "files and cheats cannot work in this port.\r\n"
+         "builds their code (about a minute; needs the C++ tools the setup used), and so do the code modules some\r\n"
+         "mods bring (exefs\\subsdk0 to subsdk9). .pchtxt patches, other exefs files and cheats cannot work here.\r\n"
          "All mods off at once: [mods] enabled=0 in mua3.ini.\r\n"
          "More: https://github.com/KaikoClanworth1/mua3-native/blob/master/docs/mods.md\r\n";
 }
@@ -264,6 +265,13 @@ std::vector<Mod> Scan(bool update_order, const fs::path& dir) {
         FindRomfs(d, m);
         found.push_back(std::move(m));
     }
+    for (Mod& m : found)
+        if (m.ips.empty() && !m.modules.empty()) { // nothing in the game would call them
+            for (const fs::path& p : m.modules)
+                m.unsupported.push_back("exefs\\" + U8(p.filename()) + " (a code module without its code patch: the "
+                                        "download's exefs folder must also hold E853C44FDF18B88F435925BA22EAD115.ips)");
+            m.modules.clear();
+        }
     // in order.txt's order
     bool exists = false;
     const auto order = ReadOrder(dir, &exists);
@@ -429,7 +437,7 @@ void WriteLog(const std::vector<Mod>& mods, const std::vector<std::string>& line
             f << ": no game files found (expected romfs\\, exefs\\, 010060700AC50000\\romfs\\ or game folders like "
                  "DATA\\)";
         else if (m.enabled && !m.left_out.empty())
-            f << ": NOT LOADED, its code patch could not be built: " << m.left_out;
+            f << ": NOT LOADED: " << m.left_out;
         else if (m.enabled && !m.romfs.empty())
             f << ": " << m.overrides << " replaced, " << m.addons << " added (" << m.layout << ")";
         else if (m.enabled)

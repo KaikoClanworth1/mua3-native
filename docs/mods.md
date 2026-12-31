@@ -108,8 +108,22 @@ come, and turn on and off with `order.txt` like any mod.
   stops there with a log line, as for any code the port has no native version of).
 - The port's own changes to a function a patch also changes (camera speed and mouse look on the camera update, for a
   camera mod) wrap the patched version, so both work.
-- Part of a patch may rename the game's system functions, to send the calls to the mod's own code module (`subsdk8`).
-  That part is left out, and `mods.log` says so: the game uses its own functions, and the rest of the patch works.
+- A mod can bring **code modules** of its own (`exefs\subsdk5`, `subsdk8`, ...) next to its `.ips` file. They are
+  recompiled in the same step as the patch and loaded behind the game's own modules. This needs the setup files of the
+  same version as the game: with older ones the mod is not loaded, and the MODS page says to update.
+  - Without its `.ips` file nothing calls a module, so it is not loaded. An `.ips` file that needs a module the
+    download lacks loses that part (`mods.log` says so), and the rest of the patch works.
+  - Two mods with the same module load it once. With two versions of one module, the mod lower in the list brings the
+    one that is used if it can stand in for the other. If not, the upper mod is not loaded and the MODS page says "it
+    can't be used together with ...".
+  - Not yet available on Android.
+  - Checked in play: a mod that swaps abilities with the D-pad while the ability palette is open, and a loose files
+    reader, alone and above Slot Expansion in the list. The ability swap only picks from a hero's **unlocked** abilities,
+    and the game gives every hero four, so it needs a mod that adds more.
+  - What the loose files reader looks for (seen in play): a folder with the full name of a texture file, extension
+    included, holding numbered textures (`STAGE\ST010\ST010_02.g1t.ZL_\0.dds`, `1.dds`, ...), and voice lines as
+    `SOUND\Stream_Voice\<number>.ktss`. It also checks for folders with the names of sound banks and for `SLOTS\`; those
+    were not tried.
 - Text patches (`.pchtxt`), other files in `exefs\` (replacing the program itself) and cheats are not supported.
 
 ## New characters (Slot Expansion)
@@ -131,7 +145,7 @@ heroes) install like any other mod: drop the zip it saves on the MODS page. Both
 the one named "(Switch)", and a zip with several characters installs each one as its own mod.
 
 - Use **Slot Expansion 1.2** or newer, and its **MUA3 Native** download. The emulator and Switch downloads bring code
-  modules (`exefs\subsdk8`, `subsdk9`) that can't run here; the MODS page says so when one is installed.
+  modules (`exefs\subsdk8`, `subsdk9`) the port does not need for this.
 - The `.mua3char` file is the tool's project file, not a mod: open it in the Character Creator and save the mod there.
 - The first start after adding a character shows its "joins the alliance" card. If the game announces a hero of its own
   at the same moment, a card can stay on screen: restart the game, it does not come back.
@@ -179,7 +193,9 @@ without any other mod. `mods.log` says how many were replaced, and why a line ca
   into, as one file; calls out of the module go through `Dispatch`, every block is a resume point),
   `src/core/cpu/recomp/recomp_module.h` (the module's exports and the table of runtime helpers mua3.exe hands it;
   `Undefined` is among them, for the game's `udf #0` padding after calls that never return that a patched function can
-  hold: it never runs, and if it did the game stops with a log line as in the main build; API version 2), and
+  hold: it never runs, and if it did the game stops with a log line as in the main build; API version 2),
+  `recomp.exe --code-module <base>` (keeps a mod's whole code module in the output; `core/system.cpp` maps the modules
+  after sdk, and the game's linker, rtld, connects them by name), and
   `CoreFactory::AddPatchModule` (cpu_dynarmic.cpp: each module function is checked against guest memory, takes over
   its entry and resume points, and the game's own turned-off copy gets a jump to it so direct calls stay direct;
   `MUA3_MODS_HOTPATCH=0` turns that off). `MUA3_SDK` names the sdk folder, `MUA3_MODS_DIR` another mods folder

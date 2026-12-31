@@ -9,11 +9,15 @@
 //    patches and kept in mods\.exefs\<key>\. Turning a mod off means its patches are not written: the game's own
 //    functions match again and no module is loaded. No interpreter: code with no recompiled version stops the game
 //    with a log line, as everywhere else.
+// A mod can bring code modules of its own (exefs\subsdk0..9, NSO files like the game's): its patch renames some of the
+// names main imports, and the game's linker (rtld) connects those to the module that exports the new names. They are
+// recompiled into the same patch module, whole, and mapped behind the game's own modules (core/system.cpp).
 #include "core/hle/mods_exefs.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -176,8 +180,79 @@ constexpr NsoModule kModules[] = {
     {"subsdk0", "cfc5000", "377110"}, {"subsdk1", "d6e5000", "4ce300"},
 };
 
-// Builds the patch module for `ips` (in order) into `dir`\module.dll. `why` gets the reason on failure.
-bool BuildModule(const std::vector<fs::path>& ips, const fs::path& game_dir, const fs::path& dir, std::string& why) {
+// The code modules to map behind the game's own, and what rtld needs to know of each.
+struct NsoSymbols {
+    std::set<std::string> exports, imports;
+    std::map<u64, std::string> import_at; // image offset of the name -> name
+    std::map<std::string, u64> export_at; // name -> image offset of the function
+};
+struct Extra {
+    CodeModule m;
+    std::string file_name; // "subsdk5"
+    std::vector<u8> image;
+    u32 text_size = 0;
+    NsoSymbols sym;
+};
+std::vector<CodeModule> g_code_modules;
+
+// The names a flat module image exports and imports (.dynsym). False when it is not laid out as rtld needs it.
+bool ReadSymbols(std::span<const u8> img, NsoSymbols& out) {
+    auto rd = [&](u64 a, auto& v) {
+        if (a > img.size() || img.size() - a < sizeof(v))
+            return false;
+        std::memcpy(&v, &img[size_t(a)], sizeof(v));
+        return true;
+    };
+    u32 mod0 = 0, magic = 0;
+    s32 dyn = 0;
+    if (!rd(4, mod0) || !rd(mod0, magic) || magic != 0x30444F4D || !rd(u64(mod0) + 4, dyn)) // "MOD0"
+        return false;
+    u64 symtab = 0, strtab = 0, strsz = 0;
+    for (u64 p = u64(s64(mod0) + dyn);; p += 16) {
+        u64 tag = 0, val = 0;
+        if (!rd(p, tag) || !rd(p + 8, val))
+            return false;
+        if (tag == 0)
+            break;
+        (tag == 6 ? symtab : tag == 5 ? strtab : tag == 10 ? strsz : tag) = val;
+    }
+    if (!symtab || strtab <= symtab || strtab > img.size() || strsz > img.size() - strtab)
+        return false;
+    for (u64 e = symtab + 24; e + 24 <= strtab; e += 24) { // (the strings follow the symbols, as in main)
+        u32 name = 0;
+        u16 shndx = 0;
+        if (!rd(e, name) || !rd(e + 6, shndx) || name >= strsz)
+            break;
+        const char* s = reinterpret_cast<const char*>(&img[size_t(strtab + name)]);
+        const std::string n(s, strnlen(s, size_t(strsz - name)));
+        if (!n.empty())
+            (shndx ? out.exports : out.imports).insert(n);
+        if (!n.empty() && !shndx)
+            out.import_at.emplace(strtab + name, n);
+        if (u64 value = 0; !n.empty() && shndx && rd(e + 8, value))
+            out.export_at.emplace(n, value);
+    }
+    return true;
+}
+
+// Where the game's own modules end once all are loaded (core/system.cpp maps them one after the other): `next` is the
+// end of main.
+u64 GameModulesEnd(const fs::path& game_dir, u64 next) {
+    for (const char* name : {"subsdk0", "subsdk1", "subsdk2", "subsdk3", "subsdk4", "subsdk5", "subsdk6", "subsdk7",
+                             "subsdk8", "subsdk9", "sdk"}) {
+        std::ifstream f(game_dir / "exefs" / name, std::ios::binary);
+        u32 h[16] = {};
+        if (!f.read(reinterpret_cast<char*>(h), sizeof(h)))
+            continue;
+        next += common::AlignUp(u64(h[0x34 / 4]) + h[0x38 / 4] + h[0x3C / 4], 0x1000); // data: offset, size; bss
+    }
+    return next;
+}
+
+// Builds the patch module for `ips` (in order) and the mods' code modules into `dir`\module.dll. `why` gets the reason
+// on failure. `main_text`: the size of main's code, with the space behind it when a patch adds code there.
+bool BuildModule(const std::vector<fs::path>& ips, const std::vector<Extra>& extra, u64 main_text, const fs::path& game_dir,
+                 const fs::path& dir, std::string& why) {
     const Sdk sdk = FindSdk();
     if (!sdk.Valid()) {
         why = "the setup's sdk folder was not found (set MUA3_SDK, or rebuild the game with the setup)";
@@ -208,7 +283,12 @@ bool BuildModule(const std::vector<fs::path>& ips, const fs::path& game_dir, con
     std::wstring args = Q(sdk.dir / "tools" / "recomp.exe") + L" " + Q(fs::absolute(dir));
     for (const NsoModule& m : kModules)
         args += L" " + Q(fs::absolute(nso / (std::string(m.name) + ".bin"))) + L" " + fs::u8path(m.base).wstring() + L" " +
-                fs::u8path(m.size).wstring();
+                fs::u8path(std::string_view(m.name) == "main" ? fmt::format("{:x}", main_text) : m.size).wstring();
+    for (size_t i = 0; i < extra.size(); i++) {
+        const fs::path bin = dir / fmt::format("code{}.bin", i);
+        common::WriteFile(bin, extra[i].image);
+        args += L" " + Q(fs::absolute(bin)) + fs::u8path(fmt::format(" {:x} {:x}", extra[i].m.base, extra[i].text_size)).wstring();
+    }
     for (auto& e : fs::directory_iterator(sdk.dir / "recomp", ec)) {
         const std::string n = U8(e.path().filename());
         if (n.rfind("prof", 0) == 0 && n.ends_with(".txt"))
@@ -223,7 +303,10 @@ bool BuildModule(const std::vector<fs::path>& ips, const fs::path& game_dir, con
     for (const fs::path& p : ips)
         args += L" --ips " + Q(fs::absolute(p));
     args += L" --module module";
-    LOG_INFO("Mods", "building the patch module for {} IPS file(s): recompiling the patched functions", ips.size());
+    for (const Extra& x : extra)
+        args += fs::u8path(fmt::format(" --code-module {:x}", x.m.base)).wstring();
+    LOG_INFO("Mods", "building the patch module for {} IPS file(s){}: recompiling the patched functions", ips.size(),
+             extra.empty() ? "" : fmt::format(" and {} code module(s)", extra.size()));
     if (const int rc = RunHidden(args, dir / "generate.log", {}); rc != 0) {
         why = "recomp.exe failed (code " + std::to_string(rc) + "): see " + (dir / "generate.log").string();
         return false;
@@ -257,6 +340,8 @@ bool BuildModule(const std::vector<fs::path>& ips, const fs::path& game_dir, con
         why = "could not write " + (dir / "module.dll").string();
         return false;
     }
+    for (size_t i = 0; i < extra.size(); i++)
+        fs::remove(dir / fmt::format("code{}.bin", i), ec);
     for (const char* junk : {"module.obj", "module.tmp.exp", "module.tmp.lib", "not_enterable.txt", "uncovered.txt",
                              "unresolved_br.txt"})
         fs::remove(dir / junk, ec);
@@ -326,6 +411,48 @@ std::pair<u64, u64> ImportTables(const core::Memory& mem, u64 base, u64 size) {
 
 } // namespace
 
+namespace {
+
+// Connects main's calls to the mods' modules before the game starts. rtld would do it at each function's first call,
+// and that step does not keep x9 and up: Quick Ability Swap's patch puts a call in the middle of a function and hands
+// its module x9. The slot gets the address, and its relocation becomes "none" (rtld wants every slot it still has to
+// connect to start out alike).
+int BindModuleCalls(core::Memory& mem, u64 base, u64 size, const std::vector<Extra>& extra) {
+    const u64 mod0 = mem.Read<u32>(base + 4);
+    u64 symtab = 0, strtab = 0, strsz = 0, jmprel = 0, pltrelsz = 0, other = 0;
+    for (u64 p = mod0 + s64(s32(mem.Read<u32>(base + mod0 + 4))); p + 16 <= size; p += 16) {
+        const u64 tag = mem.Read<u64>(base + p), val = mem.Read<u64>(base + p + 8);
+        if (tag == 0)
+            break;
+        (tag == 6 ? symtab : tag == 5 ? strtab : tag == 10 ? strsz : tag == 23 ? jmprel : tag == 2 ? pltrelsz : other) = val;
+    }
+    if (!symtab || !strtab || !jmprel || jmprel > size || pltrelsz > size - jmprel)
+        return 0;
+    int n = 0;
+    for (u64 r = jmprel; r + 24 <= jmprel + pltrelsz; r += 24) {
+        const u64 slot = mem.Read<u64>(base + r), info = mem.Read<u64>(base + r + 8);
+        const u64 sym = symtab + (info >> 32) * 24;
+        if (u32(info) != 1026 || sym + 24 > size || slot + 8 > size) // R_AARCH64_JUMP_SLOT
+            continue;
+        const u32 name = mem.Read<u32>(base + sym);
+        if (name >= strsz || strtab + name >= size)
+            continue;
+        const std::string s = mem.ReadString(base + strtab + name, 512);
+        for (const Extra& x : extra) // (rtld takes the first module that has the name, too)
+            if (const auto e = x.sym.export_at.find(s); e != x.sym.export_at.end()) {
+                mem.Write<u64>(base + slot, x.m.base + e->second);
+                mem.Write<u64>(base + r + 8, info & ~0xFFFFFFFFull); // (type 0: none)
+                n++;
+                break;
+            }
+    }
+    return n;
+}
+
+} // namespace
+
+const std::vector<CodeModule>& CodeModules() { return g_code_modules; }
+
 bool BuildRunning() {
     HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, BuildMutexName().c_str());
     if (h)
@@ -345,10 +472,95 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
     for (u8 b : build_id)
         bid += fmt::format("{:02X}", b);
     const std::pair<u64, u64> imports = ImportTables(mem, base, image_size);
+    g_code_modules.clear();
+    // the mods' own code modules
+    std::vector<Extra> extra;
+    std::vector<std::pair<std::string, std::string>> left_out;
+    {
+        NsoSymbols game;
+        std::vector<u8> image(size_t(image_size), 0);
+        mem.ReadBlock(base, image.data(), image_size);
+        ReadSymbols(image, game);
+        for (Mod& m : mods) {
+            if (!m.enabled || m.ips.empty())
+                continue;
+            for (const fs::path& f : m.modules) {
+                Extra x;
+                x.file_name = U8(f.filename());
+                x.m.mod = m.name;
+                x.m.name = x.file_name + " (" + m.name + ")";
+                x.m.file = common::ReadFile(f);
+                auto img = loader::LoadNso(x.m.file);
+                if (!img || img->text_off != 0 || !ReadSymbols(img->image, x.sym)) {
+                    left_out.emplace_back(m.name, "its code module exefs\\" + x.file_name + " can't be read");
+                    break;
+                }
+                x.image = std::move(img->image);
+                x.text_size = img->text_size;
+                // Two mods with the same module: the console has room for one subsdk8, the later mod's. Where that one
+                // also has everything the earlier one offers (another version of the same loader), it serves both.
+                bool drop = false;
+                for (size_t i = 0; i < extra.size() && !drop;) {
+                    Extra& o = extra[i];
+                    const bool shared = Upper(o.file_name) == Upper(x.file_name) ||
+                                        std::any_of(o.sym.exports.begin(), o.sym.exports.end(),
+                                                    [&](auto& s) { return x.sym.exports.count(s) != 0; });
+                    if (o.m.mod == m.name || !shared) {
+                        i++;
+                        continue;
+                    }
+                    if (o.m.file == x.m.file) {
+                        drop = true;
+                        break;
+                    }
+                    if (std::includes(x.sym.exports.begin(), x.sym.exports.end(), o.sym.exports.begin(), o.sym.exports.end())) {
+                        log.push_back(fmt::format("{} and {} both bring the code module {}: the one of {} is used (it is "
+                                                  "lower in the list)", o.m.mod, m.name, x.file_name, m.name));
+                        LOG_INFO("Mods", "{}", log.back());
+                        extra.erase(extra.begin() + s64(i));
+                        continue;
+                    }
+                    const std::string gone = o.m.mod;
+                    left_out.emplace_back(gone, fmt::format("it can't be used together with {}: both bring a code module of "
+                                                            "their own for the same job. Turn one of them off", m.name));
+                    std::erase_if(extra, [&](const Extra& e) { return e.m.mod == gone; });
+                    i = 0;
+                }
+                if (!drop)
+                    extra.push_back(std::move(x));
+            }
+        }
+        std::erase_if(extra, [&](const Extra& x) {
+            return std::any_of(left_out.begin(), left_out.end(), [&](auto& l) { return l.first == x.m.mod; });
+        });
+    }
+    auto is_left_out = [&](const std::string& mod) {
+        return std::any_of(left_out.begin(), left_out.end(), [&](auto& l) { return l.first == mod; });
+    };
+    // The names this patch gives main's imports that no code module exports: rtld would find nothing there.
+    auto unknown_import = [&](const ips::Patch& p) {
+        std::vector<u8> image(size_t(image_size), 0);
+        mem.ReadBlock(base, image.data(), image_size);
+        NsoSymbols before, after;
+        ReadSymbols(image, before);
+        for (const ips::Record& r : p.records)
+            if (r.offset < imports.second && r.offset + r.bytes.size() <= image.size())
+                std::memcpy(&image[size_t(r.offset)], r.bytes.data(), r.bytes.size());
+        if (!ReadSymbols(image, after))
+            return true;
+        for (const std::string& n : after.imports)
+            if (!before.imports.count(n) &&
+                std::none_of(extra.begin(), extra.end(), [&](const Extra& x) { return x.sym.exports.count(n) != 0; }))
+                return true;
+        return false;
+    };
+    // Patches also add code in the unused rest of main's last code page (executable, like the code before it).
+    const u64 code_end = common::AlignUp(text_size, 0x1000);
+    u64 main_text = text_size;
     // every enabled mod's patches of this build of main, in load order
     std::vector<Item> items;
     for (Mod& m : mods) {
-        if (!m.enabled || m.ips.empty())
+        if (!m.enabled || m.ips.empty() || is_left_out(m.name))
             continue;
         for (const fs::path& f : m.ips) {
             const std::string stem = Upper(U8(f.stem()));
@@ -369,13 +581,16 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
                 LOG_WARN("Mods", "{}", log.back());
                 continue;
             }
-            // Renamed imports send the game's calls to a code module of the mod (exefs\subsdk8, ...), which can't run
-            // here. Without the new names the game's own functions are used, and the rest of the patch works.
-            if (std::erase_if(it.patch.records, [&](const ips::Record& r) {
+            // Renamed imports send the game's calls to a code module of the mod (exefs\subsdk8, ...). When the download
+            // came without it the game's own functions are used, and the rest of the patch works.
+            const bool renames = std::any_of(it.patch.records.begin(), it.patch.records.end(), [&](const ips::Record& r) {
+                return r.offset < imports.second && r.offset + r.bytes.size() > imports.first;
+            });
+            if (renames && unknown_import(it.patch) && std::erase_if(it.patch.records, [&](const ips::Record& r) {
                     return r.offset < imports.second && r.offset + r.bytes.size() > imports.first;
                 })) {
                 log.push_back(fmt::format("{}: exefs\\{} replaces some of the game's system functions with a code module "
-                                          "that can't run here: that part is left out", m.name, U8(f.filename())));
+                                          "(subsdk file) the mod does not have: that part is left out", m.name, U8(f.filename())));
                 LOG_WARN("Mods", "{}", log.back());
                 if (it.patch.records.empty())
                     continue;
@@ -383,17 +598,76 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
             for (const ips::Record& r : it.patch.records) {
                 if (ips::TouchesPortPatches(r.offset, r.bytes.size()))
                     it.refused++;
-                else if (r.offset < text_size)
+                else if (r.offset < code_end) {
                     it.code++;
-                else
+                    if (r.offset + r.bytes.size() > text_size)
+                        main_text = code_end;
+                } else
                     it.data++;
             }
             items.push_back(std::move(it));
         }
     }
+    for (const auto& [mod, reason] : left_out) {
+        log.push_back(mod + ": not loaded: " + reason);
+        LOG_ERROR("Mods", "{}", log.back());
+    }
+    // a module whose mod has no usable patch would never be called
+    std::erase_if(extra, [&](const Extra& x) {
+        return std::none_of(items.begin(), items.end(), [&](const Item& it) { return it.mod == x.m.mod; });
+    });
     if (items.empty()) {
-        SetExefsResult({}, std::move(log));
+        SetExefsResult({}, std::move(log), std::move(left_out));
         return;
+    }
+    if (!extra.empty()) {
+        u64 at = GameModulesEnd(game_dir, base + image_size);
+        for (Extra& x : extra) {
+            x.m.base = at;
+            at += x.image.size();
+        }
+    }
+    // Two mods that send the same system function to modules of their own: where one's module hands on to the other's,
+    // the game has to call the first of the chain, whichever mod is lower in the list, or that module never runs.
+    if (!extra.empty()) {
+        std::vector<u8> plain(size_t(image_size), 0);
+        mem.ReadBlock(base, plain.data(), image_size);
+        std::map<u64, std::pair<std::string, std::string>> named; // name offset -> new name, mod
+        std::set<std::string> chained_mods;
+        for (Item& it : items) {
+            std::vector<u8> image = plain;
+            for (const ips::Record& r : it.patch.records)
+                if (r.offset < imports.second && r.offset + r.bytes.size() <= image.size())
+                    std::memcpy(&image[size_t(r.offset)], r.bytes.data(), r.bytes.size());
+            NsoSymbols before, after;
+            if (!ReadSymbols(plain, before) || !ReadSymbols(image, after))
+                continue;
+            for (const auto& [at, name] : after.import_at) {
+                const auto was = before.import_at.find(at);
+                if (was == before.import_at.end() || was->second == name)
+                    continue;
+                auto [o, fresh] = named.try_emplace(at, name, it.mod);
+                if (fresh || o->second.first == name)
+                    continue;
+                const auto& [first, first_mod] = o->second;
+                const bool chained = std::any_of(extra.begin(), extra.end(), [&](const Extra& x) {
+                    return x.sym.exports.count(first) != 0 && x.sym.imports.count(name) != 0;
+                });
+                if (!chained || first.size() != name.size()) {
+                    o->second = {name, it.mod};
+                    continue;
+                }
+                for (ips::Record& r : it.patch.records)
+                    for (size_t k = 0; k < r.bytes.size(); k++)
+                        if (r.offset + k >= at && r.offset + k < at + first.size())
+                            r.bytes[k] = u8(first[size_t(r.offset + k - at)]);
+                if (chained_mods.insert(first_mod + "|" + it.mod).second) {
+                    log.push_back(fmt::format("{} and {} both take over the game's file functions: the code of {} runs "
+                                              "first and hands on to the other", first_mod, it.mod, first_mod));
+                    LOG_INFO("Mods", "{}", log.back());
+                }
+            }
+        }
     }
     // overlaps between mods (the later one wins, as in RomFS). Bytes two mods write with the same value are no conflict
     // (a mod that has another one built in: Slot Expansion holds No ISO Lock's whole patch).
@@ -444,7 +718,7 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
         }
     }
     // code patches need the patch module of exactly this set of patches
-    bool any_code = false;
+    bool any_code = !extra.empty();
     u64 key = 0xcbf29ce484222325ull;
     const u32 v = recomp::kModuleApiVersion;
     key = Fnv(key, &v, sizeof(v));
@@ -468,6 +742,12 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
             flat.push_back(b);
         }
         key = Fnv(key, flat.data(), flat.size());
+        if (main_text != text_size) // (modules from before the added code was translated are built again)
+            key = Fnv(key, &main_text, sizeof(main_text));
+        for (const Extra& x : extra) {
+            key = Fnv(key, &x.m.base, sizeof(x.m.base));
+            key = Fnv(key, x.image.data(), x.image.size());
+        }
         merged = {'I', 'P', 'S', '3', '2'};
         for (auto a = code.begin(); a != code.end();) {
             std::vector<u8> run;
@@ -505,7 +785,7 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
                     const fs::path patch = ModsDir() / ".exefs" / "patches.ips";
                     fs::create_directories(patch.parent_path(), ec);
                     common::WriteFile(patch, merged);
-                    built = BuildModule({patch}, game_dir, dir, why);
+                    built = BuildModule({patch}, extra, main_text, game_dir, dir, why);
                     if (!built) {
                         log.push_back("the code patches could not be built: " + why);
                         LOG_ERROR("Mods", "{}", log.back());
@@ -513,7 +793,17 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
                     }
                 }
             }
-            if (LoadModule(dir / "module.dll", l, why)) {
+            bool usable = LoadModule(dir / "module.dll", l, why);
+            // (a recomp.exe from before code modules leaves them out of the module without a word)
+            for (const Extra& x : extra)
+                if (usable && std::none_of(l.table->funcs, l.table->funcs + l.table->num_funcs, [&](const auto& f) {
+                        return f.fn && f.entry >= x.m.base && f.entry < x.m.base + x.text_size;
+                    })) {
+                    usable = false;
+                    why = "the setup's sdk folder is of an older version that can't build code modules: update the port "
+                          "with the setup";
+                }
+            if (usable) {
                 loaded.push_back(l);
                 code_ok = true;
                 log.push_back(fmt::format("patch module {}: {} recompiled functions", U8(dir.filename()), l.table->num_funcs));
@@ -521,6 +811,8 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
             }
             log.push_back("the patch module could not be loaded: " + why + (built ? "" : " (it is built again)"));
             LOG_ERROR("Mods", "{}", log.back());
+            if (l.dll)
+                FreeLibrary(std::exchange(l.dll, nullptr));
             fs::remove(dir / "module.dll", ec);
             if (built)
                 break;
@@ -528,11 +820,13 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
     }
     // write the records; a set whose code could not be built leaves out the mods that change code
     std::map<std::string, int> patched;
-    std::vector<std::pair<std::string, std::string>> left_out;
+    auto needs_code = [&](const Item& it) {
+        return it.code || std::any_of(extra.begin(), extra.end(), [&](const Extra& x) { return x.m.mod == it.mod; });
+    };
     for (const Item& it : items)
-        if (it.code && !code_ok && std::none_of(left_out.begin(), left_out.end(), [&](auto& l) { return l.first == it.mod; })) {
-            left_out.emplace_back(it.mod, why);
-            LOG_ERROR("Mods", "{}: not loaded, its code patch could not be built: {}", it.mod, why);
+        if (needs_code(it) && !code_ok && std::none_of(left_out.begin(), left_out.end(), [&](auto& l) { return l.first == it.mod; })) {
+            left_out.emplace_back(it.mod, "its code could not be built: " + why);
+            LOG_ERROR("Mods", "{}: not loaded: {}", it.mod, left_out.back().second);
         }
     for (Item& it : items) {
         if (std::any_of(left_out.begin(), left_out.end(), [&](auto& l) { return l.first == it.mod; })) {
@@ -568,6 +862,14 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
                                   funcs.empty() ? "" : "; functions: ", fl));
         LOG_INFO("Mods", "{}", log.back());
     }
+    if (code_ok && !extra.empty())
+        LOG_INFO("Mods", "{} of the game's system calls go to the mods' code modules", BindModuleCalls(mem, base, image_size, extra));
+    if (code_ok)
+        for (Extra& x : extra) {
+            log.push_back(fmt::format("{}: code module {} loaded at {:#x}", x.m.mod, x.file_name, x.m.base));
+            LOG_INFO("Mods", "{}", log.back());
+            g_code_modules.push_back(std::move(x.m));
+        }
     if (code_ok && !loaded.empty())
         cpu.AddPatchModule(loaded.back().table, "patch module");
     for (Mod& m : mods)

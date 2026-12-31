@@ -26,6 +26,7 @@ struct Mod {
     std::string layout;  // which layout it was found in, for the log
     bool enabled = true;
     std::vector<fs::path> ips;            // exefs\*.ips: patches of the game's code / data (core/hle/mods_exefs.cpp)
+    std::vector<fs::path> modules;        // exefs\\subsdk0..9: code modules of the mod's own, which its .ips calls
     std::vector<std::string> unsupported; // parts that cannot apply natively (cheats, text patches, exefs files)
     // filled in by the RomFS layer at launch
     bool loaded = false;
