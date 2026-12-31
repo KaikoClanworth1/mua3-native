@@ -97,7 +97,9 @@ constexpr std::pair<int, int> kResolutions[] = {{1280, 720},  {1280, 800},  {160
                                                 {2560, 1440}, {2560, 1600}, {3200, 1800}, {3840, 2160}, {2560, 1080},
                                                 {3440, 1440}, {5120, 2880}};
 constexpr int kRates[] = {30, 60, 72, 90, 120, 144, 165, 240}; // as the launcher offers them
-constexpr int kLimits[] = {0, 30, 60, 72, 90, 120, 144, 165, 240};
+// 116, 138, 158 and 224: just under 120, 144, 165 and 240 Hz, where G-Sync / FreeSync still follows the game (#56: at
+// exactly the screen's rate with v-sync off the camera stutters)
+constexpr int kLimits[] = {0, 30, 60, 72, 90, 116, 120, 138, 144, 158, 165, 224, 240};
 
 constexpr u32 kMaxRows = 8; // tab 2's row-type table has room for 8 (the next table is tab 0's)
 // A page shows at most 8 rows (FillRows lays out 8 and does not scroll), so FPS LIMIT lives on PC SETTINGS.
@@ -362,7 +364,7 @@ void BuildPages() {
         limits.push_back(l == 0 ? kStrOff : Text(U16(std::to_string(l))));
     g_custom_limit = Text(u"", 8);
     limits.push_back(g_custom_limit);
-    add(Text(u"FPS LIMIT"), Text(u"Caps how fast frames are shown. OFF = no cap."), kArrows, limits);
+    add(Text(u"FPS LIMIT"), Text(u"Caps how fast frames are shown. For G-Sync / FreeSync pick one just under your screen: 116 for 120 Hz."), kArrows, limits);
     const u32 open = Text(u"OPEN");
     add(Text(u"HUD"), Text(u"Hide parts of the screen display for a cleaner picture, and the FPS counter."), kButton, {open});
     std::vector<u32> volumes;
