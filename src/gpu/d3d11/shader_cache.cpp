@@ -48,7 +48,8 @@ DWORD ServerPriority() {
     const DWORD own = g_setup_children ? GetPriorityClass(GetCurrentProcess()) : 0; // (0: the call failed)
     return own ? own : BELOW_NORMAL_PRIORITY_CLASS;
 }
-// Wine (Steam Deck), or 8 logical CPUs or fewer: the test that picks On demand, by the machine's CPU count rather than
+// Wine (Steam Deck), 8 logical CPUs or fewer, or less than 20 GB of memory (a 16 GB PC: the setup's shader step gets one
+// worker per 2 GB free, so a 16-thread one ran 3 workers for 62 min, a fuller one 1 worker for hours, #68): the test that picks On demand, by the machine's CPU count rather than
 // this process's affinity, so a compile server or a test run on part of the CPUs builds the same bytecode.
 bool SmallMachine() {
     static const bool small_pc = [] {
@@ -58,7 +59,12 @@ bool SmallMachine() {
                                   : std::thread::hardware_concurrency();
         const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
         const bool wine = ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
-        return wine || (cpus && cpus <= 8);
+        MEMORYSTATUSEX ms{sizeof(ms)};
+        u64 total_gb = GlobalMemoryStatusEx(&ms) ? ms.ullTotalPhys >> 30 : 64;
+        if (const char* e = std::getenv("MUA3_TEST_MEMORY_GB"); e && std::atoi(e) > 0) // developer test
+            total_gb = u64(std::atoi(e));
+        const bool low_memory = total_gb < 20;
+        return wine || (cpus && cpus <= 8) || low_memory;
     }();
     return small_pc;
 }
@@ -4171,6 +4177,10 @@ int BuildShadersAhead(const fs::path& game_dir) {
         if (const char* e = std::getenv("MUA3_SHADER_WORKERS_MAX"); e && std::atoi(e) > 0)
             workers = std::min(workers, unsigned(std::atoi(e)));
         workers = std::max(workers, 1u);
+        // A big PC whose memory is mostly in use gets few workers too: the loop shaders without FXC's optimiser then (75% of
+        // the time). Before the first compile; the compile servers inherit it.
+        if (workers <= 4 && !std::getenv("MUA3_FXC_SKIPOPT_LOOPS"))
+            _putenv_s("MUA3_FXC_SKIPOPT_LOOPS", "1");
         ShaderCache& cache = *new ShaderCache(dev.Get(), workers);
         // A small PC compiles on demand in game, so only what play has used is prepared here (~500 of ~3,900 shaders: a
         // few minutes instead of up to an hour); any other PC would compile the rest during the first launch, so it

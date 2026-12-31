@@ -299,7 +299,7 @@ The title screen's SYSTEM submenu (SAVE, LOAD, OPTIONS, TIPS, GALLERY; title men
 - **PC SETTINGS**: FPS LIMIT (live; here because a page holds 8 rows), HUD (a button row, below), MASTER VOLUME (0-100%, live, on
   top of the SOUND tab's volumes), MUTE (live, mua3.ini `mute`), AUDIO OUTPUT (XAudio2 / SDL / off, after a restart),
   SHADER COMPILING (AUTO / ON DEMAND / BACKGROUND, `[video] shader_compile` 0 / 1 / 2, the shader cache's field,
-  read at launch: AUTO is ON DEMAND under Wine / Proton or on 8 logical CPUs or fewer, BACKGROUND otherwise; ON DEMAND has no
+  read at launch: AUTO is ON DEMAND under Wine / Proton, on 8 logical CPUs or fewer or under 20 GB of memory, BACKGROUND otherwise; ON DEMAND has no
   prewarm and no compile threads, only what a draw waits on; the log line `shader compiling: …` names the active mode,
   wired in dfc3b27), and two more button rows that open their own page in the same slot: **CONTROLS** and **MODS**. No language row: the
   INTERFACE tab's LANGUAGE SELECTION is the game's own. Hidden test instances apply volume changes to the ini only
