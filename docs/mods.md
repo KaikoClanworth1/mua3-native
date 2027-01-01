@@ -101,7 +101,9 @@ come, and turn on and off with `order.txt` like any mod.
   once per set of mods, not at every start.
 - **When Slot Expansion is left out, the mods made for it are too**: new characters and changed abilities (a `SLOTS`
   folder), and a mod that brings its hero select screen (without the code HERO SELECT does not open). All other mods
-  still load.
+  still load. With Slot Expansion off or not installed, a mod that brings its hero select screen is left out as well, and
+  the message says so. It is told by what the files hold (Slot Expansion's page buttons, its character pictures, a hero
+  table longer than 52), not by its name: a mod that changes the game's own screen stays.
 - **The patch must be for this version** (the file name is the game's build id). A patch for another version is
   skipped with a line in the log. Patches over the port's own code changes (the frame-rate patch) are refused.
 - **`mods.log`** lists, per patch, the records written (code or data), the game functions they change, the module

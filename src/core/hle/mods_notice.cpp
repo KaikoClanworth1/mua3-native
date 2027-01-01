@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <fstream>
+#include <numeric>
 #include <thread>
 
 #include <windows.h>
@@ -335,22 +336,28 @@ struct LeftOutWindow {
 
 } // namespace
 
-void TellLeftOut(const std::vector<std::string>& mods, NoCode why, bool heroes, const std::string& told) {
+void TellLeftOut(const std::vector<LeftOut>& groups, bool heroes, const std::string& told) {
     // hidden test games show no window and note nothing; MUA3_MOD_LEFTOUT_TEST=<file.bmp> writes what it would show
     const wchar_t* file = _wgetenv(L"MUA3_MOD_LEFTOUT_TEST");
     if (std::getenv("MUA3_HEADLESS") && !file)
         return;
     const fs::path note = fs::u8path(told);
     std::error_code ec;
-    if (mods.empty()) {
+    const size_t count = std::accumulate(groups.begin(), groups.end(), size_t(0), [](size_t n, const LeftOut& g) { return n + g.mods.size(); });
+    if (!count) {
         fs::remove(note, ec);
         return;
     }
-    std::vector<std::string> sorted = mods;
-    std::sort(sorted.begin(), sorted.end());
-    std::string set = std::to_string(int(why)) + "\n";
-    for (const std::string& m : sorted)
-        set += m + "\n";
+    std::string set;
+    for (const LeftOut& g : groups) {
+        if (g.mods.empty())
+            continue;
+        std::vector<std::string> sorted = g.mods;
+        std::sort(sorted.begin(), sorted.end());
+        set += std::to_string(int(g.why)) + "\n";
+        for (const std::string& m : sorted)
+            set += m + "\n";
+    }
     {
         std::ifstream f(note, std::ios::binary);
         if (std::string(std::istreambuf_iterator<char>(f), {}) == set) {
@@ -359,34 +366,49 @@ void TellLeftOut(const std::vector<std::string>& mods, NoCode why, bool heroes, 
         }
     }
     LeftOutWindow w;
-    const size_t shown = mods.size() > 7 ? 6 : mods.size();
-    for (size_t i = 0; i < shown; i++) {
-        std::wstring n = fs::u8path(mods[i]).wstring();
-        if (n.size() > 52)
-            n = n.substr(0, 50) + L"...";
-        w.text += L"\u2022 " + n + L"\n";
-    }
-    if (shown < mods.size())
-        w.text += L"\u2022 and " + std::to_wstring(mods.size() - shown) + L" more\n";
-    w.text += L"\n";
-    switch (why) {
-    case NoCode::ToolsMissing:
-        w.text += L"They need changes to the game's code, and that code must be built on this PC with Microsoft's C++ Build Tools. "
-                  L"These are not installed (or were removed).\n\n"
-                  L"To use the mods, run MUA3 Setup, choose \"Update or repair\" and install the C++ tools there. Keep them installed "
-                  L"for as long as you use mods like these. Or turn these mods off on the MODS page.";
-        break;
-    case NoCode::SdkMissing:
-        w.text += L"They need changes to the game's code, and that code must be built on this PC. The setup files needed for this are "
-                  L"missing or from an older version.\n\n"
-                  L"To use the mods, update the game with MUA3 Setup (\"Update or repair\"). Or turn these mods off on the "
-                  L"MODS page.";
-        break;
-    case NoCode::Failed:
-        w.text += L"They need changes to the game's code, and building that code on this PC failed. The reason is in mods\\mods.log.\n\n"
-                  L"To use the mods, check the C++ tools with MUA3 Setup (\"Update or repair\"). Or turn these mods off on "
-                  L"the MODS page.";
-        break;
+    for (const LeftOut& g : groups) {
+        if (g.mods.empty())
+            continue;
+        if (!w.text.empty())
+            w.text += L"\n\n";
+        const size_t shown = g.mods.size() > 7 ? 6 : g.mods.size();
+        for (size_t i = 0; i < shown; i++) {
+            std::wstring n = fs::u8path(g.mods[i]).wstring();
+            if (n.size() > 52)
+                n = n.substr(0, 50) + L"...";
+            w.text += L"\u2022 " + n + L"\n";
+        }
+        if (shown < g.mods.size())
+            w.text += L"\u2022 and " + std::to_wstring(g.mods.size() - shown) + L" more\n";
+        w.text += L"\n";
+        switch (g.why) {
+        case NoCode::ToolsMissing:
+            w.text += L"They need changes to the game's code, and that code must be built on this PC with Microsoft's C++ Build Tools. "
+                      L"These are not installed (or were removed).\n\n"
+                      L"To use the mods, run MUA3 Setup, choose \"Update or repair\" and install the C++ tools there. Keep them installed "
+                      L"for as long as you use mods like these. Or turn these mods off on the MODS page.";
+            break;
+        case NoCode::SdkMissing:
+            w.text += L"They need changes to the game's code, and that code must be built on this PC. The setup files needed for this are "
+                      L"missing or from an older version.\n\n"
+                      L"To use the mods, update the game with MUA3 Setup (\"Update or repair\"). Or turn these mods off on the "
+                      L"MODS page.";
+            break;
+        case NoCode::Failed:
+            w.text += L"They need changes to the game's code, and building that code on this PC failed. The reason is in mods\\mods.log.\n\n"
+                      L"To use the mods, check the C++ tools with MUA3 Setup (\"Update or repair\"). Or turn these mods off on "
+                      L"the MODS page.";
+            break;
+        case NoCode::SlotsOff:
+            w.text += L"They use the Hero Select screen of Slot Expansion, which is turned off. Without it Hero Select would not open.\n\n"
+                      L"On the MODS page, turn Slot Expansion on or turn these mods off.";
+            break;
+        case NoCode::SlotsNotThere:
+            w.text += L"They use the Hero Select screen of Slot Expansion, which is not installed. Without it Hero Select would not "
+                      L"open.\n\n"
+                      L"Install Slot Expansion too, or turn these mods off on the MODS page.";
+            break;
+        }
     }
     if (heroes)
         w.text += L"\n\nNew characters are missing too. If a saved team has one of them, the game can freeze: better not play "
@@ -394,7 +416,7 @@ void TellLeftOut(const std::vector<std::string>& mods, NoCode why, bool heroes, 
     std::thread([&] { w.Run(file); }).join(); // (its own thread: this one's message queue is the game's)
     fs::create_directories(note.parent_path(), ec);
     std::ofstream(note, std::ios::binary) << set;
-    LOG_INFO("Mods", "told the player that {} mod(s) are not loaded", mods.size());
+    LOG_INFO("Mods", "told the player that {} mod(s) are not loaded", count);
 }
 
 } // namespace hle::mods

@@ -400,6 +400,25 @@ void SetLoaded(std::vector<Mod> mods) {
     g_launch_set = true;
 }
 
+bool HasSlotScreens(const Mod& m) {
+    if (m.romfs.empty())
+        return false;
+    const auto has = [](const fs::path& p, std::string_view text) {
+        std::ifstream f(p, std::ios::binary);
+        const std::string d((std::istreambuf_iterator<char>(f)), {});
+        return d.find(text) != std::string::npos;
+    };
+    const fs::path ui = m.romfs / "UI" / "screenlayout", base = ui / "05_chara_select_A_base";
+    for (const char* f : {"_pane_name.bin", "_texture_name.bin", ".kscl", ".kslt"})
+        if (has(base / (std::string("05_chara_select_A_base") + f), "zpage_Z"))
+            return true;
+    if (has(ui / "81_chara_still" / "81_chara_still_ext_texture_name.bin", "still_slot_"))
+        return true;
+    std::ifstream f(m.romfs / "DATA" / "DataCharacterSelectStillFormation.bin", std::ios::binary);
+    unsigned char h[8] = {}; // u32 0, u32 number of heroes
+    return f.read(reinterpret_cast<char*>(h), sizeof(h)) && (h[4] | h[5] << 8 | h[6] << 16 | h[7] << 24) > 52;
+}
+
 std::vector<std::string> Needs(const std::vector<Mod>& mods, const Mod& m) {
     std::vector<std::string> out;
     // New characters (Nova, Character Creator heroes) are a SLOTS\<n> folder, a folder the game does not have: only
@@ -422,6 +441,17 @@ std::vector<std::string> Needs(const std::vector<Mod>& mods, const Mod& m) {
         else if (!self && !it->enabled)
             out.push_back("the Slot Expansion mod, which is off: this mod " + what + " through it (a SLOTS folder), "
                           "which only works with Slot Expansion on. Turn it on");
+    }
+    if (out.empty() && m.ips.empty() && HasSlotScreens(m)) {
+        auto it = std::find_if(mods.begin(), mods.end(), [](const Mod& o) {
+            return !o.ips.empty() && (Lower(o.name).find("slot expansion") != std::string::npos || HasSlotScreens(o));
+        });
+        if (it == mods.end())
+            out.push_back("the Slot Expansion mod: this mod brings its hero select screen, which only works with Slot Expansion "
+                          "installed and on. Add it too, or turn this mod off");
+        else if (!it->enabled)
+            out.push_back("the Slot Expansion mod, which is off: this mod brings its hero select screen, which only works with "
+                          "Slot Expansion on. Turn it on, or turn this mod off");
     }
     return out;
 }

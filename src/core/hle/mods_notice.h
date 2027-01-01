@@ -18,13 +18,18 @@ private:
     Impl* impl_ = nullptr;
 };
 
-// Why the code of a set of mods is missing.
-enum class NoCode { ToolsMissing, SdkMissing, Failed };
+// Why mods are not loaded: their code is missing (the first three), or they have Slot Expansion's hero select screen and
+// that mod is off or not there.
+enum class NoCode { ToolsMissing, SdkMissing, Failed, SlotsOff, SlotsNotThere };
+struct LeftOut {
+    std::vector<std::string> mods;
+    NoCode why;
+};
 
-// Tells the player, before the game starts, that `mods` are not loaded, why, and what to do. Waits for the button, and goes
+// Tells the player, before the game starts, which mods are not loaded, why, and what to do. Waits for the button, and goes
 // on by itself after a minute (a PC in the living room has no mouse at hand). Once per set of mods and reason: what was
 // told is kept in `told`; with no mods it forgets that, so the same trouble later is told again. Nothing in test runs.
 // `heroes`: new characters are among the mods, which a saved team may still hold.
-void TellLeftOut(const std::vector<std::string>& mods, NoCode why, bool heroes, const std::string& told);
+void TellLeftOut(const std::vector<LeftOut>& groups, bool heroes, const std::string& told);
 
 } // namespace hle::mods

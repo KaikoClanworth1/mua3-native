@@ -460,12 +460,11 @@ bool HasSlots(const Mod& m) {
     std::error_code ec;
     return !m.romfs.empty() && fs::is_directory(m.romfs / "SLOTS", ec);
 }
-// (Seen in play: with Slot Expansion's hero select screen and without its code, HERO SELECT in the menu never opens.)
-bool UsesSlotExpansion(const Mod& m) {
-    std::error_code ec;
-    return HasSlots(m) ||
-           (!m.romfs.empty() &&
-            fs::exists(m.romfs / "UI" / "screenlayout" / "05_chara_select_A_base" / "05_chara_select_A_base.kscl", ec));
+// The patch is Slot Expansion's, whatever its folder is called: it changes the code of the hero select screen (the loops
+// over the game's 52 heroes, main+0x615c58 and on). None of the other patches seen so far do.
+bool IsSlotExpansion(const ips::Patch& p) {
+    return std::any_of(p.records.begin(), p.records.end(),
+                       [](const ips::Record& r) { return r.offset < 0x61e600 && r.offset + r.bytes.size() > 0x615c00; });
 }
 
 } // namespace
@@ -556,16 +555,47 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
     auto is_left_out = [&](const std::string& mod) {
         return std::any_of(left_out.begin(), left_out.end(), [&](auto& l) { return l.first == mod; });
     };
-    // Mods made for Slot Expansion stay out with it: new characters, and its hero select screen brought by another mod.
+    // Mods made for Slot Expansion stay out with it. When it is not loaded: new characters, and its hero select screen brought
+    // by another mod (HERO SELECT in the menu never opens with that and without the code: seen in play). When it is off or
+    // not there: only those with the screen; a SLOTS folder alone is never read then, and the rest of the mod works.
+    std::vector<Item> items;
+    std::vector<LeftOut> no_slots;
     auto leave_out_dependents = [&] {
-        const auto base_mod = std::find_if(mods.begin(), mods.end(), [&](const Mod& m) {
-            return m.enabled && Upper(m.name).find("SLOT EXPANSION") != std::string::npos && is_left_out(m.name);
-        });
-        if (base_mod == mods.end())
-            return;
-        for (const Mod& m : mods)
-            if (m.enabled && !is_left_out(m.name) && UsesSlotExpansion(m))
-                left_out.emplace_back(m.name, "it needs " + base_mod->name + ", which is not loaded");
+        const Mod* slots = nullptr; // Slot Expansion: one that is on before one that is off
+        for (const Mod& m : mods) {
+            if (m.ips.empty() || !(Upper(m.name).find("SLOT EXPANSION") != std::string::npos ||
+                                   std::any_of(items.begin(), items.end(), [&](const Item& it) {
+                                       return it.mod == m.name && IsSlotExpansion(it.patch);
+                                   }) || (!m.enabled && HasSlotScreens(m))))
+                continue;
+            if (m.enabled && !is_left_out(m.name))
+                return;
+            if (!slots || m.enabled)
+                slots = &m;
+        }
+        LeftOut g{{}, slots ? NoCode::SlotsOff : NoCode::SlotsNotThere};
+        for (const Mod& m : mods) {
+            if (!m.enabled || is_left_out(m.name))
+                continue;
+            if (slots && slots->enabled) {
+                if (HasSlots(m) || HasSlotScreens(m))
+                    left_out.emplace_back(m.name, "it needs " + slots->name + ", which is not loaded");
+            } else if (HasSlotScreens(m)) {
+                left_out.emplace_back(m.name, slots ? "it uses the hero select screen of " + slots->name + ", which is off. Turn "
+                                                      "that on, or this mod off"
+                                                    : "it uses the hero select screen of Slot Expansion, which is not installed. "
+                                                      "Install that too, or turn this mod off");
+                g.mods.push_back(m.name);
+            }
+        }
+        if (!g.mods.empty())
+            no_slots.push_back(std::move(g));
+    };
+    auto tell = [&](LeftOut no_code) {
+        const bool heroes = std::any_of(mods.begin(), mods.end(), [&](const Mod& m) { return is_left_out(m.name) && HasSlots(m); });
+        std::vector<LeftOut> groups = no_slots;
+        groups.insert(groups.begin(), std::move(no_code));
+        TellLeftOut(groups, heroes, U8(ModsDir() / ".exefs" / "left_out_told.txt"));
     };
     // The names this patch gives main's imports that no code module exports: rtld would find nothing there.
     auto unknown_import = [&](const ips::Patch& p) {
@@ -588,7 +618,6 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
     const u64 code_end = common::AlignUp(text_size, 0x1000);
     u64 main_text = text_size;
     // every enabled mod's patches of this build of main, in load order
-    std::vector<Item> items;
     for (Mod& m : mods) {
         if (!m.enabled || m.ips.empty() || is_left_out(m.name))
             continue;
@@ -715,6 +744,7 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
         return std::none_of(items.begin(), items.end(), [&](const Item& it) { return it.mod == x.m.mod; });
     });
     if (items.empty()) {
+        tell({{}, NoCode::Failed});
         SetExefsResult({}, std::move(log), std::move(left_out));
         return;
     }
@@ -938,11 +968,12 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
                 LOG_ERROR("Mods", "{}", log.back());
             }
             for (const Mod& m : mods)
-                if (is_left_out(m.name))
+                if (is_left_out(m.name) && std::none_of(no_slots.begin(), no_slots.end(), [&](const LeftOut& g) {
+                        return std::count(g.mods.begin(), g.mods.end(), m.name) != 0;
+                    }))
                     names.push_back(m.name);
         }
-        const bool heroes = std::any_of(mods.begin(), mods.end(), [&](const Mod& m) { return is_left_out(m.name) && HasSlots(m); });
-        TellLeftOut(names, problem, heroes, U8(ModsDir() / ".exefs" / "left_out_told.txt"));
+        tell({std::move(names), problem});
     }
     for (Item& it : items) {
         if (std::any_of(left_out.begin(), left_out.end(), [&](auto& l) { return l.first == it.mod; })) {

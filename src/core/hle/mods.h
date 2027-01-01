@@ -62,8 +62,14 @@ std::vector<Mod> Scan(bool update_order, const fs::path& dir = ModsDir());
 // no running game.
 bool SaveOrder(const std::vector<Mod>& mods, const fs::path& dir = ModsDir());
 
+// `m` brings Slot Expansion's hero select screen, told by what is in its files: the two page buttons (panes and textures
+// zpage_ZL, zpage_ZR), pictures of the new characters (still_slot_56 ...) or a hero table longer than the game's 52. A mod
+// that changes the game's own screen has none of these. Without Slot Expansion's code HERO SELECT does not open with them.
+bool HasSlotScreens(const Mod& m);
+
 // What `m` needs from other mods that `mods` (one Scan's list) does not give it, as sentences for the player (empty:
-// nothing). Now: a new-character mod (romfs SLOTS\ folder) needs Slot Expansion installed and on.
+// nothing). Now: a new-character mod (romfs SLOTS\ folder) and a mod with Slot Expansion's
+// hero select screen need Slot Expansion installed and on.
 std::vector<std::string> Needs(const std::vector<Mod>& mods, const Mod& m);
 
 // ---- for menus: what this launch loaded (empty before the game opened its RomFS, or with mods off)
