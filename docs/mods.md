@@ -107,11 +107,14 @@ come, and turn on and off with `order.txt` like any mod.
   how many patched functions are in use and whether any part of the patched code has no recompiled version (the game
   stops there with a log line, as for any code the port has no native version of).
 - **Two mods with code in the same free place.** Mods keep code of their own in the unused space between the game's
-  functions. When two of them put different code in the same place, one runs into the other's code and the game
-  crashes, on any system and in any load order. The port then leaves one of them out (never Slot Expansion, which the new
-  characters need; otherwise the one higher in `order.txt`), and `mods.log` and the MODS page say "it can't be used
-  together with ...". Turn one of the two off, or look for newer versions. Mods made with the same tool write the same
-  code there and work together.
+  functions. When two of them put different code in the same place, one would run into the other's code and crash the
+  game, in any load order. The port moves the code of one of them to space nobody uses and points its jumps there
+  (`src/core/ips_move.h`), so both work; `mods.log` says how many pieces moved. That is only done when every way to the
+  moved code is known: a mod that also uses the place as data, points to it from its data, runs on past the end of it, or
+  changes the same game instruction as the other mod to the same jump is left out instead (never Slot Expansion, which
+  the new characters need, nor a mod with a code module; otherwise the one higher in `order.txt`), and `mods.log` and the
+  MODS page say "it can't be used together with ...". Mods made with the same tool write the same code there and need
+  nothing moved.
 - The port's own changes to a function a patch also changes (camera speed and mouse look on the camera update, for a
   camera mod) wrap the patched version, so both work.
 - A mod can bring **code modules** of its own (`exefs\subsdk5`, `subsdk8`, ...) next to its `.ips` file. They are

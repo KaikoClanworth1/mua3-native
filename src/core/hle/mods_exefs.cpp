@@ -31,6 +31,7 @@
 #include "core/hle/mods.h"
 #include "core/hle/mods_notice.h"
 #include "core/ips.h"
+#include "core/ips_move.h"
 #include "core/memory.h"
 #include "loader/formats.h"
 
@@ -609,48 +610,69 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
         }
     }
     // Mods keep code of their own in the game's free space: the zero words between its functions and the rest of the last
-    // code page. Two mods with different code in the same place can't both work, whichever is lower in the list: the hooks
-    // of one run into the code of the other, which crashes the game. One of them stays out. Slot Expansion stays in (the
-    // new characters need it), else the one lower in the list. Changes of the game's own instructions are left to the
-    // overlap check below.
+    // code page. With different code of two mods in the same place the hooks of one run into the code of the other, which
+    // crashes the game, whichever is lower in the list. The code of one of them moves to free space nobody uses
+    // (core/ips_move.h); where that can't be done safely, that mod stays out. A mod with a code module stays as it is (the
+    // module may know the addresses), then Slot Expansion (the new characters need it), then the one lower in the list.
+    // Changes of the game's own instructions are left to the overlap check below.
     {
+        const ips::CodeImage img{[&](u64 a) { return mem.Read<u32>(base + a); }, text_size, code_end, base};
+        auto patches_of = [&](const std::string& mod) {
+            std::vector<ips::Patch*> out;
+            for (Item& it : items)
+                if (it.mod == mod)
+                    out.push_back(&it.patch);
+            return out;
+        };
+        auto has_module = [&](const std::string& mod) {
+            return std::any_of(extra.begin(), extra.end(), [&](const Extra& x) { return x.m.mod == mod; });
+        };
         std::vector<std::string> keep; // most wanted first
+        std::set<u64> used;
         for (auto m = mods.rbegin(); m != mods.rend(); ++m)
-            if (std::any_of(items.begin(), items.end(), [&](const Item& it) { return it.mod == m->name; }))
+            if (const auto p = patches_of(m->name); !p.empty()) {
                 keep.push_back(m->name);
-        std::stable_partition(keep.begin(), keep.end(), [](const std::string& n) {
-            return Upper(n).find("SLOT EXPANSION") != std::string::npos;
+                for (const auto& [a, v] : ips::CodeWords(p, img))
+                    used.insert(a);
+            }
+        std::stable_sort(keep.begin(), keep.end(), [&](const std::string& a, const std::string& b) {
+            auto rank = [&](const std::string& n) {
+                return has_module(n) ? 0 : Upper(n).find("SLOT EXPANSION") != std::string::npos ? 1 : 2;
+            };
+            return rank(a) < rank(b);
         });
-        std::map<u64, std::pair<u32, std::string>> taken; // free word -> new value, mod
+        ips::Words taken;
+        std::map<u64, std::string> taken_by;
+        ips::Moved moved;
         for (const std::string& name : keep) {
-            std::map<u64, u32> words;
-            for (const Item& it : items)
-                if (it.mod == name)
-                    for (const ips::Record& r : it.patch.records)
-                        for (size_t k = 0; k < r.bytes.size() && !ips::TouchesPortPatches(r.offset, r.bytes.size()); k++) {
-                            const u64 a = r.offset + k, w = a & ~3ull;
-                            if (a >= code_end || (w < text_size && mem.Read<u32>(base + w) != 0))
-                                continue;
-                            u32& v = words[w];
-                            const int shift = int(a & 3) * 8;
-                            v = (v & ~(0xFFu << shift)) | u32(r.bytes[k]) << shift;
-                        }
+            const auto patches = patches_of(name);
+            ips::Words words = ips::CodeWords(patches, img);
             const auto clash = std::find_if(words.begin(), words.end(), [&](const auto& w) {
                 const auto t = taken.find(w.first);
-                return t != taken.end() && t->second.first != w.second;
+                return t != taken.end() && t->second != w.second && img.Free(w.first);
             });
-            if (clash == words.end()) {
-                for (const auto& [a, v] : words)
-                    taken.try_emplace(a, v, name);
-                continue;
+            if (clash != words.end()) {
+                const std::string other = taken_by.at(clash->first);
+                std::string why = "it has a code module of its own";
+                const auto n = has_module(name) ? std::nullopt : ips::MoveAside(patches, taken, used, moved, img, why);
+                if (!n) {
+                    log.push_back(fmt::format("{} and {} both put code of their own in the same free place of the game "
+                                              "(main+{:#x}), and it can't be moved: {}", name, other, clash->first, why));
+                    LOG_WARN("Mods", "{}", log.back());
+                    left_out.emplace_back(name, fmt::format("it can't be used together with {}: both add code in the same "
+                                                            "place. Turn one of them off or look for newer versions", other));
+                    std::erase_if(items, [&](const Item& it) { return it.mod == name; });
+                    continue;
+                }
+                log.push_back(fmt::format("{} and {} both put code of their own in the same free place of the game "
+                                          "(main+{:#x}): {} piece(s) of {}'s code moved to unused space, both work",
+                                          name, other, clash->first, *n, name));
+                LOG_INFO("Mods", "{}", log.back());
+                words = ips::CodeWords(patches, img);
             }
-            const std::string other = taken.at(clash->first).second;
-            log.push_back(fmt::format("{} and {} both put code of their own in the same free place of the game "
-                                      "(main+{:#x})", name, other, clash->first));
-            LOG_WARN("Mods", "{}", log.back());
-            left_out.emplace_back(name, fmt::format("it can't be used together with {}: both add code in the same place. "
-                                                    "Turn one of them off or look for newer versions", other));
-            std::erase_if(items, [&](const Item& it) { return it.mod == name; });
+            for (const auto& [a, v] : words) // (a game instruction two mods change goes to the one lower in the list)
+                if (taken.try_emplace(a, v).second)
+                    taken_by.emplace(a, name);
         }
     }
     for (const auto& [mod, reason] : left_out) {
