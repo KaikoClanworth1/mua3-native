@@ -68,18 +68,15 @@ bool SmallMachine() {
     }();
     return small_pc;
 }
-// FXC flags for loop shaders. D3DCOMPILE_SKIP_OPTIMIZATION on small machines: FXC's optimiser spends ~75% of a cold
-// compile on the ~1,200 loop shaders (11 s each under load, 1.5 s without it), a cold setup build 102 -> 35 min on a
-// Steam Deck (300 s of combat with 0 hitches, the same memory) and 1,978 -> 815 s on a PC. Windows desktops keep
-// OPTIMIZATION_LEVEL1: NVIDIA ch8 A/B pairs had skipped bytecode slightly worse on first-use frames and memory growth
-// (2 pairs, noisy). MUA3_FXC_SKIPOPT_LOOPS=1 / 0 forces either (the bytecode keys do not record it: a pack keeps
-// whichever it has; both are valid). The compile server and one-shot children decide the same way (or inherit the
-// variable).
+// FXC flags for loop shaders: OPTIMIZATION_LEVEL1, as for every other shader. From v0.4.6 to v0.4.19 PCs with 8 logical
+// CPUs or fewer, under 20 GB of memory or few workers (and Wine) built them with D3DCOMPILE_SKIP_OPTIMIZATION, 4-5 times
+// faster (1.1 s instead of 4.9 s for a light program). That code is wrong: the tile light programs drew black
+// rectangles around moving lights (GitHub #66; on an RTX 4080 SUPER too with MUA3_FXC_SKIPOPT_LOOPS=1, with or without
+// the mark for the driver), and AMD's Windows driver hung on it. MUA3_FXC_SKIPOPT_LOOPS=1: as it was, for tests.
 bool SkipLoopOptimisation() {
     static const bool skip = [] {
-        if (const char* e = std::getenv("MUA3_FXC_SKIPOPT_LOOPS"); e && (*e == '0' || *e == '1'))
-            return *e == '1';
-        return SmallMachine();
+        const char* e = std::getenv("MUA3_FXC_SKIPOPT_LOOPS");
+        return e && *e == '1';
     }();
     return skip;
 }
@@ -1440,37 +1437,13 @@ bool ShaderCache::ForDriver(std::vector<u8>& blob) {
     return true;
 }
 
-// Strict loop shaders: on AMD's Windows driver, unoptimised loop bytecode hangs the GPU (a TDR, "device hung") on the
-// title screen on PCs with 8 logical CPUs or fewer, where FXC skips its optimiser for loop shaders (RX 580 at 6 and 8
-// CPUs, RX 9070 XT at 8, report 20261224-192428-8c4e79; clearing the mark, ecd2b5b, did not help). There every loop
-// shader is built with FXC's optimiser, and bytecode stored without it counts as missing: built again, and the newer
-// entry later in the pack wins. AMD and not Wine (the Steam Deck's driver runs it fine); MUA3_STRICT_LOOPS=0/1
-// overrides (tests on other cards). A player's own MUA3_FXC_SKIPOPT_LOOPS still wins over it.
+// Strict loop shaders: bytecode stored without FXC's optimiser (see LoopFxcFlags: it draws wrongly, and hung AMD's Windows
+// driver: RX 580, RX 9070 XT, report 20261224-192428-8c4e79) counts as missing. It is built again, in the setup's shader
+// step at the next update or at its next use, and the newer entry later in the pack wins. MUA3_STRICT_LOOPS=0 keeps it;
+// so does MUA3_FXC_SKIPOPT_LOOPS=1, which would only build it the same way again.
 void ShaderCache::DecideStrictLoops() {
-    int mode = -1;
-    if (const char* e = std::getenv("MUA3_STRICT_LOOPS"); e && (*e == '0' || *e == '1'))
-        mode = *e == '1';
-    bool amd = false;
-    if (mode < 0 && dev_) {
-        ComPtr<IDXGIDevice> dd;
-        ComPtr<IDXGIAdapter> ad;
-        DXGI_ADAPTER_DESC desc{};
-        amd = SUCCEEDED(dev_->QueryInterface(IID_PPV_ARGS(&dd))) && SUCCEEDED(dd->GetAdapter(&ad)) &&
-              SUCCEEDED(ad->GetDesc(&desc)) && desc.VendorId == 0x1002;
-    }
-    strict_loops_ = mode == 1 || (mode < 0 && amd && !UnderWine());
-    if (!strict_loops_)
-        return;
-    if (const char* e = std::getenv("MUA3_FXC_SKIPOPT_LOOPS"); e && *e) {
-        LOG_INFO("Shader", "strict loop shaders: MUA3_FXC_SKIPOPT_LOOPS={} is set, so it decides", e);
-        strict_loops_ = *e == '0';
-        return;
-    }
-    // Before SkipLoopOptimisation is first asked (it decides once), and for the compile children, which inherit it.
-    _putenv_s("MUA3_FXC_SKIPOPT_LOOPS", "0");
-    SetEnvironmentVariableW(L"MUA3_FXC_SKIPOPT_LOOPS", L"0");
-    LOG_INFO("Shader", "strict loop shaders ({}): loop shaders built with FXC's optimiser, unoptimised bytecode built "
-             "again", mode == 1 ? "MUA3_STRICT_LOOPS" : "AMD under Windows");
+    const char* e = std::getenv("MUA3_STRICT_LOOPS");
+    strict_loops_ = !(e && *e == '0') && !SkipLoopOptimisation();
 }
 
 bool ShaderCache::HasBytecodeFor(u64 hash, shader::Stage stage) const {
@@ -3738,6 +3711,38 @@ void ShaderCache::Prewarm() {
             }
         }
     }
+    // The motion-vector variants of every program known from play, not only those an earlier session here drew: else a
+    // new install met each one in the middle of a fight (#56: single long frames with FSR 3.1 or DLSS). A vertex or
+    // pixel program takes the integer keys its own variants have. (A pixel program that turns out to write one target
+    // only is no scene program: Tick leaves it out.)
+    guessed_velocity_.clear();
+    if (prewarm_velocity && !setup_) {
+        std::unordered_set<u64> programs;
+        for (const u64 h : shader::UsedPrograms())
+            if (auto f = known_files_.find(h); f != known_files_.end() && f->second.stage != 2)
+                programs.insert(h);
+        std::vector<std::pair<u64, VariantKey>> more;
+        for (const u64 h : programs) {
+            VariantKey v;
+            v.velocity = 1;
+            more.emplace_back(h, v);
+        }
+        std::unordered_set<u64> have;
+        for (const auto& [base, key] : prewarm_variants_) {
+            if (key.velocity) {
+                have.insert(VariantHash(base, key));
+            } else if (!key.gmem_windows && programs.count(base)) {
+                more.emplace_back(base, key);
+                more.back().second.velocity = 1;
+            }
+        }
+        for (const auto& pv : more)
+            if (const u64 h = VariantHash(pv.first, pv.second); have.insert(h).second) {
+                guessed_velocity_.insert(h);
+                prewarm_variants_.push_back(pv);
+            }
+        LOG_INFO("Shader", "prewarm: {} more motion-vector variants, of the programs known from play", guessed_velocity_.size());
+    }
     if (used_only) // (a program left out leaves its variants out)
         std::erase_if(prewarm_variants_, [&](const std::pair<u64, VariantKey>& pv) { return !shaders_.count(pv.first); });
     if (staged_) // (a variant waits for its base's stage)
@@ -3943,6 +3948,9 @@ void ShaderCache::Tick() {
         // backend's milliseconds, and making them here puts the driver's compile of them on the loading screen
         if (on_demand_ && base->stage != shader::Stage::Compute &&
             !HasBytecodeFor(VariantHash(pv.first, pv.second), base->stage))
+            return true;
+        if (pv.second.velocity && base->stage == shader::Stage::Fragment && std::popcount(base->info.rt_mask) < 2 &&
+            guessed_velocity_.count(VariantHash(pv.first, pv.second)))
             return true;
         GetVariant(base, pv.second); // no-op for failed bases
         return true;
@@ -4177,15 +4185,12 @@ int BuildShadersAhead(const fs::path& game_dir) {
         if (const char* e = std::getenv("MUA3_SHADER_WORKERS_MAX"); e && std::atoi(e) > 0)
             workers = std::min(workers, unsigned(std::atoi(e)));
         workers = std::max(workers, 1u);
-        // A big PC whose memory is mostly in use gets few workers too: the loop shaders without FXC's optimiser then (75% of
-        // the time). Before the first compile; the compile servers inherit it.
-        if (workers <= 4 && !std::getenv("MUA3_FXC_SKIPOPT_LOOPS"))
-            _putenv_s("MUA3_FXC_SKIPOPT_LOOPS", "1");
         ShaderCache& cache = *new ShaderCache(dev.Get(), workers);
         // A small PC compiles on demand in game, so only what play has used is prepared here (~500 of ~3,900 shaders: a
         // few minutes instead of up to an hour); any other PC would compile the rest during the first launch, so it
         // gets all of them now. MUA3_SETUP_SHADERS=used / all forces either.
-        cache.used_only = SmallMachine();
+        // (few workers, on a big PC whose memory is mostly in use: all of them would take over an hour)
+        cache.used_only = SmallMachine() || workers <= 4;
         if (const char* e = std::getenv("MUA3_SETUP_SHADERS"); e && *e)
             cache.used_only = std::string_view(e) == "used";
         cache.Prewarm();

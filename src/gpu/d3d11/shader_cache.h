@@ -269,6 +269,7 @@ private:
     };
     std::unordered_map<u64, KnownProg> known_files_; // every program the prewarm knows of
     std::unordered_set<u64> known_opt_files_;        // <hash>.<vs|ps|cs>.opt in the dump folder
+    std::unordered_set<u64> guessed_velocity_; // motion-vector variants queued without having been drawn here
     std::vector<std::pair<u64, VariantKey>> deferred_variants_; // integer variants of programs not prepared yet
     bool staged_ = false;
     u32 prepared_seq_ = ~0u; // gpu::shader::StageSeq() last prepared
