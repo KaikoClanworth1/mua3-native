@@ -17,6 +17,7 @@
 #include "core/hle/mods_exefs.h"
 #include "core/hle/native_trace.h"
 #include "core/hle/service.h"
+#include "core/hle/frame_limit.h"
 #include "core/hle/title_notice.h"
 #include "core/kernel/kernel.h"
 #include "core/memory.h"
@@ -210,6 +211,7 @@ bool System::Load(std::string& error) {
             hle::camera_speed::Install(*memory_, *kernel_, mod.base, cfg_.camera_speed);
             hle::hud::Install(*memory_, *kernel_, mod.base, cfg_.hud_off);
             hle::title_notice::Install(*memory_, *kernel_, mod.base);
+            hle::InstallShowEveryFrame(*memory_, *kernel_, mod.base, cfg_.fps_target);
         }
     hle::trace::Install(*kernel_, modules_);
 
