@@ -24,6 +24,11 @@ constexpr u8 kMainBuildId[8] = {0xe8, 0x53, 0xc4, 0x4f, 0xdf, 0x18, 0xb8, 0x8f};
 // code is built from the patched words); only the literal slots they load from depend on fps_target.
 constexpr u64 kMinDeltaTable = 0x19f33d8; // float[2] {1/60, 1/30}: minimum frame delta per interval
 
+// The limiter's object is at main+0x45a7158: its rate (+0x98, float) is read every frame (main+0x839578).
+constexpr u64 kLimiterRate = 0x45a71f0;
+u64 g_limiter_rate = 0; // guest address, 0 while the game runs at its original 30 fps
+u64 g_min_delta = 0;    // guest address of kMinDeltaTable, set with it
+
 constexpr u64 kAspect = 0x1865ed4; // float 16/9
 float g_aspect = 0;
 
@@ -46,6 +51,20 @@ u32 FloatBits(float f) {
 } // namespace
 
 float GameAspect() { return g_aspect; }
+
+bool SetGameFrameLimit(Memory& mem, int fps) {
+    if (!g_limiter_rate)
+        return false;
+    const float want = float(fps), cur = mem.Read<float>(g_limiter_rate);
+    if (cur >= 30.0f && cur != want) { // (0 until the game has set its limiter up)
+        mem.Write<float>(g_limiter_rate, want);
+        // The game snaps its frame delta to this value when it is close (main+0x8390ec): left at 1/120, 116 fps
+        // would run 3% slow.
+        mem.Write<float>(g_min_delta, 1.0f / want);
+        LOG_INFO("Patch", "frame limiter: {} fps", fps);
+    }
+    return true;
+}
 
 void ApplyGamePatches(Memory& mem, const std::string& module, u64 base, std::span<const u8> build_id, const Config& cfg) {
     if (module != "main" || build_id.size() < 8 || std::memcmp(build_id.data(), kMainBuildId, 8) != 0)
@@ -87,6 +106,8 @@ void ApplyGamePatches(Memory& mem, const std::string& module, u64 base, std::spa
     mem.Write<u32>(base + kLimiterTarget.slot, FloatBits(float(fps)));
     if (!unlocked)
         return;
+    g_limiter_rate = base + kLimiterRate;
+    g_min_delta = base + kMinDeltaTable;
     if (fps > 60) {
         // Above 60 the minimum frame delta (1/60) would speed the game up: lower it to one target frame.
         // Experimental: some systems may still assume 60 updates per second.

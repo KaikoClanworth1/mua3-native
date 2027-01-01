@@ -47,15 +47,16 @@ std::mutex g_mouse_mutex;
 float g_dx = 0, g_dy = 0; // counts not yet applied
 std::atomic<s64> g_last_update{0}; // steady_clock ticks of the last camera update
 const bool g_trace = std::getenv("MUA3_TRACE_CAMERA") != nullptr; // test aid: log the yaw every 50 ms
+const bool g_trace_all = g_trace && *std::getenv("MUA3_TRACE_CAMERA") == '2'; // ... at every update (judder, #56)
 
 void Trace(u64 camera) {
     static const auto t0 = std::chrono::steady_clock::now();
     static double last = -1.0;
     const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (t - last < 0.05)
+    if (t - last < 0.05 && !g_trace_all)
         return;
     last = t;
-    LOG_INFO("Camera", "camera yaw {:.5f} at {:.3f} s ({:#x})", g_mem->Read<float>(camera + 0x220), t, camera);
+    LOG_INFO("Camera", "camera yaw {:.5f} at {:.5f} s ({:#x})", g_mem->Read<float>(camera + 0x220), t, camera);
 }
 
 u64 Params() {
