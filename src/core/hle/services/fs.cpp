@@ -17,6 +17,7 @@
 #include "core/hle/pad_art.h"
 #include "core/hle/prompts.h"
 #include "core/hle/mods.h"
+#include "core/hle/gallery_fix.h"
 #include "core/hle/mods_voice.h"
 #include "core/hle/service.h"
 #include "core/hle/video_output.h"
@@ -787,6 +788,7 @@ public:
             hle::pad_art::PatchRomfsRead(e.host, rel - e.off, dst, n);
             hle::coop_menu::PatchRomfsRead(e.host, rel - e.off, dst, n);
             hle::prompts::PatchTextRead(e.host, rel - e.off, dst, n);
+            hle::gallery_fix::PatchRomfsRead(e.host, rel - e.off, dst, n);
             dst += n, off += n, size -= n;
         }
     }

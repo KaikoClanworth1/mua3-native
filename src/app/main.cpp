@@ -147,7 +147,7 @@ void DrawOverlay(const core::Config& cfg, platform::Input& input, bool& show) {
         ImGui::Text("%.1f FPS", g_stats.fps);
         ImGui::End();
     }
-    if (g_stats.presents > 0 && hle::menu::TitleMenuShowing()) {
+    if (g_stats.presents > 0 && hle::menu::TitleMenuOnTop()) {
         // The port's credit, bottom right of the title menu, above the game's button guide.
         static const char kCredit[] = "By Kaiko Clanworth";
         const ImVec2 ds = ImGui::GetIO().DisplaySize;

@@ -20,6 +20,8 @@ void Install(core::Memory& mem, kernel::Kernel& kernel, u64 main_base);
 // The title menu (NEW GAME, CONTINUE, ...; shown after the press-start screen) drew a frame in the last 0.5 s. Any
 // thread; false when the menu extensions are not installed.
 bool TitleMenuShowing();
+// ... and no screen opened from it (OPTIONS, TIPS, GALLERY) covers it.
+bool TitleMenuOnTop();
 
 // RomFS reads: replaces the parts of game files that menu extensions draw anew (labels). `off` = offset in the file.
 void PatchRomfsRead(const fs::path& host, u64 off, u8* dst, size_t n);

@@ -111,6 +111,7 @@ constexpr u64 kTitleExecute = 0x720c10;    // vfunc +0x4a8 (this, slot)
 constexpr u64 kTitleUpdate = 0x71f760;     // vfunc +0x3f0 (this): every frame, places the items at their panes
 constexpr u64 kTitleTexOff = 0x1a3d290, kTitleTexOn = 0x1a3d2d0;       // u32[16] label textures per slot
 constexpr u64 kTitleSysCursor = 0x1a3d27c, kTitleSysText = 0x1a3d23c; // u32[5] position panes per system position
+constexpr u64 kTitleChild = 0x80;          // the screen opened from it (0: none)
 constexpr u64 kPane = 0x5f39d0;            // (layout, pane index) -> pane
 constexpr u32 kTitleOptions = 13, kTitleSystemPositions = 5;
 // LAB, HERO, INFINITY: hidden on the title screen until the save unlocks them (story flags), then MENU SELECT (slot 0,
@@ -541,10 +542,13 @@ void PlaceSpare(State& s, u64 layout, u32 sub4, u32 sub5, u32 spare) {
     W32(p + kPaneColor, R32(b + kPaneColor));
 }
 std::atomic<s64> g_title_seen_ns{0}; // the title menu's last frame (TitleMenuShowing)
+std::atomic<bool> g_title_covered{false}; // another screen (OPTIONS, TIPS, GALLERY, ...) is open over it
 void TitleUpdate(State& s) {
     const u64 menu = s.x[0];
-    if (IsTitle(menu))
+    if (IsTitle(menu)) {
         g_title_seen_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+        g_title_covered = R64(menu + kTitleChild) != 0;
+    }
     if (IsTitle(menu) && TitleBorrowed(menu) != ~0u) {
         const u64 anims = R64(menu + 0xa0), layout = anims ? R64(anims + 8) : 0;
         if (layout) {
@@ -645,6 +649,10 @@ void BuildTitleLabels(const QuitLabel* labels, size_t count, const char* texture
 }
 
 } // namespace
+
+bool TitleMenuOnTop() {
+    return TitleMenuShowing() && !g_title_covered;
+}
 
 bool TitleMenuShowing() {
     const s64 seen = g_title_seen_ns;
