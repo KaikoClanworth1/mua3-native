@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "core/memory.h"
+#include "gpu/shader/harvest.h"
 #include "gpu/vulkan/renderer_vk.h"
 
 namespace gpu {
@@ -43,9 +44,38 @@ bool VulkanRenderer::RefreshGeometry(GeomBuf& b, VkBufferUsageFlags usage, bool&
     }
     SyncGuest(b.addr, b.size, "vertex or index data read from guest memory");
     fill = !b.buf.buffer;
+    auto edge_hash = [&](u32 off, u32 n) {
+        u8 bytes[0x1000];
+        n = std::min<u32>(n, sizeof(bytes));
+        std::memset(bytes, 0, n);
+        g.ReadGpuPartial(b.addr + off, bytes, n);
+        return Hash64(bytes, n);
+    };
     std::vector<std::pair<u32, u32>> runs;
     if (!fill) {
-        CollectCpuWrites(b.cpu_ranges, runs, 2);
+        const u32 now = g.Mem().ClearSerial(2);
+        CollectCpuWrites(b.cpu_ranges, runs, 2, b.seen);
+        if (runs.empty()) {
+            b.seen = now;
+            b.dirty_streak = 0;
+            return true;
+        }
+        // Tracked again before anything is read: a write that lands meanwhile marks its page again.
+        for (auto& r : b.cpu_ranges)
+            g.Mem().TrackWrites(r.cpu, r.size, 2);
+        b.seen = g.Mem().ClearSerial(2);
+        // A page it has only a part of: the write may have been to a neighbour, its own bytes decide.
+        std::erase_if(runs, [&](const std::pair<u32, u32>& r) {
+            if (r.second >= 0x1000 || r.first >= b.size)
+                return false;
+            auto e = std::find_if(b.edges.begin(), b.edges.end(), [&](auto& x) { return x.first == r.first; });
+            const u64 h = edge_hash(r.first, r.second);
+            if (e == b.edges.end())
+                return b.edges.emplace_back(r.first, h), false;
+            const bool same = e->second == h;
+            e->second = h;
+            return same;
+        });
         if (runs.empty()) {
             b.dirty_streak = 0;
             return true;
@@ -69,6 +99,18 @@ bool VulkanRenderer::RefreshGeometry(GeomBuf& b, VkBufferUsageFlags usage, bool&
             b.cpu_ranges.push_back({u32(off), cpu, n});
             off += n;
         }
+        for (auto& r : b.cpu_ranges) // (before the caller reads it)
+            g.Mem().TrackWrites(r.cpu, r.size, 2);
+        b.seen = g.Mem().ClearSerial(2);
+        b.edges.clear();
+        for (auto& r : b.cpu_ranges) {
+            const u64 end = r.cpu + r.size;
+            const u32 head = u32(std::min(common::AlignUp(r.cpu, 0x1000), end) - r.cpu);
+            if (head)
+                b.edges.emplace_back(r.off, edge_hash(r.off, head));
+            if (const u64 tail = end & ~0xFFFull; end != tail && tail >= r.cpu + head)
+                b.edges.emplace_back(r.off + u32(tail - r.cpu), edge_hash(r.off + u32(tail - r.cpu), u32(end - tail)));
+        }
     }
     if (!fill) {
         static thread_local std::vector<u8> tmp;
@@ -81,8 +123,6 @@ bool VulkanRenderer::RefreshGeometry(GeomBuf& b, VkBufferUsageFlags usage, bool&
             UploadTo(b.buf, off, n, tmp.data());
         }
     }
-    for (auto& r : b.cpu_ranges)
-        g.Mem().TrackWrites(r.cpu, r.size, 2);
     return true;
 }
 

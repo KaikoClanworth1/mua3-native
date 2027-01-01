@@ -1329,9 +1329,10 @@ void VulkanRenderer::ForgetCode() {
 void VulkanRenderer::CheckShaderCode() {
     bool changed = false;
     for (auto& [addr, w] : watched_) {
-        if (!w.cpu || !G().Mem().ConsumeDirty(w.cpu, w.size, 3))
+        if (!w.cpu || !G().Mem().ConsumeDirty(w.cpu, w.size, 3, w.seen))
             continue;
         G().Mem().TrackWrites(w.cpu, w.size, 3);
+        w.seen = G().Mem().ClearSerial(3);
         if (Hash64(G().Mem().Ptr(w.cpu), w.size) != w.hash)
             changed = true;
     }
@@ -1352,9 +1353,10 @@ void VulkanRenderer::InvalidateRegion(u64 gpu_va, u64 size) {
 size_t VulkanRenderer::WatchCode(u64 gpu_va, size_t size) {
     if (const u64 cpu = G().As().Translate(gpu_va)) {
         G().Mem().TrackWrites(cpu, size, 3);
+        const u32 seen = G().Mem().ClearSerial(3);
         std::vector<u8> now(size);
         G().ReadGpuPartial(gpu_va, now.data(), size);
-        watched_[gpu_va] = {cpu, size, Hash64(now.data(), size)};
+        watched_[gpu_va] = {cpu, size, Hash64(now.data(), size), seen};
     }
     return size;
 }

@@ -410,6 +410,8 @@ private:
         Buffer buf;
         std::vector<GpuBuf::CpuRange> cpu_ranges;
         u64 first_seen = ~0ull, last_use = 0;
+        u32 seen = ~0u; // Memory::ClearSerial when its pages were last tracked
+        std::vector<std::pair<u32, u64>> edges; // offset and hash of its part of pages it shares with others
         u32 dirty_streak = 0;
         bool streaming = false; // rewritten every frame: not kept
         u32 index_size = 0, min_v = 0, max_v = 0;
@@ -603,6 +605,7 @@ private:
     void SavePipelineCache();
     struct Watched {
         u64 cpu = 0, size = 0, hash = 0;
+        u32 seen = ~0u; // Memory::ClearSerial when it was last tracked
     };
     std::unordered_map<u64, Watched> watched_; // by gpu address: shader code the address caches depend on
     u64 code_generation_ = 1;
@@ -745,14 +748,14 @@ struct Tic {
 };
 // Pages of a buffer the CPU wrote since they were last tracked on `channel`, as (buffer offset, size) runs.
 template <class Ranges>
-void CollectCpuWrites(const Ranges& ranges, std::vector<std::pair<u32, u32>>& out, u32 channel = 1) {
+void CollectCpuWrites(const Ranges& ranges, std::vector<std::pair<u32, u32>>& out, u32 channel = 1, u32 seen = ~0u) {
     auto& mem = G().Mem();
     for (auto& r : ranges) {
-        if (!mem.ConsumeDirty(r.cpu, r.size, channel))
+        if (!mem.ConsumeDirty(r.cpu, r.size, channel, seen))
             continue;
         for (u64 p = r.cpu & ~0xFFFull; p < r.cpu + r.size; p += 0x1000) {
             const u64 lo = std::max(p, r.cpu), hi = std::min(p + 0x1000, r.cpu + r.size);
-            if (mem.ConsumeDirty(lo, hi - lo, channel))
+            if (mem.ConsumeDirty(lo, hi - lo, channel, seen))
                 out.push_back({r.off + u32(lo - r.cpu), u32(hi - lo)});
         }
     }
