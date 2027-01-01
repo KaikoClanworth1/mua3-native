@@ -107,7 +107,7 @@
   "found": "2026-12-10",
   "by": "a player",
   "issue": "#37",
-  "detail": "Not reproduced. Needs an F4 capture taken while it is on screen."
+  "detail": "Not reproduced. A player's video shows darker floor in a box around the team, which fits the characters' shadow map. Needs an F4 capture taken while it is on screen."
  },
  {
   "id": "F010",
@@ -115,7 +115,7 @@
   "state": "open",
   "found": "2026-12-15",
   "by": "a player",
-  "detail": "Reported on RecompLauncher, RTX 5080, v0.4.8. No errors in the log. Not reproduced yet; asked for a screenshot or an F4 capture."
+  "detail": "Reported on RecompLauncher, RTX 5080, v0.4.8. No errors in the log. Not reproduced yet; asked for a screenshot or an F4 capture. It may be F017 (that version's setup also built the light shaders without the optimiser when few workers fitted in memory); not confirmed."
  },
  {
   "id": "F011",
@@ -209,5 +209,27 @@
   "fix": "They go to each player's own pad, strengthened and lengthened for pads with spinning-weight motors. Tested with simulated pads and the game's own commands in a fight; not yet felt on a real controller.",
   "commit": "6b9a3d3",
   "fixed_in": "v0.4.11"
+ },
+ {
+  "id": "F017",
+  "title": "Black rectangles around moving lights",
+  "state": "fixed",
+  "found": "2026-12-28",
+  "by": "a player",
+  "issue": "#66",
+  "cause": "PCs with 8 logical CPUs or fewer, little memory or few setup workers built the tiled light shaders without the shader compiler's optimiser, and that code draws wrongly. Reproduced on an RTX 4080 SUPER with the same setting. Direct3D 11 only.",
+  "fix": "These shaders are always built with the optimiser, and stored ones built without it are built again. Tested in the bomb corridor; the player has not confirmed it yet.",
+  "commit": "ce5731a"
+ },
+ {
+  "id": "F018",
+  "title": "Garbled names in the end credits",
+  "state": "fixed",
+  "found": "2026-11-23",
+  "by": "a player",
+  "issue": "#24",
+  "cause": "Write marks are one per 4 KB page: of two vertex buffers on one page, the first to look used the mark up and the second kept its old contents.",
+  "fix": "Each buffer remembers when it last looked, and marks used up since then count too. Tested with the start of the credits on Direct3D 11 and Vulkan.",
+  "commit": "46e6f52, c6e2770"
  }
 ]

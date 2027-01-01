@@ -8,7 +8,7 @@ check adds what it finds; `release_check.py fixed` and `add` record causes, fixe
 ### F010: Black boxes in the first mission's generator battle
 
 - **Found:** 2026-12-15 by a player
-- **What:** Reported on RecompLauncher, RTX 5080, v0.4.8. No errors in the log. Not reproduced yet; asked for a screenshot or an F4 capture.
+- **What:** Reported on RecompLauncher, RTX 5080, v0.4.8. No errors in the log. Not reproduced yet; asked for a screenshot or an F4 capture. It may be F017 (that version's setup also built the light shaders without the optimiser when few workers fitted in memory); not confirmed.
 - **Cause:** not known yet
 - **Fix:** none yet
 
@@ -16,7 +16,7 @@ check adds what it finds; `release_check.py fixed` and `add` record causes, fixe
 
 - **Found:** 2026-12-10 by a player
 - **Issue:** [#37](https://github.com/KaikoClanworth1/mua3-native/issues/37)
-- **What:** Not reproduced. Needs an F4 capture taken while it is on screen.
+- **What:** Not reproduced. A player's video shows darker floor in a box around the team, which fits the characters' shadow map. Needs an F4 capture taken while it is on screen.
 - **Cause:** not known yet
 - **Fix:** none yet
 
@@ -25,6 +25,20 @@ check adds what it finds; `release_check.py fixed` and `add` record causes, fixe
 Nothing.
 
 ## Fixed
+
+### F018: Garbled names in the end credits
+
+- **Found:** 2026-11-23 by a player
+- **Issue:** [#24](https://github.com/KaikoClanworth1/mua3-native/issues/24)
+- **Cause:** Write marks are one per 4 KB page: of two vertex buffers on one page, the first to look used the mark up and the second kept its old contents.
+- **Fix:** Each buffer remembers when it last looked, and marks used up since then count too. Tested with the start of the credits on Direct3D 11 and Vulkan. (46e6f52, c6e2770), not released yet
+
+### F017: Black rectangles around moving lights
+
+- **Found:** 2026-12-28 by a player
+- **Issue:** [#66](https://github.com/KaikoClanworth1/mua3-native/issues/66)
+- **Cause:** PCs with 8 logical CPUs or fewer, little memory or few setup workers built the tiled light shaders without the shader compiler's optimiser, and that code draws wrongly. Reproduced on an RTX 4080 SUPER with the same setting. Direct3D 11 only.
+- **Fix:** These shaders are always built with the optimiser, and stored ones built without it are built again. Tested in the bomb corridor; the player has not confirmed it yet. (ce5731a), not released yet
 
 ### F016: No controller rumbles
 
