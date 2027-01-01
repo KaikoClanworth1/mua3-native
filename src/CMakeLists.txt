@@ -196,7 +196,7 @@ else()
     message(STATUS "FFmpeg: not found in third_party/ffmpeg_build (scripts/build_ffmpeg.sh); movies use Media Foundation only")
 endif()
 
-add_executable(mua3 app/main.cpp app/alloc_trace.cpp app/debug_chapter.cpp app/debug_hero.cpp)
+add_executable(mua3 app/main.cpp app/alloc_trace.cpp app/debug_chapter.cpp app/debug_hero.cpp app/hitch_trace.cpp)
 target_link_libraries(mua3 PRIVATE nxcore platform dbghelp)
 # incremental-link thunks would sit between every pair of recompiled functions
 # /PDBALTPATH: the exe names its PDB without a path, so copies of the game load the PDB next to them (and a running

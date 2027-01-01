@@ -16,6 +16,9 @@ namespace hle {
 // the frame's deadline, kept on a steady grid from the previous ones.
 void LimitFrameRate();
 
+// Game frames handed to the display so far.
+u64 PresentCount();
+
 // Above 30 fps: the game waits for its renderer instead of dropping frames it has computed (frame_limit.cpp).
 void InstallShowEveryFrame(core::Memory& mem, kernel::Kernel& kernel, u64 main_base, int fps_target);
 

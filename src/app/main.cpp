@@ -36,6 +36,7 @@
 #include "gpu/d3d11/renderer_d3d11.h"
 #include "app/debug_chapter.h"
 #include "app/debug_hero.h"
+#include "app/hitch_trace.h"
 #include "platform/bug_capture.h"
 #include "gpu/d3d11/shader_cache.h"
 #include "gpu/d3d11/texture_stats.h"
@@ -985,6 +986,29 @@ static void FindShaders(const fs::path& game_dir) {
     }
 }
 
+// The game's code is some 200 MB of this exe, and Windows reads a page of it from the disk when it first runs. In play
+// that stopped the game thread for 100 ms and more at a time (#56: a new move or enemy runs code not used before, on a
+// busy or slow disk). One sequential read at launch, in the background; the pages stay in memory Windows can take back.
+static void PreloadOwnCode() {
+    if (std::getenv("MUA3_NO_CODE_PRELOAD")) // test aid
+        return;
+    std::thread([] {
+        const auto t0 = std::chrono::steady_clock::now();
+        u8* const base = reinterpret_cast<u8*>(GetModuleHandleW(nullptr));
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+        const size_t size = nt->OptionalHeader.SizeOfImage;
+        constexpr size_t kPiece = 8 << 20; // in pieces: other reads get their turn in between
+        bool ok = true;
+        for (size_t at = 0; at < size; at += kPiece) {
+            WIN32_MEMORY_RANGE_ENTRY range{base + at, std::min(kPiece, size - at)};
+            ok &= PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0) != FALSE;
+        }
+        LOG_INFO("Main", "game code read ahead: {} MB in {} ms{}", size >> 20,
+                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(),
+                 ok ? "" : " (not all of it)");
+    }).detach();
+}
+
 int main(int argc, char** argv) {
     SetUnhandledExceptionFilter(CrashFilter);
     std::signal(SIGABRT, [](int) { // fatal stops (Panic, std::terminate) end here
@@ -1153,6 +1177,7 @@ int main(int argc, char** argv) {
         }
     }
     timeBeginPeriod(1);
+    PreloadOwnCode();
     StartAllocTrace(); // MUA3_TRACE_VALLOC (diagnostic)
     // The exe names its PDB without a path (/PDBALTPATH): let in-process symbol lookups (profilers, stack dumps)
     // search the exe's folder.
@@ -1315,6 +1340,7 @@ int main(int argc, char** argv) {
             FindShaders(game_dir);
             renderer.Shaders()->RequestRescan();
         }).detach();
+    app::StartHitchTrace(); // MUA3_HITCH_STACKS
     if (std::getenv("MUA3_SAMPLE_GPU"))
         StartGpuSampler();
     // Test aid: MUA3_DUMP_RT=<seconds> dumps all colour render targets once.

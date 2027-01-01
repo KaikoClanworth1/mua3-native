@@ -28,6 +28,7 @@ constexpr u64 kMustShow = 0x1e5658;  // in the buffer, u8
 
 core::Memory* g_mem = nullptr;
 cpu::FunctionOverride g_hook;
+std::atomic<u64> g_presents{0};
 std::atomic<bool> g_fast{false}; // the game shows frames fast enough to wait for each
 
 void FrameDone(recomp::State& s) {
@@ -68,7 +69,10 @@ void InstallShowEveryFrame(core::Memory& mem, kernel::Kernel& kernel, u64 main_b
     LOG_INFO("Patch", "every frame the game computes is shown");
 }
 
+u64 PresentCount() { return g_presents.load(std::memory_order_relaxed); }
+
 void LimitFrameRate() {
+    g_presents.fetch_add(1, std::memory_order_relaxed);
     MeasurePresents();
     const core::Config& cfg = core::Sys().Cfg();
     const int limit = cfg.fps_limit;
