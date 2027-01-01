@@ -608,6 +608,51 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
             items.push_back(std::move(it));
         }
     }
+    // Mods keep code of their own in the game's free space: the zero words between its functions and the rest of the last
+    // code page. Two mods with different code in the same place can't both work, whichever is lower in the list: the hooks
+    // of one run into the code of the other, which crashes the game. One of them stays out. Slot Expansion stays in (the
+    // new characters need it), else the one lower in the list. Changes of the game's own instructions are left to the
+    // overlap check below.
+    {
+        std::vector<std::string> keep; // most wanted first
+        for (auto m = mods.rbegin(); m != mods.rend(); ++m)
+            if (std::any_of(items.begin(), items.end(), [&](const Item& it) { return it.mod == m->name; }))
+                keep.push_back(m->name);
+        std::stable_partition(keep.begin(), keep.end(), [](const std::string& n) {
+            return Upper(n).find("SLOT EXPANSION") != std::string::npos;
+        });
+        std::map<u64, std::pair<u32, std::string>> taken; // free word -> new value, mod
+        for (const std::string& name : keep) {
+            std::map<u64, u32> words;
+            for (const Item& it : items)
+                if (it.mod == name)
+                    for (const ips::Record& r : it.patch.records)
+                        for (size_t k = 0; k < r.bytes.size() && !ips::TouchesPortPatches(r.offset, r.bytes.size()); k++) {
+                            const u64 a = r.offset + k, w = a & ~3ull;
+                            if (a >= code_end || (w < text_size && mem.Read<u32>(base + w) != 0))
+                                continue;
+                            u32& v = words[w];
+                            const int shift = int(a & 3) * 8;
+                            v = (v & ~(0xFFu << shift)) | u32(r.bytes[k]) << shift;
+                        }
+            const auto clash = std::find_if(words.begin(), words.end(), [&](const auto& w) {
+                const auto t = taken.find(w.first);
+                return t != taken.end() && t->second.first != w.second;
+            });
+            if (clash == words.end()) {
+                for (const auto& [a, v] : words)
+                    taken.try_emplace(a, v, name);
+                continue;
+            }
+            const std::string other = taken.at(clash->first).second;
+            log.push_back(fmt::format("{} and {} both put code of their own in the same free place of the game "
+                                      "(main+{:#x})", name, other, clash->first));
+            LOG_WARN("Mods", "{}", log.back());
+            left_out.emplace_back(name, fmt::format("it can't be used together with {}: both add code in the same place. "
+                                                    "Turn one of them off or look for newer versions", other));
+            std::erase_if(items, [&](const Item& it) { return it.mod == name; });
+        }
+    }
     for (const auto& [mod, reason] : left_out) {
         log.push_back(mod + ": not loaded: " + reason);
         LOG_ERROR("Mods", "{}", log.back());
