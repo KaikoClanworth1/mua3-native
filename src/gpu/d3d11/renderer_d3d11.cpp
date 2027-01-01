@@ -1683,14 +1683,14 @@ void D3D11Renderer::ClearDepthStencil(bool depth, bool stencil, float depth_valu
 
 // Pages of a buffer the CPU wrote since they were last tracked on `channel`, as (buffer offset, size) runs.
 template <class Ranges>
-static void CollectCpuWrites(const Ranges& ranges, std::vector<std::pair<u32, u32>>& out, u32 channel = 1) {
+static void CollectCpuWrites(const Ranges& ranges, std::vector<std::pair<u32, u32>>& out, u32 channel = 1, u32 seen = ~0u) {
     auto& mem = G().Mem();
     for (auto& r : ranges) {
-        if (!mem.ConsumeDirty(r.cpu, r.size, channel))
+        if (!mem.ConsumeDirty(r.cpu, r.size, channel, seen))
             continue;
         for (u64 p = r.cpu & ~0xFFFull; p < r.cpu + r.size; p += 0x1000) {
             const u64 lo = std::max(p, r.cpu), hi = std::min(p + 0x1000, r.cpu + r.size);
-            if (mem.ConsumeDirty(lo, hi - lo, channel))
+            if (mem.ConsumeDirty(lo, hi - lo, channel, seen))
                 out.push_back({r.off + u32(lo - r.cpu), u32(hi - lo)});
         }
     }
@@ -2438,9 +2438,38 @@ bool D3D11Renderer::RefreshGeometry(GeomBuf& b, D3D11_BIND_FLAG bind, bool& fill
     }
     SyncGuest(b.addr, b.size, 7);
     fill = !b.buf;
+    auto edge_hash = [&](u32 off, u32 n) {
+        u8 bytes[0x1000];
+        n = std::min<u32>(n, sizeof(bytes));
+        std::memset(bytes, 0, n);
+        g.ReadGpuPartial(b.addr + off, bytes, n);
+        return Hash64(bytes, n);
+    };
     std::vector<std::pair<u32, u32>> runs;
     if (!fill) {
-        CollectCpuWrites(b.cpu_ranges, runs, 2);
+        const u32 now = g.Mem().ClearSerial(2);
+        CollectCpuWrites(b.cpu_ranges, runs, 2, b.seen);
+        if (runs.empty()) {
+            b.seen = now;
+            b.dirty_streak = 0;
+            return true;
+        }
+        // Tracked again before anything is read: a write that lands meanwhile marks its page again.
+        for (auto& r : b.cpu_ranges)
+            g.Mem().TrackWrites(r.cpu, r.size, 2), g_prof_track_bytes[2] += r.size;
+        b.seen = g.Mem().ClearSerial(2);
+        // A page it has only a part of: the write may have been to a neighbour, its own bytes decide.
+        std::erase_if(runs, [&](const std::pair<u32, u32>& r) {
+            if (r.second >= 0x1000 || r.first >= b.size)
+                return false;
+            auto e = std::find_if(b.edges.begin(), b.edges.end(), [&](auto& x) { return x.first == r.first; });
+            const u64 h = edge_hash(r.first, r.second);
+            if (e == b.edges.end())
+                return b.edges.emplace_back(r.first, h), false;
+            const bool same = e->second == h;
+            e->second = h;
+            return same;
+        });
         if (runs.empty()) {
             b.dirty_streak = 0;
             return true;
@@ -2466,6 +2495,18 @@ bool D3D11Renderer::RefreshGeometry(GeomBuf& b, D3D11_BIND_FLAG bind, bool& fill
             b.cpu_ranges.push_back({u32(off), cpu, n});
             off += n;
         }
+        for (auto& r : b.cpu_ranges) // (before the caller reads it)
+            g.Mem().TrackWrites(r.cpu, r.size, 2), g_prof_track_bytes[2] += r.size;
+        b.seen = g.Mem().ClearSerial(2);
+        b.edges.clear();
+        for (auto& r : b.cpu_ranges) {
+            const u64 end = r.cpu + r.size;
+            const u32 head = u32(std::min(common::AlignUp(r.cpu, 0x1000), end) - r.cpu);
+            if (head)
+                b.edges.emplace_back(r.off, edge_hash(r.off, head));
+            if (const u64 tail = end & ~0xFFFull; end != tail && tail >= r.cpu + head)
+                b.edges.emplace_back(r.off + u32(tail - r.cpu), edge_hash(r.off + u32(tail - r.cpu), u32(end - tail)));
+        }
     }
     if (!fill) {
         static thread_local std::vector<u8> tmp;
@@ -2477,8 +2518,6 @@ bool D3D11Renderer::RefreshGeometry(GeomBuf& b, D3D11_BIND_FLAG bind, bool& fill
             UploadToBuffer(b.buf.Get(), box, tmp.data(), kUpGeometry);
         }
     }
-    for (auto& r : b.cpu_ranges)
-        g.Mem().TrackWrites(r.cpu, r.size, 2), g_prof_track_bytes[2] += r.size;
     return true;
 }
 
@@ -5112,6 +5151,7 @@ size_t D3D11Renderer::WatchCode(u64 gpu_va, size_t size, u8* out, size_t out_siz
         g.Mem().TrackWrites(cpu, n, 3);
         off += n;
     }
+    w.seen = g.Mem().ClearSerial(3);
     std::memset(out, 0, out_size);
     const size_t got = g.ReadGpuPartial(gpu_va, out, out_size);
     w.hash = Hash64(out, std::min(size, out_size));
@@ -5136,11 +5176,12 @@ void D3D11Renderer::CheckShaderCode() {
     for (auto& [va, w] : watched_code_) {
         bool written = false;
         for (auto& [cpu, n] : w.cpu)
-            written |= g.Mem().ConsumeDirty(cpu, n, 3);
+            written |= g.Mem().ConsumeDirty(cpu, n, 3, w.seen);
         if (!written)
             continue;
         for (auto& [cpu, n] : w.cpu)
             g.Mem().TrackWrites(cpu, n, 3);
+        w.seen = g.Mem().ClearSerial(3);
         now.assign(w.size, 0);
         g.ReadGpuPartial(va, now.data(), now.size());
         if (Hash64(now.data(), now.size()) == w.hash)

@@ -223,6 +223,7 @@ private:
     struct WatchedCode {
         std::vector<std::pair<u64, u64>> cpu; // (address, size)
         u64 size = 0, hash = 0;
+        u32 seen = 0; // Memory::ClearSerial after its own tracking
     };
     common::U64Map<WatchedCode> watched_code_; // by GPU address
     size_t WatchCode(u64 gpu_va, size_t size, u8* out, size_t out_size);
@@ -379,6 +380,8 @@ private:
         u32 size = 0;
         ComPtr<ID3D11Buffer> buf;
         std::vector<GpuBuf::CpuRange> cpu_ranges;
+        u32 seen = 0;                            // Memory::ClearSerial after its own tracking
+        std::vector<std::pair<u32, u64>> edges;  // (offset, content hash) of the pages it has only a part of
         u32 dirty_streak = 0;
         bool streaming = false;
         u64 last_use = 0, first_seen = ~0ull;

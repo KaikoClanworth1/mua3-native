@@ -252,9 +252,19 @@ static void ForEachPage(const CachedTexture& t, F f) {
             off += chunk;
         }
 }
+// Tracks all of it again and hashes its pages: before its bytes are read, so a write that lands meanwhile counts.
+static u64 TrackAndHash(CachedTexture& t);
 static void HashPages(CachedTexture& t) {
     t.page_hash.clear();
     ForEachPage(t, [&](size_t, u64 cpu, u64 n) { t.page_hash.push_back(ContentHash(G().Mem().Ptr(cpu), size_t(n))); });
+}
+static u64 TrackAndHash(CachedTexture& t) {
+    u64 bytes = 0;
+    for (auto& [a, n] : t.cpu_ranges)
+        G().Mem().TrackWrites(a, n), bytes += n;
+    t.seen = G().Mem().ClearSerial();
+    HashPages(t);
+    return bytes;
 }
 // The dirty pages whose contents differ from when the texture was decoded, as (offset, size) in the texture: each dirty
 // page is write-tracked again first, then re-hashed (its new hash kept), so a write that lands meanwhile marks it
@@ -271,7 +281,7 @@ static u64 ChangedPages(CachedTexture& t, std::vector<std::pair<u64, u64>>& out)
     dirty.clear();
     u64 off = 0, tracked = 0;
     ForEachPage(t, [&](size_t k, u64 cpu, u64 n) {
-        if (G().Mem().ConsumeDirty(cpu, n))
+        if (G().Mem().ConsumeDirty(cpu, n, 0, t.seen))
             dirty.push_back({k, off, cpu, n});
         off += n;
     });
@@ -285,6 +295,7 @@ static u64 ChangedPages(CachedTexture& t, std::vector<std::pair<u64, u64>>& out)
         tracked += end - dirty[i].cpu;
         i = j;
     }
+    t.seen = G().Mem().ClearSerial();
     for (const Dirty& d : dirty) {
         const u64 h = ContentHash(G().Mem().Ptr(d.cpu), size_t(d.n));
         if (d.k < t.page_hash.size() && h == t.page_hash[d.k])
@@ -568,11 +579,13 @@ ID3D11ShaderResourceView* TextureCache::Get(const TicEntry& tic, const shader::T
             return it->second->srv.Get();
         }
         bool dirty = false;
+        const u32 cleared = G().Mem().ClearSerial();
         for (auto& [a, s] : it->second->cpu_ranges)
-            dirty |= G().Mem().ConsumeDirty(a, s);
+            dirty |= G().Mem().ConsumeDirty(a, s, 0, it->second->seen);
         if (!dirty && VerifyTexelBuffer(dev_, ctx_, *it->second, addr, frame_))
             dirty = true; // (MUA3_TB_VERIFY=2: a stale copy found is refreshed below)
         if (!dirty) {
+            it->second->seen = cleared; // (every page looked at)
             it->second->last_use = frame_;
             return it->second->srv.Get();
         }
@@ -625,14 +638,12 @@ ID3D11ShaderResourceView* TextureCache::Get(const TicEntry& tic, const shader::T
                 t.last_use = frame_;
                 return t.srv.Get();
             }
+            tracked_bytes += TrackAndHash(t);
             tmp.assign(bd.ByteWidth, 0);
             G().ReadGpuPartial(addr, tmp.data(), bd.ByteWidth);
             CountUpload(kUpTextureWhole, bd.ByteWidth);
             ctx_->UpdateSubresource(t.res.Get(), 0, nullptr, tmp.data(), 0, 0);
             g_texture_stats.reupload_bytes.fetch_add(bd.ByteWidth, std::memory_order_relaxed);
-            HashPages(t);
-            for (auto& [a, n] : t.cpu_ranges)
-                G().Mem().TrackWrites(a, n), tracked_bytes += n;
             t.last_use = frame_;
             return t.srv.Get();
         }
@@ -802,7 +813,8 @@ bool TextureCache::UpdateRects(const TicEntry& tic, const shader::TextureUse& us
     if (!guest)
         return decline("guest memory not contiguous");
     static thread_local std::vector<BlockLinearRect> rects;
-    if (whole) {
+    if (whole) { // (its pages tracked and hashed again, as Upload does)
+        tracked_bytes += TrackAndHash(t);
         rects.assign(1, BlockLinearRect{0, 0, bw, bh, 0});
     } else if (block_linear) {
         BlockLinearRects(bw, bh, bpb, bhl, changed.data(), changed.size(), rects);
@@ -862,11 +874,6 @@ bool TextureCache::UpdateRects(const TicEntry& tic, const shader::TextureUse& us
             ctx_->UpdateSubresource(t.res.Get(), 0, &box, lin.data(), pitch, 0);
             uploaded += u64(pitch) * r.h;
         }
-    }
-    if (whole) { // (the whole texture: its pages hashed and tracked again, as Upload does)
-        for (auto& [a, n] : t.cpu_ranges)
-            G().Mem().TrackWrites(a, n), tracked_bytes += n;
-        HashPages(t);
     }
     if (!whole)
         g_texture_stats.partial.fetch_add(1, std::memory_order_relaxed);
@@ -998,7 +1005,10 @@ ID3D11ShaderResourceView* TextureCache::Upload(const TicEntry& tic, const shader
             G().Mem().TrackWrites(cpu, n), tracked_bytes += n;
             off += n;
         }
+        tex->seen = G().Mem().ClearSerial();
         HashPages(*tex);
+    } else {
+        tracked_bytes += TrackAndHash(*reuse);
     }
     // Read guest memory in place when it is contiguous (textures rewritten every frame make this a hot path).
     const u8* guest = G().GpuPtr(tic.Address(), size_t(total));
@@ -1061,9 +1071,6 @@ ID3D11ShaderResourceView* TextureCache::Upload(const TicEntry& tic, const shader
         for (size_t i = 0; i < init.size(); i++)
             ctx_->UpdateSubresource(reuse->res.Get(), UINT(i), nullptr, init[i].pSysMem, init[i].SysMemPitch,
                                     init[i].SysMemSlicePitch);
-        for (auto& [a, n] : reuse->cpu_ranges)
-            G().Mem().TrackWrites(a, n), tracked_bytes += n;
-        HashPages(*reuse);
         reuse->last_use = frame_;
         return reuse->srv.Get();
     }

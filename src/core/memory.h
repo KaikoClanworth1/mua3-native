@@ -149,8 +149,12 @@ public:
     // 3: shader code), so one re-tracking a page does not hide the write from the others.
     static constexpr u32 kDirtyChannels = 4;
     void TrackWrites(u64 addr, u64 size, u32 channel = 0);
-    // True if any page in the range was written since it was last tracked on this channel.
-    bool ConsumeDirty(u64 addr, u64 size, u32 channel = 0);
+    // True if any page in the range was written since it was last tracked on this channel. The mark is one per page and
+    // channel, and tracking uses it up: of two buffers on one page, the first to look hid the write from the second
+    // (GitHub #24: the credits' lines kept the text of older ones). A caller that keeps a copy therefore passes `seen`,
+    // ClearSerial() as it was right after its own TrackWrites: marks used up by others since then count too.
+    bool ConsumeDirty(u64 addr, u64 size, u32 channel = 0, u32 seen = ~0u);
+    u32 ClearSerial(u32 channel = 0) const { return clear_serial_[channel].load(std::memory_order_acquire); }
     bool HandleWriteFault(uintptr_t host_addr);
     // Once per presented frame (GPU thread): MUA3_FAULT_STATS=1 logs the write faults every 300 frames.
     void FrameTick();
@@ -186,6 +190,10 @@ private:
 #if defined(__ANDROID__)
     u64 reserve_begin_ = 0, reserve_end_ = 0; // the one block every guest address is in
 #endif
+    // Per page and channel: the serial of the TrackWrites that last used its mark up, in blocks made when first needed.
+    static constexpr u32 kClearBlockBits = 10; // pages a block
+    std::atomic<std::atomic<u32>*>* clears_[kDirtyChannels]{};
+    std::atomic<u32> clear_serial_[kDirtyChannels]{};
     std::mutex track_mutex_;
     // Write-fault statistics (MUA3_FAULT_STATS=1, under track_mutex_): which channels tracked each page (bit per
     // channel), and per faulting page its last fault frame, consecutive-frame streak and faults in the window.

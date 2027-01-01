@@ -115,6 +115,11 @@ Memory::Memory() {
     g_tracking_memory = this;
     AddVectoredExceptionHandler(1, WriteTrackingHandler);
 #endif
+    for (auto& c : clears_) { // (calloc: a large block of zero pages, committed by the system as they are touched)
+        c = static_cast<std::atomic<std::atomic<u32>*>*>(std::calloc(size_t(layout::kSpaceEnd >> 12 >> kClearBlockBits), sizeof(*c)));
+        if (!c)
+            PANIC("Out of memory for the page marks");
+    }
     if (std::getenv("MUA3_FAULT_STATS")) {
         fault_stats_ = true;
         owner_.assign(size_t(layout::kSpaceEnd >> 12), 0);
@@ -214,11 +219,21 @@ void Memory::TrackWrites(u64 addr, u64 size, u32 channel) {
     const u64 first = addr >> 12, last = (addr + size - 1) >> 12;
     u64 run_start = 0;
     bool in_run = false;
+    const u32 serial = clear_serial_[channel].load(std::memory_order_relaxed) + 1;
+    bool cleared = false;
     for (u64 p = first; p <= last + 1; p++) {
         bool need = false;
         if (p <= last) {
             const u64 bit = 1ull << (p & 63);
-            dirty_bits_[channel][size_t(p >> 6)].fetch_and(~bit);
+            if (dirty_bits_[channel][size_t(p >> 6)].fetch_and(~bit) & bit) { // used up: noted for the page's others
+                auto& slot = clears_[channel][size_t(p >> kClearBlockBits)];
+                std::atomic<u32>* block = slot.load(std::memory_order_relaxed);
+                if (!block && (block = static_cast<std::atomic<u32>*>(std::calloc(size_t(1) << kClearBlockBits, sizeof(*block)))))
+                    slot.store(block, std::memory_order_release);
+                if (block)
+                    block[p & ((1u << kClearBlockBits) - 1)].store(serial, std::memory_order_relaxed);
+                cleared = true;
+            }
             if (hot_mode_ && (hot_bits_[size_t(p >> 6)].load(std::memory_order_relaxed) & bit))
                 need = false; // hot: left writable, SubmitTick compares it
             else
@@ -239,9 +254,11 @@ void Memory::TrackWrites(u64 addr, u64 size, u32 channel) {
             in_run = false;
         }
     }
+    if (cleared)
+        clear_serial_[channel].store(serial, std::memory_order_release);
 }
 
-bool Memory::ConsumeDirty(u64 addr, u64 size, u32 channel) {
+bool Memory::ConsumeDirty(u64 addr, u64 size, u32 channel, u32 seen) {
     if (!size)
         return false;
     // 64 pages per word: mask the first and last words of the range.
@@ -256,6 +273,16 @@ bool Memory::ConsumeDirty(u64 addr, u64 size, u32 channel) {
             CompareHot(std::max(first, w << 6), std::min(last, (w << 6) + 63));
         if (dirty_bits_[channel][size_t(w)].load(std::memory_order_relaxed) & mask)
             return true;
+    }
+    if (seen >= clear_serial_[channel].load(std::memory_order_acquire))
+        return false;
+    for (u64 p = first; p <= last;) {
+        const u64 end = std::min(last + 1, ((p >> kClearBlockBits) + 1) << kClearBlockBits);
+        if (const std::atomic<u32>* block = clears_[channel][size_t(p >> kClearBlockBits)].load(std::memory_order_acquire))
+            for (u64 q = p; q < end; q++)
+                if (block[q & ((1u << kClearBlockBits) - 1)].load(std::memory_order_relaxed) > seen)
+                    return true;
+        p = end;
     }
     return false;
 }
