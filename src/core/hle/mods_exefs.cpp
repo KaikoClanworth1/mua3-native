@@ -132,6 +132,8 @@ struct Tools {
     fs::path vcvars, clang;
 };
 Tools FindTools() { // (what the setup finds: common/cpp_tools.h)
+    if (const char* e = std::getenv("MUA3_TEST_NO_CPP_TOOLS"); e && *e == '1') // (tests: a PC without them)
+        return {};
     const auto all = common::ListVisualStudio();
     const int best = common::NewestCpp(all);
     if (best < 0)
@@ -253,17 +255,20 @@ u64 GameModulesEnd(const fs::path& game_dir, u64 next) {
 // Builds the patch module for `ips` (in order) and the mods' code modules into `dir`\module.dll. `why` gets the reason
 // on failure. `main_text`: the size of main's code, with the space behind it when a patch adds code there.
 bool BuildModule(const std::vector<fs::path>& ips, const std::vector<Extra>& extra, u64 main_text, const fs::path& game_dir,
-                 const fs::path& dir, std::string& why) {
+                 const fs::path& dir, std::string& why, NoCode& problem) {
+    problem = NoCode::SdkMissing;
     const Sdk sdk = FindSdk();
     if (!sdk.Valid()) {
         why = "the setup's sdk folder was not found (set MUA3_SDK, or rebuild the game with the setup)";
         return false;
     }
+    problem = NoCode::ToolsMissing;
     const Tools tools = FindTools();
     if (tools.vcvars.empty()) {
         why = "the C++ tools (Visual Studio Build Tools, as the setup uses) were not found";
         return false;
     }
+    problem = NoCode::Failed;
     std::error_code ec;
     fs::create_directories(dir, ec);
     // the code images, made once from the install
@@ -450,6 +455,19 @@ int BindModuleCalls(core::Memory& mem, u64 base, u64 size, const std::vector<Ext
     return n;
 }
 
+// New characters and changed abilities for Slot Expansion: a folder the game itself never opens.
+bool HasSlots(const Mod& m) {
+    std::error_code ec;
+    return !m.romfs.empty() && fs::is_directory(m.romfs / "SLOTS", ec);
+}
+// (Seen in play: with Slot Expansion's hero select screen and without its code, HERO SELECT in the menu never opens.)
+bool UsesSlotExpansion(const Mod& m) {
+    std::error_code ec;
+    return HasSlots(m) ||
+           (!m.romfs.empty() &&
+            fs::exists(m.romfs / "UI" / "screenlayout" / "05_chara_select_A_base" / "05_chara_select_A_base.kscl", ec));
+}
+
 } // namespace
 
 const std::vector<CodeModule>& CodeModules() { return g_code_modules; }
@@ -537,6 +555,17 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
     }
     auto is_left_out = [&](const std::string& mod) {
         return std::any_of(left_out.begin(), left_out.end(), [&](auto& l) { return l.first == mod; });
+    };
+    // Mods made for Slot Expansion stay out with it: new characters, and its hero select screen brought by another mod.
+    auto leave_out_dependents = [&] {
+        const auto base_mod = std::find_if(mods.begin(), mods.end(), [&](const Mod& m) {
+            return m.enabled && Upper(m.name).find("SLOT EXPANSION") != std::string::npos && is_left_out(m.name);
+        });
+        if (base_mod == mods.end())
+            return;
+        for (const Mod& m : mods)
+            if (m.enabled && !is_left_out(m.name) && UsesSlotExpansion(m))
+                left_out.emplace_back(m.name, "it needs " + base_mod->name + ", which is not loaded");
     };
     // The names this patch gives main's imports that no code module exports: rtld would find nothing there.
     auto unknown_import = [&](const ips::Patch& p) {
@@ -675,6 +704,8 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
                     taken_by.emplace(a, name);
         }
     }
+    leave_out_dependents();
+    std::erase_if(items, [&](const Item& it) { return is_left_out(it.mod); });
     for (const auto& [mod, reason] : left_out) {
         log.push_back(mod + ": not loaded: " + reason);
         LOG_ERROR("Mods", "{}", log.back());
@@ -833,6 +864,7 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
     static std::vector<LoadedModule> loaded; // (kept for the whole run)
     bool code_ok = !any_code;
     std::string why;
+    NoCode problem = NoCode::Failed;
     if (any_code) {
         const Sdk sdk = FindSdk(); // a new recomp.exe makes a new module
         std::error_code ec;
@@ -852,7 +884,7 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
                     const fs::path patch = ModsDir() / ".exefs" / "patches.ips";
                     fs::create_directories(patch.parent_path(), ec);
                     common::WriteFile(patch, merged);
-                    built = BuildModule({patch}, extra, main_text, game_dir, dir, why);
+                    built = BuildModule({patch}, extra, main_text, game_dir, dir, why, problem);
                     if (!built) {
                         log.push_back("the code patches could not be built: " + why);
                         LOG_ERROR("Mods", "{}", log.back());
@@ -867,6 +899,7 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
                         return f.fn && f.entry >= x.m.base && f.entry < x.m.base + x.text_size;
                     })) {
                     usable = false;
+                    problem = NoCode::SdkMissing;
                     why = "the setup's sdk folder is of an older version that can't build code modules: update the port "
                           "with the setup";
                 }
@@ -895,9 +928,25 @@ void ApplyExefs(core::Memory& mem, cpu::CoreFactory& cpu, u64 base, u64 text_siz
             left_out.emplace_back(it.mod, "its code could not be built: " + why);
             LOG_ERROR("Mods", "{}: not loaded: {}", it.mod, left_out.back().second);
         }
+    {
+        std::vector<std::string> names; // those the code is missing for, and those that need them
+        if (!code_ok) {
+            const size_t before = left_out.size();
+            leave_out_dependents();
+            for (size_t i = before; i < left_out.size(); i++) {
+                log.push_back(left_out[i].first + ": not loaded: " + left_out[i].second);
+                LOG_ERROR("Mods", "{}", log.back());
+            }
+            for (const Mod& m : mods)
+                if (is_left_out(m.name))
+                    names.push_back(m.name);
+        }
+        const bool heroes = std::any_of(mods.begin(), mods.end(), [&](const Mod& m) { return is_left_out(m.name) && HasSlots(m); });
+        TellLeftOut(names, problem, heroes, U8(ModsDir() / ".exefs" / "left_out_told.txt"));
+    }
     for (Item& it : items) {
         if (std::any_of(left_out.begin(), left_out.end(), [&](auto& l) { return l.first == it.mod; })) {
-            log.push_back(fmt::format("{}: exefs\\{} not applied (its code patches could not be built): the mod is left out",
+            log.push_back(fmt::format("{}: exefs\\{} not applied: the mod is left out",
                                       it.mod, U8(it.file.filename())));
             continue;
         }

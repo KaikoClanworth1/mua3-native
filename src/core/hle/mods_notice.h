@@ -1,6 +1,8 @@
 // The small window shown while the game builds the patch module of a new set of code mods (mods_exefs.cpp): it can take
 // minutes, before the game has a window of its own, and players took it for a game that does not start.
 #pragma once
+#include <string>
+#include <vector>
 
 namespace hle::mods {
 
@@ -15,5 +17,14 @@ private:
     struct Impl;
     Impl* impl_ = nullptr;
 };
+
+// Why the code of a set of mods is missing.
+enum class NoCode { ToolsMissing, SdkMissing, Failed };
+
+// Tells the player, before the game starts, that `mods` are not loaded, why, and what to do. Waits for the button, and goes
+// on by itself after a minute (a PC in the living room has no mouse at hand). Once per set of mods and reason: what was
+// told is kept in `told`; with no mods it forgets that, so the same trouble later is told again. Nothing in test runs.
+// `heroes`: new characters are among the mods, which a saved team may still hold.
+void TellLeftOut(const std::vector<std::string>& mods, NoCode why, bool heroes, const std::string& told);
 
 } // namespace hle::mods

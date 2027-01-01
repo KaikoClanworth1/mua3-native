@@ -33,10 +33,11 @@ struct Mod {
     int overrides = 0, addons = 0;
     // filled in by the exefs layer at launch: the mod's IPS records written into the game (0: none, or refused)
     int patched = 0;
-    // The mod's code patch could not be built, so none of its files are used this launch (why, for the player)
+    // None of the mod's files are used this launch (`romfs` is empty then), and why, for the player: its code patch could
+    // not be built, or it needs a mod that is left out
     std::string left_out;
     // Something to load: RomFS files or IPS patches. (A mod list should say "no game files" only when this is false.)
-    bool HasFiles() const { return !romfs.empty() || !ips.empty(); }
+    bool HasFiles() const { return !romfs.empty() || !ips.empty() || !left_out.empty(); }
 };
 
 // A folder of the game's own RomFS (DATA, UI, ACTION, ...), any case: part of a mod's files, never a mod's name.

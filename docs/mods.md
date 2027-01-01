@@ -96,7 +96,12 @@ come, and turn on and off with `order.txt` like any mod.
   installed (the same search as the setup's, `src/common/cpp_tools.cpp`: also a Visual Studio that waits for a restart).
   The setup keeps the part of `sdk` this needs in the install folder (`mod_sdk`), so the downloaded package can be
   deleted. If the code can't be built, the whole mod is left out for that launch (its other files alone would break the
-  game: a close camera that no longer turns, issue 59), and `mods.log` and the MODS page say so.
+  game: a close camera that no longer turns, issue 59), and `mods.log` and the MODS page say so. A message before the
+  game starts also names these mods, the reason (the C++ tools are missing, or the build failed) and what to do. It comes
+  once per set of mods, not at every start.
+- **When Slot Expansion is left out, the mods made for it are too**: new characters and changed abilities (a `SLOTS`
+  folder), and a mod that brings its hero select screen (without the code HERO SELECT does not open). All other mods
+  still load.
 - **The patch must be for this version** (the file name is the game's build id). A patch for another version is
   skipped with a line in the log. Patches over the port's own code changes (the frame-rate patch) are refused.
 - **`mods.log`** lists, per patch, the records written (code or data), the game functions they change, the module

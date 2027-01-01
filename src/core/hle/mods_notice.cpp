@@ -1,11 +1,13 @@
 #include "core/hle/mods_notice.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <fstream>
 #include <thread>
 
 #include <windows.h>
+#include <windowsx.h>
 
 #include "common/common.h"
 
@@ -178,6 +180,221 @@ BuildNotice::~BuildNotice() {
     impl_->stop = true;
     impl_->thread.join();
     delete impl_;
+}
+
+namespace {
+
+struct LeftOutWindow {
+    std::wstring text;
+    int dpi = 96, height = 0;
+    HFONT title = nullptr, body = nullptr;
+    ULONGLONG t0 = GetTickCount64();
+    bool done = false;
+    static constexpr int kWidth = 520, kSeconds = 60;
+
+    int S(int v) const { return MulDiv(v, dpi, 96); }
+    RECT Button() const { return {S(24), height - S(54), S(204), height - S(18)}; }
+
+    void Draw(HDC win, const RECT& r) {
+        HDC dc = CreateCompatibleDC(win);
+        HBITMAP bmp = CreateCompatibleBitmap(win, r.right, r.bottom);
+        const HGDIOBJ old_bmp = SelectObject(dc, bmp), old_font = SelectObject(dc, title);
+        const auto fill = [&](const RECT& q, COLORREF c) {
+            HBRUSH b = CreateSolidBrush(c);
+            FillRect(dc, &q, b);
+            DeleteObject(b);
+        };
+        fill(r, RGB(16, 20, 32));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 221, 0));
+        RECT q{S(24), S(18), r.right - S(24), S(52)};
+        DrawTextW(dc, L"Some of your mods are not loaded", -1, &q, DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, body);
+        SetTextColor(dc, RGB(230, 232, 240));
+        q = {S(24), S(58), r.right - S(24), r.bottom - S(66)};
+        DrawTextW(dc, text.c_str(), -1, &q, DT_WORDBREAK | DT_NOPREFIX);
+        q = Button();
+        fill(q, RGB(255, 221, 0));
+        SetTextColor(dc, RGB(16, 20, 32));
+        DrawTextW(dc, L"Start the game", -1, &q, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+        SetTextColor(dc, RGB(150, 158, 180));
+        q = {q.right + S(16), q.top, r.right - S(24), q.bottom};
+        const int left = std::max(0, kSeconds - int((GetTickCount64() - t0) / 1000));
+        DrawTextW(dc, (L"Starts by itself in " + std::to_wstring(left) + L" s").c_str(), -1, &q,
+                  DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        BitBlt(win, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, old_font);
+        SelectObject(dc, old_bmp);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+    }
+
+    static LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+        auto* self = reinterpret_cast<LeftOutWindow*>(GetWindowLongPtrW(w, GWLP_USERDATA));
+        if (!self)
+            return DefWindowProcW(w, m, wp, lp);
+        const POINT at{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        const RECT b = self->Button();
+        switch (m) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(w, &ps);
+            RECT r;
+            GetClientRect(w, &r);
+            self->Draw(dc, r);
+            EndPaint(w, &ps);
+            return 0;
+        }
+        case WM_TIMER:
+            InvalidateRect(w, nullptr, FALSE);
+            self->done |= GetTickCount64() - self->t0 >= ULONGLONG(kSeconds) * 1000;
+            return 0;
+        case WM_LBUTTONUP:
+            self->done |= PtInRect(&b, at) != 0;
+            return 0;
+        case WM_KEYDOWN:
+            self->done |= wp == VK_RETURN || wp == VK_SPACE || wp == VK_ESCAPE;
+            return 0;
+        case WM_CLOSE:
+            self->done = true;
+            return 0;
+        }
+        return DefWindowProcW(w, m, wp, lp);
+    }
+
+    void Save(const wchar_t* file) {
+        BITMAPINFOHEADER h{sizeof(h), S(kWidth), height, 1, 32};
+        void* px = nullptr;
+        HDC dc = CreateCompatibleDC(nullptr);
+        HBITMAP bmp = CreateDIBSection(dc, reinterpret_cast<BITMAPINFO*>(&h), DIB_RGB_COLORS, &px, nullptr, 0);
+        const HGDIOBJ old = SelectObject(dc, bmp);
+        Draw(dc, {0, 0, h.biWidth, h.biHeight});
+        GdiFlush();
+        const DWORD size = DWORD(h.biWidth * h.biHeight * 4);
+        const BITMAPFILEHEADER f{0x4D42, DWORD(sizeof(f) + sizeof(h) + size), 0, 0, DWORD(sizeof(f) + sizeof(h))};
+        std::ofstream out(file, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(&f), sizeof(f)).write(reinterpret_cast<const char*>(&h), sizeof(h));
+        out.write(static_cast<const char*>(px), size);
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+    }
+
+    void Run(const wchar_t* file) {
+        dpi = int(GetDpiForSystem());
+        const auto font = [&](int px, int weight) {
+            return CreateFontW(-S(px), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        };
+        title = font(22, FW_BOLD), body = font(15, FW_NORMAL);
+        HDC dc = CreateCompatibleDC(nullptr);
+        const HGDIOBJ old = SelectObject(dc, body);
+        RECT q{0, 0, S(kWidth - 48), 0};
+        DrawTextW(dc, text.c_str(), -1, &q, DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+        SelectObject(dc, old);
+        DeleteDC(dc);
+        height = S(58) + q.bottom + S(70);
+        if (file)
+            Save(file);
+        else
+            Show();
+        DeleteObject(title);
+        DeleteObject(body);
+    }
+
+    void Show() {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = Proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)) /* the arrow */;
+        wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1));
+        wc.lpszClassName = L"MUA3ModsLeftOut";
+        RegisterClassW(&wc);
+        const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        RECT r{0, 0, S(kWidth), height};
+        AdjustWindowRect(&r, style, FALSE);
+        const int cx = r.right - r.left, cy = r.bottom - r.top;
+        HWND w = CreateWindowExW(0, wc.lpszClassName, L"MUA3 Native", style, (GetSystemMetrics(SM_CXSCREEN) - cx) / 2,
+                                 (GetSystemMetrics(SM_CYSCREEN) - cy) / 2, cx, cy, nullptr, nullptr, wc.hInstance, nullptr);
+        if (w) {
+            SetWindowLongPtrW(w, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+            SetTimer(w, 1, 250, nullptr);
+            ShowWindow(w, SW_SHOWNORMAL);
+            SetForegroundWindow(w);
+            MSG msg;
+            while (!done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            DestroyWindow(w);
+        }
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    }
+};
+
+} // namespace
+
+void TellLeftOut(const std::vector<std::string>& mods, NoCode why, bool heroes, const std::string& told) {
+    // hidden test games show no window and note nothing; MUA3_MOD_LEFTOUT_TEST=<file.bmp> writes what it would show
+    const wchar_t* file = _wgetenv(L"MUA3_MOD_LEFTOUT_TEST");
+    if (std::getenv("MUA3_HEADLESS") && !file)
+        return;
+    const fs::path note = fs::u8path(told);
+    std::error_code ec;
+    if (mods.empty()) {
+        fs::remove(note, ec);
+        return;
+    }
+    std::vector<std::string> sorted = mods;
+    std::sort(sorted.begin(), sorted.end());
+    std::string set = std::to_string(int(why)) + "\n";
+    for (const std::string& m : sorted)
+        set += m + "\n";
+    {
+        std::ifstream f(note, std::ios::binary);
+        if (std::string(std::istreambuf_iterator<char>(f), {}) == set) {
+            LOG_INFO("Mods", "the message about the mods that are not loaded was shown before");
+            return;
+        }
+    }
+    LeftOutWindow w;
+    const size_t shown = mods.size() > 7 ? 6 : mods.size();
+    for (size_t i = 0; i < shown; i++) {
+        std::wstring n = fs::u8path(mods[i]).wstring();
+        if (n.size() > 52)
+            n = n.substr(0, 50) + L"...";
+        w.text += L"\u2022 " + n + L"\n";
+    }
+    if (shown < mods.size())
+        w.text += L"\u2022 and " + std::to_wstring(mods.size() - shown) + L" more\n";
+    w.text += L"\n";
+    switch (why) {
+    case NoCode::ToolsMissing:
+        w.text += L"They need changes to the game's code, and that code must be built on this PC with Microsoft's C++ Build Tools. "
+                  L"These are not installed (or were removed).\n\n"
+                  L"To use the mods, run MUA3 Setup, choose \"Update or repair\" and install the C++ tools there. Keep them installed "
+                  L"for as long as you use mods like these. Or turn these mods off on the MODS page.";
+        break;
+    case NoCode::SdkMissing:
+        w.text += L"They need changes to the game's code, and that code must be built on this PC. The setup files needed for this are "
+                  L"missing or from an older version.\n\n"
+                  L"To use the mods, update the game with MUA3 Setup (\"Update or repair\"). Or turn these mods off on the "
+                  L"MODS page.";
+        break;
+    case NoCode::Failed:
+        w.text += L"They need changes to the game's code, and building that code on this PC failed. The reason is in mods\\mods.log.\n\n"
+                  L"To use the mods, check the C++ tools with MUA3 Setup (\"Update or repair\"). Or turn these mods off on "
+                  L"the MODS page.";
+        break;
+    }
+    if (heroes)
+        w.text += L"\n\nNew characters are missing too. If a saved team has one of them, the game can freeze: better not play "
+                  L"that save until the mods work again.";
+    std::thread([&] { w.Run(file); }).join(); // (its own thread: this one's message queue is the game's)
+    fs::create_directories(note.parent_path(), ec);
+    std::ofstream(note, std::ios::binary) << set;
+    LOG_INFO("Mods", "told the player that {} mod(s) are not loaded", mods.size());
 }
 
 } // namespace hle::mods
