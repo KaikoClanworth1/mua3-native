@@ -37,6 +37,7 @@
 #include "app/debug_chapter.h"
 #include "app/debug_hero.h"
 #include "app/hitch_trace.h"
+#include "app/discord_presence.h"
 #include "platform/bug_capture.h"
 #include "gpu/d3d11/shader_cache.h"
 #include "gpu/d3d11/texture_stats.h"
@@ -409,6 +410,7 @@ int RunVulkan(core::Config& cfg, core::System& sys, const fs::path& input_script
         fs::remove(kVulkanStarting, ec);
     }
     std::fflush(stderr);
+    app::discord_presence::RequestStop();
     TerminateProcess(GetCurrentProcess(), 0);
     return 0;
 }
@@ -1239,6 +1241,11 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Optional native Discord IPC; never enabled for diagnostics or debug starts.
+    app::discord_presence::Session discord_presence(cfg.save_dir,
+        !std::getenv("MUA3_HEADLESS") && debug_chapter < 0 && diag_dir.empty() &&
+        input_script.empty() && !std::getenv("MUA3_DEBUG_STAGE"));
+
     {
         // Recomp Achievements (only when RecompLauncher started the game). Test and debug starts, and sessions with
         // mods on, cannot count as ranked.
@@ -1479,6 +1486,7 @@ int main(int argc, char** argv) {
     platform::Audio().Shutdown();
     display.Shutdown();
     std::fflush(stderr);
+    app::discord_presence::RequestStop();
     TerminateProcess(GetCurrentProcess(), 0);
     return 0;
 }
