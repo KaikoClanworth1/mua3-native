@@ -47,10 +47,50 @@ bool Has(const std::string& value, const std::string& fragment) {
 
 void TestSettings() {
     std::istringstream absent_ini, absent_keys;
+    absent_keys.setstate(std::ios::failbit); // equivalent to a missing asset list on disk
     const auto defaults = ParseSettings(absent_ini, absent_keys);
-    CHECK(!defaults.enabled && !defaults.dynamic_assets && !defaults.show_levels && defaults.spoiler_free);
+    CHECK(!defaults.enabled && defaults.dynamic_assets && !defaults.show_levels && defaults.spoiler_free);
     CHECK(!ShouldConnect(defaults));
-    CHECK(defaults.rotation_seconds == 30 && defaults.application_id.empty());
+    CHECK(defaults.rotation_seconds == 30 && defaults.application_id == DefaultApplicationId);
+    CHECK(defaults.large_asset == "mua3" && defaults.menu_asset == "mua3");
+    CHECK(defaults.available_assets.size() == 145);
+    CHECK(defaults.available_assets.contains("checkpoint_03_02_00"));
+    CHECK(defaults.available_assets.contains("hero_0025"));
+    CHECK(defaults.available_assets.contains("chapter_03"));
+
+    std::istringstream enabled_ini("enabled=1\napplication_id=\n"), no_keys;
+    no_keys.setstate(std::ios::failbit);
+    const auto default_profile = ParseSettings(enabled_ini, no_keys);
+    CHECK(ShouldConnect(default_profile) && default_profile.spoiler_free);
+    Snapshot scene{false, 3, "ST030", ParseSave(Fixture()), 1234567};
+    CHECK(Has(Activity(scene, default_profile), "mua3"));
+    CHECK(!Has(Activity(scene, default_profile), "Shadowland"));
+    CHECK(!Has(Activity(scene, default_profile), "hero_0019"));
+    auto exploration = default_profile;
+    exploration.spoiler_free = false;
+    CHECK(Has(Activity(scene, exploration), "checkpoint_03_01_00"));
+    CHECK(Has(Activity(scene, exploration), "hero_0019"));
+
+    std::istringstream custom_ini("enabled=1\napplication_id=123456789012345678\n"), custom_missing;
+    custom_missing.setstate(std::ios::failbit);
+    const auto custom = ParseSettings(custom_ini, custom_missing);
+    CHECK(ShouldConnect(custom) && !custom.dynamic_assets);
+    CHECK(custom.available_assets.empty() && custom.large_asset.empty() && custom.menu_asset.empty());
+
+    std::istringstream override_ini("enabled=1\napplication_id=\n"), override_keys("chapter_03\n");
+    const auto overridden = ParseSettings(override_ini, override_keys);
+    CHECK(overridden.available_assets.size() == 1 && overridden.available_assets.contains("chapter_03"));
+    std::istringstream empty_ini("enabled=1\n"), empty_keys;
+    CHECK(ParseSettings(empty_ini, empty_keys).available_assets.empty());
+
+    std::istringstream off_ini("enabled=1\ndynamic_assets=0\nlarge_asset=\nmenu_asset=\n"), off_keys;
+    off_keys.setstate(std::ios::failbit);
+    const auto text_only = ParseSettings(off_ini, off_keys);
+    CHECK(!text_only.dynamic_assets && text_only.large_asset.empty() && text_only.available_assets.empty());
+    CHECK(!Has(Activity(scene, text_only), "assets"));
+
+    std::istringstream invalid_ini("enabled=1\napplication_id=bad-id\n"), invalid_keys;
+    CHECK(!ShouldConnect(ParseSettings(invalid_ini, invalid_keys)));
     CHECK(!ValidApplicationId(""));
     CHECK(!ValidApplicationId("1234"));
     CHECK(!ValidApplicationId("12345678901234567a"));

@@ -30,9 +30,11 @@ bool AssetKey(const std::string& s) {
     return s.size() <= 128 && std::all_of(s.begin(), s.end(),
         [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'; });
 }
-void ReadBool(bool& field, const std::string& value) {
+bool ReadBool(bool& field, const std::string& value) {
     if (value == "1" || value == "true") field = true;
     else if (value == "0" || value == "false") field = false;
+    else return false;
+    return true;
 }
 constexpr const char* Names[] = {
     "Captain America","Iron Man","Hawkeye","Wasp","Vision","Black Widow","Falcon","Black Panther","Storm",
@@ -61,6 +63,49 @@ std::string Padded(unsigned n, std::size_t width) {
     std::string s = std::to_string(n);
     if (s.size() < width) s.insert(0, width - s.size(), '0');
     return s;
+}
+// Only keys declared as uploaded by the owner of the default Discord application.
+// These are identifiers, not image data or URLs. A local list overrides them.
+// Unverified mode-specific checkpoint variants and model IDs are deliberately omitted.
+std::unordered_set<std::string> DefaultAssetKeys() {
+    std::unordered_set<std::string> keys{"mua3", "stage_st081", "stage_st091"};
+    for (unsigned id = 0; id < 40; ++id) keys.insert("hero_" + Padded(id, 4));
+    for (unsigned chapter = 1; chapter <= 11; ++chapter) keys.insert("chapter_" + Padded(chapter, 2));
+    constexpr const char* checkpoints[] = {
+        "checkpoint_01_00_00", "checkpoint_01_01_00", "checkpoint_01_01_02",
+        "checkpoint_02_00_00", "checkpoint_02_00_02", "checkpoint_02_01_00",
+        "checkpoint_02_01_03", "checkpoint_02_02_00", "checkpoint_02_02_01",
+        "checkpoint_02_02_02", "checkpoint_02_03_00", "checkpoint_02_03_01",
+        "checkpoint_02_03_03", "checkpoint_02_03_05", "checkpoint_03_00_00",
+        "checkpoint_03_01_00", "checkpoint_03_01_01", "checkpoint_03_02_00",
+        "checkpoint_03_03_00", "checkpoint_03_03_01", "checkpoint_03_03_03",
+        "checkpoint_04_00_00", "checkpoint_04_00_02", "checkpoint_04_01_00",
+        "checkpoint_04_02_00", "checkpoint_04_02_01", "checkpoint_04_03_00",
+        "checkpoint_04_03_02", "checkpoint_05_00_00", "checkpoint_05_00_01",
+        "checkpoint_05_00_02", "checkpoint_05_01_02", "checkpoint_05_01_04",
+        "checkpoint_05_01_05", "checkpoint_06_00_00", "checkpoint_06_00_01",
+        "checkpoint_06_00_02", "checkpoint_06_01_00", "checkpoint_06_01_01",
+        "checkpoint_06_01_04", "checkpoint_06_01_05", "checkpoint_06_01_08",
+        "checkpoint_06_02_00", "checkpoint_06_02_01", "checkpoint_06_02_03",
+        "checkpoint_07_00_00", "checkpoint_07_00_02", "checkpoint_07_00_03",
+        "checkpoint_07_00_05", "checkpoint_08_00_00", "checkpoint_08_00_01",
+        "checkpoint_08_01_00", "checkpoint_08_01_01", "checkpoint_08_01_02",
+        "checkpoint_08_01_04", "checkpoint_08_02_00", "checkpoint_08_03_00",
+        "checkpoint_08_03_01", "checkpoint_08_03_02", "checkpoint_08_04_00",
+        "checkpoint_09_00_00", "checkpoint_09_01_00", "checkpoint_09_01_01",
+        "checkpoint_09_02_01", "checkpoint_09_03_00", "checkpoint_09_03_01",
+        "checkpoint_09_04_00", "checkpoint_09_04_01", "checkpoint_09_04_02",
+        "checkpoint_09_04_05", "checkpoint_10_00_00", "checkpoint_10_01_00",
+        "checkpoint_10_01_02", "checkpoint_10_01_04", "checkpoint_10_02_00",
+        "checkpoint_10_02_02", "checkpoint_10_03_00", "checkpoint_11_00_00",
+        "checkpoint_11_00_01", "checkpoint_11_00_02", "checkpoint_11_01_00",
+        "checkpoint_11_01_01", "checkpoint_11_01_02", "checkpoint_11_02_00",
+        "checkpoint_11_02_02", "checkpoint_11_02_03", "checkpoint_11_03_00",
+        "checkpoint_11_03_01", "checkpoint_11_03_02", "checkpoint_11_03_03",
+        "checkpoint_11_03_05",
+    };
+    keys.insert(std::begin(checkpoints), std::end(checkpoints));
+    return keys;
 }
 std::string ChapterName(int n) {
     return n > 0 && n < static_cast<int>(std::size(ChapterNames)) ? ChapterNames[n] : "";
@@ -111,6 +156,8 @@ bool ShouldConnect(const Settings& settings) {
 }
 Settings ParseSettings(std::istream& ini, std::istream& keys) {
     Settings s;
+    bool dynamic_set = false, large_set = false, menu_set = false;
+    const bool asset_file_available = keys.good();
     for (std::string line; std::getline(ini, line);) {
         StripBom(line);
         if (line.size() > 1024) continue;
@@ -119,13 +166,13 @@ Settings ParseSettings(std::istream& ini, std::istream& keys) {
         const auto k = Trim(line.substr(0, eq)), v = Trim(line.substr(eq + 1));
         if (k.empty() || k.front() == ';' || k.front() == '#') continue;
         if (k == "enabled") ReadBool(s.enabled, v);
-        else if (k == "application_id") s.application_id = v;
+        else if (k == "application_id") s.application_id = v.empty() ? DefaultApplicationId : v;
         else if (k == "show_chapter") ReadBool(s.show_chapter, v);
         else if (k == "show_team") ReadBool(s.show_team, v);
         else if (k == "show_levels") ReadBool(s.show_levels, v);
         else if (k == "show_checkpoint") ReadBool(s.show_checkpoint, v);
         else if (k == "spoiler_free") ReadBool(s.spoiler_free, v);
-        else if (k == "dynamic_assets") ReadBool(s.dynamic_assets, v);
+        else if (k == "dynamic_assets") dynamic_set = ReadBool(s.dynamic_assets, v) || dynamic_set;
         else if (k == "checkpoint_art") ReadBool(s.checkpoint_art, v);
         else if (k == "rotate_heroes") ReadBool(s.rotate_heroes, v);
         else if (k == "rotation_seconds") {
@@ -133,11 +180,26 @@ Settings ParseSettings(std::istream& ini, std::istream& keys) {
             const auto result = std::from_chars(v.data(), v.data() + v.size(), n);
             if (result.ec == std::errc{} && result.ptr == v.data() + v.size())
                 s.rotation_seconds = std::clamp(n, 15, 300);
-        } else if (k == "menu_asset" && AssetKey(v)) s.menu_asset = v;
-        else if (k == "large_asset" && AssetKey(v)) s.large_asset = v;
+        } else if (k == "menu_asset" && AssetKey(v)) {
+            s.menu_asset = v;
+            menu_set = true;
+        } else if (k == "large_asset" && AssetKey(v)) {
+            s.large_asset = v;
+            large_set = true;
+        }
         else if (k == "small_asset" && AssetKey(v)) s.small_asset = v;
     }
-    if (s.dynamic_assets) {
+    const bool default_app = s.application_id == DefaultApplicationId;
+    if (default_app) {
+        if (!dynamic_set) s.dynamic_assets = true;
+        if (!large_set) s.large_asset = "mua3";
+        if (!menu_set) s.menu_asset = "mua3";
+    }
+    // Never use the default application's art keys for a caller-supplied app.
+    // The local file (even an empty one) takes precedence when it exists.
+    if (s.dynamic_assets && default_app && !asset_file_available) {
+        s.available_assets = DefaultAssetKeys();
+    } else if (s.dynamic_assets) {
         for (std::string line; s.available_assets.size() < 300 && std::getline(keys, line);) {
             StripBom(line);
             auto key = Trim(line);

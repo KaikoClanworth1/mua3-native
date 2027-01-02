@@ -9,6 +9,8 @@
 #include <vector>
 
 namespace app::discord_presence {
+// Public application ID; this is not a token or credential.
+inline constexpr char DefaultApplicationId[] = "1588455259292962948";
 struct Hero {
     unsigned id, level;
 };
@@ -22,7 +24,8 @@ struct Settings {
          show_levels = false, show_checkpoint = true, spoiler_free = true;
     bool dynamic_assets = false, checkpoint_art = true, rotate_heroes = true;
     int rotation_seconds = 30;
-    std::string application_id, large_asset, small_asset, menu_asset;
+    std::string application_id = DefaultApplicationId;
+    std::string large_asset, small_asset, menu_asset;
     std::unordered_set<std::string> available_assets;
 };
 struct Snapshot {

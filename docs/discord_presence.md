@@ -12,65 +12,79 @@ game installation; a build without the locally recompiled game is not playable.
 The release packaging script already collects the objects listed in the mua3
 CMake target, so the two added C++ translation units are included automatically.
 
-Create a Discord application in the [Developer Portal](https://discord.com/developers/applications).
-Choose its display name, copy its public Application ID, and make sure activity
-sharing is enabled in the desktop client. No client secret or bot token is needed.
+The proposed shared Discord application is the contributor-maintained
+**Marvel Ultimate Alliance 3** application (public Application ID
+`1588455259292962948`). No setup in the Discord Developer Portal is needed
+for the default profile. Its optional art is hosted as Discord application
+Art Assets; the code includes only the declared key names, not images.
+Use of the shared application and its artwork is subject to maintainer
+approval and the applicable artwork rights; the code does not grant those
+rights. Make sure activity sharing is enabled in the Discord desktop client.
 
 Create `discord_presence.ini` in the game's working directory (normally the
-folder containing mua3.exe):
+folder containing mua3.exe). To opt in with the default application:
 
 ```ini
-enabled=0
-application_id=
-show_chapter=1
-show_team=1
-show_levels=0
-show_checkpoint=1
-spoiler_free=1
-dynamic_assets=0
-checkpoint_art=1
-rotate_heroes=1
-rotation_seconds=30
-large_asset=
-small_asset=
-menu_asset=
+enabled=1
 ```
 
-Set `application_id` to your own application's numeric ID (17–20 digits),
-then explicitly set `enabled=1`. Restart the game after changing the file. The
-default without valid configuration is disabled; it does not attempt to open
-a Discord pipe. Spoiler protection is **on by default**, even when presence is
-enabled. To show chapter, checkpoint and team information, explicitly set
-`spoiler_free=0`. Keep it enabled if you do not want those details shared. To turn the feature off, set `enabled=0` and restart the game.
+With no config, or with `enabled=0`, presence is disabled and never attempts
+to open a Discord pipe. Spoiler protection is **on by default**, even after
+enabling the feature. Only generic status, elapsed time and the generic
+logo can be shown by default. To explicitly opt out of spoiler protection:
 
-## Optional artwork
-
-Do not distribute extracted game textures or use artwork you lack permission to
-publish. Upload artwork you are authorized to use to the same Discord application.
-The integration does not upload, extract, fetch or distribute image files.
-The public application ID and corresponding assets must match.
-
-Declare the exact uploaded keys in `discord_presence_assets.txt` (one key per
-line, with no file extensions; lines starting with # or ; are ignored). The
-allowlist accepts up to 300 distinct lowercase keys using letters, digits,
-underscores and hyphens. It is an offline declaration, not a server-side check.
-
-For example, after uploading permitted artwork with those names:
-
-```text
-mua3
-chapter_03
-checkpoint_03_01_00
-hero_0019
-hero_0009
-hero_0010
-hero_0001
+```ini
+enabled=1
+spoiler_free=0
 ```
 
-Then set `dynamic_assets=1`, `large_asset=mua3` and `menu_asset=mua3` if
-you have uploaded a generic, non-spoiler logo under that key. Static artwork
-can also be selected with `large_asset` while dynamic artwork is disabled.
-Leave all artwork settings blank for text-only presence.
+Optional settings include `show_chapter=1`, `show_team=1`, `show_levels=0`,
+`show_checkpoint=1`, `checkpoint_art=1`, `rotate_heroes=1` and
+`rotation_seconds=30`. Restart the game after editing the config.
+
+## Application and artwork overrides
+
+The default application is configurable. Set `application_id` to a
+different public numeric Application ID (17–20 digits) from the Discord
+[Developer Portal](https://discord.com/developers/applications).
+An omitted or empty `application_id` uses the contributor's default
+application. An invalid **non-empty** ID prevents connection. No application
+client secret or bot token is needed.
+
+For the contributor's default application, the model has a declared set of
+145 relevant keys (generic logo, 11 chapter images, two known stage
+variants, 40 verified roster portraits and 91 ordinary checkpoint
+illustrations), out of 221 assets the contributor reports uploading. This is
+not an online asset-availability check. Dynamic artwork and the generic
+`mua3` fallback are selected by default for that application only when
+not explicitly overridden. No default artwork keys are inherited by a
+different Application ID.
+
+To customize the artwork profile, create `discord_presence_assets.txt`
+with the actual uploaded keys (one key per line, without extensions;
+comment lines starting with # or ; are ignored). When present, even if
+empty, it replaces the default declared list. The allowlist accepts up to
+300 distinct lowercase keys using letters, digits, underscores and hyphens.
+For a custom application, artwork is off by default; enable it only after
+uploading artwork you are authorized to use and declaring its keys.
+
+Example with an explicitly configured replacement application and its own
+authorized logo and assets:
+
+```ini
+enabled=1
+; Replace the placeholder with your own public numeric ID.
+application_id=YOUR_PUBLIC_APPLICATION_ID
+dynamic_assets=1
+large_asset=mua3
+menu_asset=mua3
+```
+
+For text-only activity even with the default application, set
+`dynamic_assets=0`, `large_asset=`, `small_asset=` and `menu_asset=`.
+Do not distribute extracted game textures or use artwork you lack permission
+to publish. The feature itself does not upload, extract, fetch, or ship
+image files.
 
 Key conventions:
 
@@ -134,13 +148,13 @@ memory and do not contain real save data.
 For a real Windows smoke test:
 
 1. Verify no local IPC connection with the config absent, enabled=0, or an invalid ID.
-2. Enable with your own app ID, leave spoiler_free=1, launch with Discord closed,
+2. Enable without an application_id to test the default app, leave spoiler_free=1, launch with Discord closed,
    then open Discord while playing. Verify no visible chapter, hero or checkpoint.
 3. Close Discord while playing and reopen it. Check gameplay responsiveness
    and resumption of activity (compare frame times with presence disabled).
 4. Explicitly set spoiler_free=0, restart, save in a recognized chapter, verify
    saved party, checkpoint image and four-portrait rotation.
-5. Check missing keys, re-enable spoiler protection, verify reconnection and exit.
+5. Check custom app/asset overrides and missing keys, re-enable spoiler protection, verify reconnection and exit.
    Confirm that the presence disappears after the game process exits.
 6. Verify headless/debug launch does not send presence and save files remain untouched.
 7. For release builds, check both discord_presence object files are shipped in
